@@ -15,8 +15,8 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
    - Windows 11 標準の `.NET Framework 4.x` (`Add-Type`) でコアエンジンを JIT コンパイル＋SHA-256 キャッシュ。
    - **ページ分割配列 (`PagedIntArray` / `PagedLongArray`)** により .NET Framework の単一配列 2GB 制限を回避。
    - ヒープ規模に応じた自動最適化モード:
-     - `Full-Graph`: 全オブジェクトを対象に **非再帰 Lengauer-Tarjan Dominator Tree** を構築し、Eclipse MAT 準拠の厳密な **Retained Size** と **GC Root 最短経路 (Java フィールド名付き)** を算出。
-     - `Pruned-Leaf-Graph` (自動切替): 2GB〜4GB 超の大規模 HPROF で葉のプリミティブ配列を親へ集約し、メモリ使用量を大幅削減しつつ Dominator / GC Root 解析を維持。
+     - `Full-Graph`: 全オブジェクトを対象に **非再帰 Lengauer-Tarjan Dominator Tree** を構築し、強参照グラフに基づいて **Retained Size** と **GC Root 最短経路 (Java フィールド名付き)** を算出。弱・ソフト・ファントム参照の `Reference.referent` は強参照経路に含めません。
+     - `Pruned-Leaf-Graph` (自動切替): 2GB〜4GB 超の大規模 HPROF で単一の親だけが強く参照する葉のプリミティブ配列を集約。共有配列は特定の親へ配賦せず、警告を表示します。このモードの保持量は下限推計です。
      - `Streaming`: 超大規模ヒープ向けにクラス集計・WAR 帰属・Static 保持・肥大化コレクション・ThreadLocal 診断を省メモリ実行。
    - `.hprof.gz` / `.txt.gz` を一時展開せずに透過デコード。
 
@@ -24,7 +24,8 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
    - HPROF 複数時点、ヒストグラム複数時点、または **ヒストグラム多点＋HPROF 数点のハイブリッド入力** に対応。
    - **試験前 (Before)・試験後 (After) の 2 ファイルだけ** でも「2時点比較モード」で分析できます（[後述](#2ファイル-before--after-だけで分析する)）。
    - **試験後残存率 (`Unreclaimed Ratio = (After - Before) / (During Peak - Before)`、算出値は 0.0〜2.0 にクランプ)** と **単調増加率** により、一過性の負荷スパイクと真のメモリリークを高精度に分離。During Peak が Before 以下で分母が成立しない場合や、対象クラスに During データがない場合は算出不能として **N/A** 表示になります（擬似的な 100% は出しません）。
-   - HPROF から得た WAR 帰属・Retained Size・GC Root 経路をヒストグラム時系列テーブルへ自動統合。
+   - 時系列の **試験後所見・Retained Size・GC Root 経路には After の HPROF** を使用します。Before / During しかない場合は履歴として監査表に残し、試験後の保持量は Excel で `N/A`、JSON で `null` になります。保持量の差分には比較可能な Before と After のグラフが必要です。
+   - ヒストグラムの Total 行の欠落・合計不一致・不正なクラス行を検出すると解析を中止します。入力を再取得してから比較してください。欠けた行を「インスタンス 0」として採点しません。
 
 3. **JBoss EAP 8.1.9 / WAR 特化診断**
    - `org.jboss.modules.ModuleClassLoader` (`module.name = deployment.<app>.war`) から **デプロイ済み WAR とそのクラスを自動判別**。
@@ -95,6 +96,9 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test\Generate-SampleData.ps1 
 powershell -ExecutionPolicy Bypass -File .\tests\HeapDumpTool.Tests.ps1
 powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   # 2ファイル (Before / After) 比較モード
 powershell -ExecutionPolicy Bypass -File .\tests\ZipInputDiscovery.Tests.ps1   # ZIP 自動認識・選択ダイアログ
+powershell -ExecutionPolicy Bypass -File .\tests\LeakEvidence.Tests.ps1       # フェーズが異なるHPROF・不完全な入力を誤判定しない
+powershell -ExecutionPolicy Bypass -File .\tests\GraphRetention.Tests.ps1     # 強参照と共有配列の保持量を確認
+powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1     # ECS取得コマンドの構築と失敗処理をAWS接続なしで確認
 ```
 
 ### 2. 実務の性能試験ダンプを分析する

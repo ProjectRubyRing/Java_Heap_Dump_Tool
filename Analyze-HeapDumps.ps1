@@ -411,9 +411,12 @@ if ($ExportJsonSummary) {
         finalTotalMB       = [Math]::Round($report.FinalTotalBytes / 1MB, 2)
         netHeapGrowthMB    = [Math]::Round($report.NetTotalHeapGrowthBytes / 1MB, 2)
         unreclaimedRatio   = $(if ($report.HasDuringPhase) { [Math]::Round($report.TotalUnreclaimedRatio * 100.0, 1) } else { $null })
+        retentionEvidenceSnapshot = $(if ($null -ne $report.PrimaryHprof) {
+            [PSCustomObject]@{ fileName = $report.PrimaryHprof.FileName; phase = $report.PrimaryHprof.Phase; mode = $report.PrimaryHprof.AnalysisModeUsed }
+        } else { $null })
         findingsCount      = $report.Findings.Count
         topFindings        = @($report.Findings | Select-Object -First 10)
-        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, NetGrowthBytes, LatestRetainedBytes, @{ Name = 'UnreclaimedRatio'; Expression = { if ($report.HasDuringPhase) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
+        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, NetGrowthBytes, @{ Name = 'LatestRetainedBytes'; Expression = { if ($_.HasLatestRetained) { $_.LatestRetainedBytes } else { $null } } }, @{ Name = 'UnreclaimedRatio'; Expression = { if ($report.HasDuringPhase) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
         comparisonMode     = $report.ComparisonMode
         hasDuringPhase     = $report.HasDuringPhase
         hasTrendMetrics    = $report.HasTrendMetrics

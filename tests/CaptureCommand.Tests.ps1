@@ -1,0 +1,158 @@
+﻿#Requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+Set-StrictMode -Version Latest
+
+$root = Split-Path -Parent $PSScriptRoot
+$entry = Join-Path $root 'scripts/ecs/Capture-EcsHeapDump.ps1'
+$work = Join-Path ([IO.Path]::GetTempPath()) ('HeapDumpCaptureTests-' + [guid]::NewGuid().ToString('n'))
+[void][IO.Directory]::CreateDirectory($work)
+$mock = @{
+    Calls = New-Object 'System.Collections.Generic.List[object]'
+    Reply = 'success'
+    Table = @(' num  #instances  #bytes class name (module)', '-----', ' 1: 1 16 example.Test', 'Total 1 16')
+}
+
+function Assert-True($Value, [string]$Name) {
+    if (-not $Value) { throw "FAIL: $Name" }
+    Write-Host "PASS: $Name"
+}
+
+# Exercise app-side AWS CLI argv and responses without AWS credentials, network, or an ECS task.
+Set-Item -Path Function:aws -Value ({
+    $mock.Calls.Add(@($args))
+    $global:LASTEXITCODE = 0
+    if ($args[0] -eq 's3') { return }
+    $command = [string]$args[[Array]::IndexOf($args, '--command') + 1]
+    if ($command.Contains('GC.class_histogram')) { $mock.Table }
+    switch ($mock.Reply) {
+        'success' { '__CAPTURE_EXIT__=0' }
+        'missing' { 'Session ended unexpectedly' }
+        'remote-failure' { 'ERR: synthetic failure'; '__CAPTURE_EXIT__=7' }
+        'aws-failure' { $global:LASTEXITCODE = 254 }
+    }
+}.GetNewClosure())
+
+try {
+    $parseTokens = $null
+    $parseErrors = $null
+    [void][System.Management.Automation.Language.Parser]::ParseFile($entry, [ref]$parseTokens, [ref]$parseErrors)
+    Assert-True ($parseErrors.Count -eq 0) 'PowerShell syntax'
+
+    $common = @{
+        Cluster = 'test'; TaskId = 'arn:aws:ecs:ap-northeast-1:123456789012:task/test/0123456789abcdef'
+        Container = 'front'; Phase = 'After'; Force = $true
+    }
+    $dry = Join-Path $work 'does-not-exist'
+    $dryMessages = @(& $entry @common -Action Both -RunGcBeforeDump -DryRun -LocalOutputDir $dry 6>&1 | ForEach-Object { $_.ToString() })
+    Assert-True ($mock.Calls.Count -eq 0 -and -not (Test-Path -LiteralPath $dry)) 'dry run makes no AWS calls or files'
+    Assert-True (@($dryMessages | Where-Object { $_ -match '^\[DryRun\] aws ecs execute-command' }).Count -eq 3) 'dry run builds all three commands'
+
+    $local = Join-Path $work 'local output'
+    $remote = (Join-Path $work "remote file's 日本語").Replace('\', '/')
+    if (-not $remote.StartsWith('/')) { $remote = "/tmp/remote file's 日本語" }
+    & $entry @common -Action Both -RunGcBeforeDump -KeepContainerFile -IncludeUnreachableInHistogram -LocalOutputDir $local -ContainerDumpDir $remote -S3Bucket 'test-bucket' -S3Prefix "result's 日本語"
+    Assert-True ($mock.Calls.Count -eq 4) 'three execute-command calls and one S3 download'
+    Assert-True (@(Get-ChildItem -LiteralPath $local -Filter '*01234567_histogram.txt').Count -eq 1) 'full task ARN yields a safe local basename'
+    $commands = @(0..2 | ForEach-Object {
+        $argv = $mock.Calls[$_]
+        [string]$argv[[Array]::IndexOf($argv, '--command') + 1]
+    })
+
+    Assert-True (@($commands | Where-Object { $_ -notmatch '^sh -c ' -or $_ -match '["\r\n]' }).Count -eq 0) 'command transport contains no raw inner double quotes or line breaks'
+
+    foreach ($case in @(
+        @{ Reply = 'missing'; Pattern = '終了マーカー 0 件' },
+        @{ Reply = 'remote-failure'; Pattern = 'exit 7' },
+        @{ Reply = 'aws-failure'; Pattern = 'ExitCode=254' }
+    )) {
+        $mock.Reply = $case.Reply
+        $mock.Calls.Clear()
+        $failure = $null
+        try {
+            & $entry @common -Action HeapDump -LocalOutputDir $local -S3Bucket 'test-bucket'
+        }
+        catch { $failure = $_.Exception.Message }
+        Assert-True ($failure -match $case.Pattern -and $mock.Calls.Count -eq 1) "$($case.Reply): stop before S3 download"
+    }
+
+    # Linux verification of the actual remote POSIX command with stub executables.
+    # Standalone Windows invocation still tests native-safe argument shape and response handling.
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        $bin = Join-Path $work 'stub-bin'
+        [void][IO.Directory]::CreateDirectory($bin)
+        $stubs = @{
+            jcmd = @'
+#!/bin/sh
+printf '<%s>' "$@" >> "$TRACE_FILE"
+printf '\n' >> "$TRACE_FILE"
+if [ "$#" -eq 0 ]; then
+    printf '%s\n' '123 org.jboss.as.standalone' '456 jdk.jcmd/sun.tools.jcmd.JCmd'
+    exit 0
+fi
+case "$2" in
+    GC.run) [ "$MODE" != fail-gc ] || exit 7 ;;
+    GC.class_histogram) printf '%s\n' 'num #instances #bytes class name' '1: 1 16 example.Test' 'Total 1 16' ;;
+    VM.flags) printf '%s\n' '   size_t MaxHeapSize = 5725224960 {product} {command line}' ;;
+    GC.heap_dump) printf 'stub dump' > "$3" ;;
+    *) exit 98 ;;
+esac
+'@
+            df = @'
+#!/bin/sh
+printf 'Filesystem 1048576-blocks Used Available Capacity Mounted on\n/tmp 10000 1 %s 1%% /tmp\n' "$DISK_FREE"
+'@
+            sleep = "#!/bin/sh`nexit 0"
+            aws = @'
+#!/bin/sh
+printf '<%s>\n' "$@" >> "$TRACE_FILE"
+[ -f "$3" ]
+'@
+        }
+        foreach ($name in $stubs.Keys) {
+            $file = Join-Path $bin $name
+            [IO.File]::WriteAllText($file, ($stubs[$name].Replace("`r`n", "`n") + "`n"), (New-Object Text.UTF8Encoding($false)))
+            & chmod +x $file
+            if ($LASTEXITCODE -ne 0) { throw "chmod failed: $file" }
+        }
+        $oldPath = $env:PATH
+        $oldMode = $env:MODE
+        $oldTrace = $env:TRACE_FILE
+        $oldDisk = $env:DISK_FREE
+        try {
+            $env:PATH = "$bin$([IO.Path]::PathSeparator)$oldPath"
+            $env:TRACE_FILE = Join-Path $work 'trace.log'
+            $env:MODE = 'fail-gc'
+            $result = @(& /bin/sh -c $commands[0] 2>&1)
+            Assert-True ($LASTEXITCODE -eq 7 -and $result -contains '__CAPTURE_EXIT__=7') 'first Full GC failure propagates'
+            Assert-True (@(Get-Content -LiteralPath $env:TRACE_FILE | Where-Object { $_ -match 'GC\.run' }).Count -eq 1) 'second GC is skipped after first GC failure'
+
+            $env:MODE = 'success'
+            $result = @(& /bin/sh -c $commands[1] 2>&1)
+            Assert-True ($LASTEXITCODE -eq 0 -and $result -contains '__CAPTURE_EXIT__=0') 'actual POSIX histogram command succeeds'
+            Assert-True ((Get-Content -LiteralPath $env:TRACE_FILE -Raw).Contains('<123><GC.class_histogram><-all>')) 'JVM PID and -all survive transport'
+
+            $env:DISK_FREE = '5000'
+            $result = @(& /bin/sh -c $commands[2] 2>&1)
+            $diskError = $LASTEXITCODE
+            Assert-True ($diskError -eq 3 -and $result -contains '__CAPTURE_EXIT__=3') 'MaxHeapSize with = raises required disk space before dump'
+            Assert-True ((Get-Content -LiteralPath $env:TRACE_FILE -Raw) -notmatch 'GC\.heap_dump') 'no dump when disk space is insufficient'
+
+            $env:DISK_FREE = '10000'
+            $result = @(& /bin/sh -c $commands[2] 2>&1)
+            Assert-True ($LASTEXITCODE -eq 0 -and $result -contains '__CAPTURE_EXIT__=0') 'actual POSIX heap dump and S3 upload succeed under stubs'
+            Assert-True ((Get-Content -LiteralPath $env:TRACE_FILE -Raw).Contains("<s3://test-bucket/result's 日本語/")) 'S3 key apostrophe, whitespace and UTF-8 survive as one argument'
+            Assert-True (@(Get-ChildItem -LiteralPath $remote -Filter '*.hprof.gz').Count -eq 1) 'dump path apostrophe, whitespace and UTF-8 survive; KeepContainerFile preserves gzip'
+        }
+        finally {
+            $env:PATH = $oldPath
+            $env:MODE = $oldMode
+            $env:TRACE_FILE = $oldTrace
+            $env:DISK_FREE = $oldDisk
+        }
+    }
+}
+finally { Remove-Item -LiteralPath $work -Recurse -Force }
+
+
+# Failure stubs intentionally set LASTEXITCODE. Report the suite result, not the stub exit.
+exit 0

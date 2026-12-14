@@ -253,7 +253,8 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 3, s.LeakScore, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                 ws.SetCell(row, 4, s.RiskLevel, RiskStyle(s.RiskLevel));
                 ws.SetCell(row, 5, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
-                ws.SetCell(row, 6, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                if (s.HasLatestRetained) ws.SetCell(row, 6, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                else SetNaCell(ws, row, 6, z);
                 ws.SetCell(row, 7, ToMb(s.BeforeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 if (r.HasDuringPhase) ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 else SetNaCell(ws, row, 8, z);
@@ -292,8 +293,10 @@ namespace JavaHeapDumpTool
 
                 if (topEnd >= topStart)
                 {
+                    bool hasRetainedSeries = false;
+                    for (int i = 0; i < topCount; i++) hasRetainedSeries |= r.LeakSuspects[i].HasLatestRetained;
                     XlsxChartSpec c2 = new XlsxChartSpec();
-                    c2.Title = "リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)";
+                    c2.Title = hasRetainedSeries ? "リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)" : "リーク容疑クラス TOP10: 純増(MB)";
                     c2.ChartType = "bar";
                     c2.FromCol = 5; c2.FromRow = chartRowStart;
                     c2.ToCol = 10; c2.ToRow = chartRowStart + 16;
@@ -301,9 +304,12 @@ namespace JavaHeapDumpTool
                     c2.SeriesNames.Add("純増(MB)");
                     c2.SeriesValueFormulas.Add(string.Format("{0}$E${1}:$E${2}", sheetRef, topStart, topEnd));
                     c2.SeriesColorsHex.Add("C00000");
-                    c2.SeriesNames.Add("Retained(MB)");
-                    c2.SeriesValueFormulas.Add(string.Format("{0}$F${1}:$F${2}", sheetRef, topStart, topEnd));
-                    c2.SeriesColorsHex.Add("2E75B6");
+                    if (hasRetainedSeries)
+                    {
+                        c2.SeriesNames.Add("Retained(MB)");
+                        c2.SeriesValueFormulas.Add(string.Format("{0}$F${1}:$F${2}", sheetRef, topStart, topEnd));
+                        c2.SeriesColorsHex.Add("2E75B6");
+                    }
                     ws.Charts.Add(c2);
                 }
             }
@@ -358,8 +364,16 @@ namespace JavaHeapDumpTool
                 else SetNaCell(ws, row, 13, z);
                 if (r.HasTrendMetrics) ws.SetCell(row, 14, s.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, 14, z);
-                ws.SetCell(row, 15, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 16, s.LatestRetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (s.HasLatestRetained)
+                {
+                    ws.SetCell(row, 15, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 16, s.LatestRetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                }
+                else
+                {
+                    SetNaCell(ws, row, 15, z);
+                    SetNaCell(ws, row, 16, z);
+                }
                 ws.SetCell(row, 17, string.IsNullOrEmpty(s.SuspectedHolder) ? "-" : s.SuspectedHolder, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
 
                 string detail = string.IsNullOrEmpty(s.ShortestPathToGcRoot)
