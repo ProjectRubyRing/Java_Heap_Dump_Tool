@@ -911,6 +911,9 @@ namespace JavaHeapDumpTool
         public FieldDef[] AllFields; // Subclass fields first, then superclass up to java.lang.Object
         public string[] RefFieldNames;
         public int[] RefFieldOffsets;
+        // Index within RefFieldOffsets, not the field's byte offset. Metadata readers
+        // still see the field (e.g. ThreadLocalMap.Entry); only strong graph walks skip it.
+        public int NonStrongReferentFieldIndex = -1;
         public StaticFieldVal[] StaticRefFields;
         public long InstanceCount;
         public long ShallowBytes;
@@ -1541,7 +1544,8 @@ namespace JavaHeapDumpTool
             List<CollectionCandidate> collectionCandidates = new List<CollectionCandidate>(4096);
             Dictionary<long, long[]> sampledArrayElems = new Dictionary<long, long[]>(4096);
             Dictionary<long, KeyValuePair<long, long>> sampledMapNodes = new Dictionary<long, KeyValuePair<long, long>>(8192);
-            Dictionary<long, int> primArraySizes = includePrimArraysInGraph ? null : new Dictionary<long, int>(1048576);
+            Dictionary<long, PrunedPrimitive> prunedPrimitives = buildDominatorGraph && !includePrimArraysInGraph
+                ? new Dictionary<long, PrunedPrimitive>((int)Math.Min(primArrayDumpCount, 1048576L)) : null;
 
             long directBufferTotalCap = 0;
             int httpSessionCount = 0;
@@ -1773,9 +1777,9 @@ namespace JavaHeapDumpTool
                                             idMap.Insert(arrId, ni);
                                         }
                                     }
-                                    else if (buildDominatorGraph && !includePrimArraysInGraph && primArraySizes != null && primArraySizes.Count < 15000000)
+                                    else if (prunedPrimitives != null && prunedPrimitives.Count < 15000000)
                                     {
-                                        primArraySizes[arrId] = shallow;
+                                        prunedPrimitives[arrId] = new PrunedPrimitive { Bytes = shallow, Owner = PrimitiveNoOwner };
                                     }
 
                                     // Cache small byte[] / char[] for decoding Module / Thread / Session names
@@ -1952,6 +1956,10 @@ namespace JavaHeapDumpTool
                             outDeg[0]++;
                         }
                     }
+                    else
+                    {
+                        NotePrunedPrimitiveReference(prunedPrimitives, gr.ObjectId, 0);
+                    }
                 }
 
                 // Also add Bootstrap-loaded classes as roots if they were not listed in ROOT_STICKY_CLASS
@@ -2018,14 +2026,9 @@ namespace JavaHeapDumpTool
                             edgeFld.Add((ushort)(s < 65000 ? s : FIELD_IDX_UNKNOWN));
                             outDeg[clsNode]++;
                         }
-                        else if (!includePrimArraysInGraph && primArraySizes != null)
+                        else if (targetNode < 0)
                         {
-                            int psz;
-                            if (primArraySizes.TryGetValue(targetId, out psz))
-                            {
-                                nodeShallow[clsNode] += psz;
-                                primArraySizes.Remove(targetId); // attribute once to avoid double-counting
-                            }
+                            NotePrunedPrimitiveReference(prunedPrimitives, targetId, clsNode);
                         }
                     }
                 }
@@ -2096,6 +2099,7 @@ namespace JavaHeapDumpTool
                                                 int[] offsets = cm.RefFieldOffsets;
                                                 for (int f = 0; f < offsets.Length; f++)
                                                 {
+                                                    if (f == cm.NonStrongReferentFieldIndex) continue;
                                                     int off = offsets[f];
                                                     if (off + idSize > numBytes) continue;
                                                     long refId = ReadIdFromBuffer(scratchBuf, off, idSize);
@@ -2109,14 +2113,9 @@ namespace JavaHeapDumpTool
                                                         edgeFld.Add((ushort)(f < 65000 ? f : FIELD_IDX_UNKNOWN));
                                                         outDeg[srcNode]++;
                                                     }
-                                                    else if (!includePrimArraysInGraph && primArraySizes != null)
+                                                    else if (dstNode < 0)
                                                     {
-                                                        int psz;
-                                                        if (primArraySizes.TryGetValue(refId, out psz))
-                                                        {
-                                                            nodeShallow[srcNode] += psz;
-                                                            primArraySizes.Remove(refId);
-                                                        }
+                                                        NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
                                                     }
                                                 }
                                             }
@@ -2153,14 +2152,9 @@ namespace JavaHeapDumpTool
                                                     edgeFld.Add((ushort)(i < 65000 ? i : FIELD_IDX_ARRAY_ELEMENT_OVERFLOW));
                                                     outDeg[srcNode]++;
                                                 }
-                                                else if (!includePrimArraysInGraph && primArraySizes != null)
+                                                else if (dstNode < 0)
                                                 {
-                                                    int psz;
-                                                    if (primArraySizes.TryGetValue(refId, out psz))
-                                                    {
-                                                        nodeShallow[srcNode] += psz;
-                                                        primArraySizes.Remove(refId);
-                                                    }
+                                                    NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
                                                 }
                                             }
                                         }
@@ -2187,10 +2181,28 @@ namespace JavaHeapDumpTool
                     }
                 }
 
-                if (primArraySizes != null)
+                // Fold a primitive array only when all strong edges point to it from
+                // the same owner. A second distinct owner (including a static/array
+                // reference) invalidates attribution. Direct roots are accounted separately.
+                // Keep ownership intact when an owner has too many arrays for its 32-bit
+                // node weight: count such leaves for reachability, but report retained as
+                // approximate instead of allowing a wrapped negative weight.
+                List<KeyValuePair<int, int>> unfoldedOwnedPrimitives = null;
+                if (prunedPrimitives != null)
                 {
-                    primArraySizes.Clear();
-                    primArraySizes = null;
+                    foreach (PrunedPrimitive entry in prunedPrimitives.Values)
+                    {
+                        if (entry.Owner <= 0) continue;
+                        if ((long)nodeShallow[entry.Owner] + entry.Bytes <= int.MaxValue)
+                        {
+                            nodeShallow[entry.Owner] += entry.Bytes;
+                        }
+                        else
+                        {
+                            if (unfoldedOwnedPrimitives == null) unfoldedOwnedPrimitives = new List<KeyValuePair<int, int>>();
+                            unfoldedOwnedPrimitives.Add(new KeyValuePair<int, int>(entry.Owner, entry.Bytes));
+                        }
+                    }
                 }
 
                 // Pack CSR outgoing adjacency lists
@@ -2246,12 +2258,60 @@ namespace JavaHeapDumpTool
                         unreachBytes += nodeShallow[i];
                     }
                 }
-                result.ReachableObjects = reachableCount;
+                long reachableObjects = reachableCount;
+                if (prunedPrimitives != null)
+                {
+                    long ambiguous = primArrayDumpCount - prunedPrimitives.Count;
+                    long sharedBytes = 0;
+                    foreach (PrunedPrimitive entry in prunedPrimitives.Values)
+                    {
+                        if (entry.Owner == 0)
+                        {
+                            reachableObjects++;
+                            reachBytes += entry.Bytes;
+                        }
+                        else if (entry.Owner == PrimitiveNoOwner)
+                        {
+                            unreachObjs++;
+                            unreachBytes += entry.Bytes;
+                        }
+                        else if (entry.Owner == PrimitiveShared)
+                        {
+                            ambiguous++;
+                            sharedBytes += entry.Bytes;
+                        }
+                        else if (idom[entry.Owner] >= 0)
+                            reachableObjects++; // Folded bytes are already in nodeShallow.
+                        else
+                            unreachObjs++;
+                    }
+                    int unfoldedCount = 0;
+                    if (unfoldedOwnedPrimitives != null)
+                    {
+                        unfoldedCount = unfoldedOwnedPrimitives.Count;
+                        foreach (KeyValuePair<int, int> entry in unfoldedOwnedPrimitives)
+                        {
+                            // These leaves were counted above but not folded into nodeShallow.
+                            if (idom[entry.Key] >= 0) reachBytes += entry.Value;
+                            else unreachBytes += entry.Value;
+                        }
+                        unfoldedOwnedPrimitives = null;
+                    }
+                    if (ambiguous > 0 || unfoldedCount > 0)
+                        result.Warnings.Add(string.Format(
+                            "Pruned-Leaf-Graph: retained sizes are lower-bound estimates. {0:N0} primitive arrays had multiple owners or exceeded the tracking limit ({1:N0} known shared bytes); these arrays are omitted from holder and reachability totals. {2:N0} exclusively owned array weights could not fit in their owner's graph node and were omitted from retained size only. Use Full mode when exact attribution is required.",
+                            ambiguous, sharedBytes, unfoldedCount));
+                    prunedPrimitives = null;
+                }
+                result.ReachableObjects = reachableObjects;
                 result.ReachableShallowBytes = reachBytes;
                 result.UnreachableObjects = unreachObjs;
                 result.UnreachableShallowBytes = unreachBytes;
+                // In Pruned mode the known-reachable bytes can be only a lower bound; do
+                // not inflate retained percentages by dividing by an incomplete denominator.
+                long retainedHeapReference = includePrimArraysInGraph && reachBytes > 0 ? reachBytes : totalShallow;
 
-                // Compute exact (non-double-counted) Class Retained Sizes & ClassLoader Retained Sizes!
+                // Compute class and class-loader retained sizes over the selected graph.
                 Dictionary<long, long> clRetainedMap;
                 Dictionary<int, List<int>> domChildrenSample;
                 ComputeExactClassAndLoaderRetainedSizes(
@@ -2265,25 +2325,25 @@ namespace JavaHeapDumpTool
                 BuildTopDominatorSuspects(
                     result, nodeCount, idom, retainedBytes, nodeObjIds, nodeClassIdx, nodeShallow,
                     outOffsets, outTargets, outFieldIdx, predOffsets, predSources,
-                    classList, nodeToRoot, threadsBySerial, reachBytes > 0 ? reachBytes : totalShallow);
+                    classList, nodeToRoot, threadsBySerial, retainedHeapReference);
 
                 // Build ClassLoader Diagnostics (WAR attribution + Duplicate ClassLoader Leak detection)
                 BuildClassLoaderDiagnostics(
                     result, classList, classLoaderNames, clRetainedMap, idMap, idom,
                     outOffsets, outTargets, outFieldIdx, predOffsets, predSources,
-                    nodeObjIds, nodeClassIdx, nodeKind, nodeToRoot, threadsBySerial, reachBytes > 0 ? reachBytes : totalShallow);
+                    nodeObjIds, nodeClassIdx, nodeKind, nodeToRoot, threadsBySerial, retainedHeapReference);
 
                 // Build Static Field Holders
                 BuildStaticHolderDiagnostics(
                     result, classList, idMap, idom, retainedBytes, nodeShallow, nodeClassIdx,
-                    reachBytes > 0 ? reachBytes : totalShallow);
+                    retainedHeapReference);
 
                 // Build Oversized Collections
                 BuildCollectionDiagnostics(
                     result, collectionCandidates, arrayLengths, sampledArrayElems, sampledMapNodes,
                     idMap, idom, retainedBytes, nodeObjIds, nodeClassIdx, nodeKind,
                     outOffsets, outTargets, outFieldIdx, predOffsets, predSources,
-                    classList, nodeToRoot, threadsBySerial, reachBytes > 0 ? reachBytes : totalShallow);
+                    classList, nodeToRoot, threadsBySerial, retainedHeapReference);
 
                 // Build ThreadLocal Diagnostics
                 BuildThreadLocalDiagnostics(
@@ -2453,6 +2513,31 @@ namespace JavaHeapDumpTool
             reader.Skip((long)ifCount * (idSize + 1));
         }
 
+        private const int PrimitiveNoOwner = -1;
+        private const int PrimitiveShared = -2;
+
+        private struct PrunedPrimitive
+        {
+            public int Bytes;
+            // 0 means a direct GC root; > 0 is the sole owning graph node.
+            public int Owner;
+        }
+
+        private static void NotePrunedPrimitiveReference(Dictionary<long, PrunedPrimitive> arrays, long id, int owner)
+        {
+            PrunedPrimitive entry;
+            if (arrays == null || !arrays.TryGetValue(id, out entry) ||
+                entry.Owner == 0 || entry.Owner == owner) return;
+            // Direct roots are independently live, whether or not anyone else refers to them.
+            if (owner == 0 || entry.Owner == PrimitiveNoOwner)
+                entry.Owner = owner;
+            else if (entry.Owner == PrimitiveShared)
+                return;
+            else
+                entry.Owner = PrimitiveShared;
+            arrays[id] = entry;
+        }
+
         private static void ResolveInheritedFields(ClassMeta cm, Dictionary<long, ClassMeta> classById, int idSize)
         {
             if (cm.FieldsResolved) return;
@@ -2475,6 +2560,9 @@ namespace JavaHeapDumpTool
                         all.Add(fd);
                         if (fd.Type == TYPE_OBJECT)
                         {
+                            if (cur.ClassLoaderId == 0 && cur.FormattedName == "java.lang.ref.Reference" &&
+                                fd.Name == "referent")
+                                cm.NonStrongReferentFieldIndex = refOffsets.Count;
                             refNames.Add(fd.Name);
                             refOffsets.Add(offset);
                         }

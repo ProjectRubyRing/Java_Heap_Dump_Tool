@@ -47,6 +47,8 @@ namespace JavaHeapDumpTool
         public List<string> Warnings { get; set; }
         public Dictionary<string, HistogramEntry> Classes { get; set; }
         public HprofAnalysisResult HprofDetail { get; set; }
+        // A missing row is not a zero count when the histogram is incomplete.
+        public bool IsIncompleteHistogram { get; set; }
 
         public SnapshotData()
         {
@@ -93,6 +95,7 @@ namespace JavaHeapDumpTool
         // HPROF enriched metrics
         public long BeforeRetainedBytes { get; set; }
         public long LatestRetainedBytes { get; set; }
+        public bool HasLatestRetained { get; set; }
         public long RetainedDeltaBytes { get; set; }
         // True only when RetainedDeltaBytes is a real Before-HPROF vs After-HPROF retained delta.
         // When false (no baseline HPROF) RetainedDeltaBytes is 0 and must not be interpreted
@@ -183,6 +186,8 @@ namespace JavaHeapDumpTool
         private static readonly Regex RowRegex = new Regex(
             @"^\s*(\d+):\s+([\d,]+)\s+([\d,]+)\s+(\S+)(?:\s+\(([^)]+)\))?\s*$",
             RegexOptions.Compiled);
+        private static readonly Regex HeaderRegex = new Regex(@"^\s*num\s+#instances\s+#bytes\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex PidLineRegex = new Regex(@"^\s*\d+:\s*$", RegexOptions.Compiled);
         private static readonly Regex TotalRegex = new Regex(
             @"^\s*Total\s+([\d,]+)\s+([\d,]+)\s*$",
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -214,6 +219,9 @@ namespace JavaHeapDumpTool
             long declaredTotalBytes = -1;
             int parsedRows = 0;
             int skippedRows = 0;
+            int totalLines = 0;
+            bool foundRowAfterTotal = false;
+            bool foundHeader = false;
 
             using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
             using (Stream input = filePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)
@@ -229,6 +237,15 @@ namespace JavaHeapDumpTool
                     if (line.IndexOf('\x1B') >= 0) line = AnsiRegex.Replace(line, "");
                     line = line.TrimEnd('\r', '\n');
                     if (line.Length == 0) continue;
+
+                    if (HeaderRegex.IsMatch(line))
+                    {
+                        foundHeader = true;
+                        continue;
+                    }
+                    // jcmd writes "<pid>:" before the header; an empty numbered
+                    // row after the header, however, is a damaged table row.
+                    if (!foundHeader && parsedRows == 0 && totalLines == 0 && PidLineRegex.IsMatch(line)) continue;
 
                     Match m = RowRegex.Match(line);
                     if (m.Success)
@@ -283,8 +300,9 @@ namespace JavaHeapDumpTool
                             };
                         }
 
-                        sumInstances += inst;
-                        sumBytes += bytes;
+                        if (totalLines > 0) foundRowAfterTotal = true;
+                        sumInstances = checked(sumInstances + inst);
+                        sumBytes = checked(sumBytes + bytes);
                         parsedRows++;
                         continue;
                     }
@@ -292,6 +310,7 @@ namespace JavaHeapDumpTool
                     Match tm = TotalRegex.Match(line);
                     if (tm.Success)
                     {
+                        totalLines++;
                         try
                         {
                             declaredTotalInst = long.Parse(tm.Groups[1].Value.Replace(",", ""), CultureInfo.InvariantCulture);
@@ -320,7 +339,7 @@ namespace JavaHeapDumpTool
             }
 
             if (parsedRows == 0)
-                snap.Warnings.Add("No valid GC.class_histogram class lines were parsed from this file.");
+                snap.Warnings.Add("有効な GC.class_histogram のクラス行がありません。");
 
             if (skippedRows > 0)
                 snap.Warnings.Add(string.Format(
@@ -340,6 +359,11 @@ namespace JavaHeapDumpTool
             {
                 snap.Warnings.Add("No Total line was found; the histogram may be truncated (e.g. interrupted capture). Totals are the sum of parsed class lines only.");
             }
+
+            if (totalLines > 1 || foundRowAfterTotal)
+                snap.Warnings.Add("The histogram has multiple Total lines or data rows after Total.");
+            snap.IsIncompleteHistogram = parsedRows == 0 || skippedRows > 0 || totalLines != 1 ||
+                foundRowAfterTotal || declaredTotalInst != sumInstances || declaredTotalBytes != sumBytes;
 
             snap.TotalInstances = declaredTotalInst >= 0 ? declaredTotalInst : sumInstances;
             snap.TotalBytes = declaredTotalBytes >= 0 ? declaredTotalBytes : sumBytes;
@@ -473,25 +497,124 @@ namespace JavaHeapDumpTool
                 if (cmp != 0) return cmp;
                 return a.TimestampUtc.CompareTo(b.TimestampUtc);
             });
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                SnapshotData snapshot = ordered[i];
+                if (snapshot.IsIncompleteHistogram)
+                    throw new InvalidDataException(string.Format(
+                        "ヒストグラムが不完全なため、リーク判定を中止しました: {0}。{1}",
+                        string.IsNullOrEmpty(snapshot.FilePath) ? DescribeSnapshot(snapshot) : snapshot.FilePath,
+                        string.Join(" ", snapshot.Warnings.ToArray())));
+            }
             report.Snapshots = ordered;
             report.HasMultipleSnapshots = (ordered.Count >= 2);
 
-            // Identify Primary (latest/After) HPROF and Baseline (earliest/Before) HPROF
-            HprofAnalysisResult primaryHprof = null;
-            HprofAnalysisResult baselineHprof = null;
-            HashSet<string> warSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            // Identify Before / During(Peak) / After snapshot indices
+            int beforeIdx = 0;
+            int afterIdx = ordered.Count - 1;
+            List<int> duringIndices = new List<int>();
 
             for (int i = 0; i < ordered.Count; i++)
             {
-                if (ordered[i].HprofDetail != null)
+                if (string.Equals(ordered[i].Phase, "Before", StringComparison.OrdinalIgnoreCase))
                 {
-                    if (baselineHprof == null) baselineHprof = ordered[i].HprofDetail;
-                    primaryHprof = ordered[i].HprofDetail;
-                    for (int w = 0; w < ordered[i].HprofDetail.DetectedWars.Count; w++)
-                        warSet.Add(ordered[i].HprofDetail.DetectedWars[w]);
+                    beforeIdx = i;
+                    break;
                 }
             }
-            if (baselineHprof == primaryHprof) baselineHprof = null;
+            for (int i = ordered.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(ordered[i].Phase, "After", StringComparison.OrdinalIgnoreCase))
+                {
+                    afterIdx = i;
+                    break;
+                }
+            }
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                if (string.Equals(ordered[i].Phase, "During", StringComparison.OrdinalIgnoreCase))
+                    duringIndices.Add(i);
+            }
+            // Two snapshots can never contain a separate During (peak) point: the second one is the After/end state.
+            // Otherwise the same snapshot would be used as both Peak and After (Unreclaimed Ratio = 100% artefact).
+            if (ordered.Count == 2 && duringIndices.Count > 0)
+            {
+                duringIndices.Clear();
+                report.AnalysisNotes.Add("スナップショットが2件のため During ラベルは使用せず、Before→After の2時点比較として分析しました。");
+            }
+            // If >= 3 snapshots and no explicit "During" labels, treat middle snapshots as During.
+            // Snapshots explicitly labeled Before/After (e.g. Before HPROF + Before histogram + After HPROF) are NOT a During point.
+            if (duringIndices.Count == 0 && ordered.Count >= 3)
+            {
+                for (int i = beforeIdx + 1; i < afterIdx; i++)
+                {
+                    if (IsBeforeOrAfterPhase(ordered[i].Phase)) continue;
+                    duringIndices.Add(i);
+                }
+            }
+
+            int peakDuringIdx = -1;
+            long peakTotalBytes = ordered[beforeIdx].TotalBytes;
+            for (int i = 0; i < duringIndices.Count; i++)
+            {
+                int idx = duringIndices[i];
+                if (peakDuringIdx < 0 || ordered[idx].TotalBytes > peakTotalBytes)
+                {
+                    peakTotalBytes = ordered[idx].TotalBytes;
+                    peakDuringIdx = idx;
+                }
+            }
+
+            report.BeforeSnapshotIndex = beforeIdx;
+            report.PeakDuringSnapshotIndex = peakDuringIdx;
+            report.AfterSnapshotIndex = afterIdx;
+            report.HasDuringPhase = (duringIndices.Count > 0);
+            report.HasTrendMetrics = report.HasDuringPhase && ordered.Count >= 3;
+            if (ordered.Count < 2)
+            {
+                report.ComparisonMode = "SINGLE";
+            }
+            else if (report.HasDuringPhase)
+            {
+                report.ComparisonMode = "TIME_SERIES";
+            }
+            else
+            {
+                report.ComparisonMode = "BEFORE_AFTER";
+                report.AnalysisNotes.Add(string.Format(
+                    "2時点比較モード (Before: {0} → After: {1}): 試験後残存率・During Peak・Before→During/During→After 差分・単調増加率は、試験中 (During) を含む3時点以上が必要なため N/A と表示します。リーク判定は Before→After の純増・増加率・新規出現クラス・HPROF Retained Size に基づきます。",
+                    DescribeSnapshot(ordered[beforeIdx]), DescribeSnapshot(ordered[afterIdx])));
+                if (beforeIdx > afterIdx)
+                {
+                    report.AnalysisNotes.Add("入力順序が After → Before になっていたため、フェーズラベルに従って Before→After の差分を算出しました。");
+                }
+            }
+            // A Before/During dump is only historical evidence. Never attach its
+            // retained sizes, root paths or structural verdicts to the final phase.
+            SnapshotData primarySnapshot = FindHprofForEndpoint(ordered, afterIdx, "After");
+            SnapshotData baselineSnapshot = primarySnapshot == null || !report.HasMultipleSnapshots
+                ? null : FindHprofForEndpoint(ordered, beforeIdx, "Before");
+            HprofAnalysisResult primaryHprof = primarySnapshot == null ? null : primarySnapshot.HprofDetail;
+            HprofAnalysisResult baselineHprof = baselineSnapshot == null ? null : baselineSnapshot.HprofDetail;
+            bool primaryHasRetained = HasComputedRetained(primaryHprof);
+            bool comparableRetained = primaryHasRetained && HasComputedRetained(baselineHprof) &&
+                IsPrunedGraph(primaryHprof) == IsPrunedGraph(baselineHprof);
+
+            bool hasAnyHprof = false;
+            HashSet<string> warSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                HprofAnalysisResult h = ordered[i].HprofDetail;
+                if (h == null) continue;
+                hasAnyHprof = true;
+                for (int w = 0; w < h.DetectedWars.Count; w++) warSet.Add(h.DetectedWars[w]);
+            }
+            if (primaryHprof == null && hasAnyHprof)
+                report.AnalysisNotes.Add("試験後 (After) の HPROF がないため、Before/During の Retained Size・GC Root 経路・構造診断は試験後の採点や所見に使用していません。試験後の保持情報は未測定です。");
+            if (primaryHprof != null && report.HasMultipleSnapshots)
+                report.AnalysisNotes.Add("試験後の HPROF 証拠: " + DescribeSnapshot(primarySnapshot) + "。Retained Size と GC Root 経路は、このダンプ取得時点の情報です。");
+            if (primaryHprof != null && !primaryHasRetained)
+                report.AnalysisNotes.Add("使用した HPROF の分析モードでは Retained Size および GC Root 経路は未測定です。");
 
             report.HasHprof = (primaryHprof != null);
             report.PrimaryHprof = primaryHprof;
@@ -586,7 +709,7 @@ namespace JavaHeapDumpTool
                 }
             }
 
-            if (baselineHprof != null)
+            if (comparableRetained)
             {
                 for (int i = 0; i < baselineHprof.ClassStats.Count; i++)
                 {
@@ -594,101 +717,6 @@ namespace JavaHeapDumpTool
                     long prevR;
                     baselineRetainedMap[cs.ClassName] = baselineRetainedMap.TryGetValue(cs.ClassName, out prevR)
                         ? (prevR + cs.RetainedBytes) : cs.RetainedBytes;
-                }
-            }
-
-            // Identify Before / During(Peak) / After snapshot indices
-            int beforeIdx = 0;
-            int afterIdx = ordered.Count - 1;
-            List<int> duringIndices = new List<int>();
-
-            for (int i = 0; i < ordered.Count; i++)
-            {
-                if (string.Equals(ordered[i].Phase, "Before", StringComparison.OrdinalIgnoreCase))
-                {
-                    beforeIdx = i;
-                    break;
-                }
-            }
-            for (int i = ordered.Count - 1; i >= 0; i--)
-            {
-                if (string.Equals(ordered[i].Phase, "After", StringComparison.OrdinalIgnoreCase))
-                {
-                    afterIdx = i;
-                    break;
-                }
-            }
-            for (int i = 0; i < ordered.Count; i++)
-            {
-                if (string.Equals(ordered[i].Phase, "During", StringComparison.OrdinalIgnoreCase))
-                    duringIndices.Add(i);
-            }
-            // Two snapshots can never contain a separate During (peak) point: the second one is the After/end state.
-            // Otherwise the same snapshot would be used as both Peak and After (Unreclaimed Ratio = 100% artefact).
-            if (ordered.Count == 2 && duringIndices.Count > 0)
-            {
-                duringIndices.Clear();
-                report.AnalysisNotes.Add("スナップショットが2件のため During ラベルは使用せず、Before→After の2時点比較として分析しました。");
-            }
-            // If >= 3 snapshots and no explicit "During" labels, treat middle snapshots as During.
-            // Snapshots explicitly labeled Before/After (e.g. Before HPROF + Before histogram + After HPROF) are NOT a During point.
-            if (duringIndices.Count == 0 && ordered.Count >= 3)
-            {
-                for (int i = beforeIdx + 1; i < afterIdx; i++)
-                {
-                    if (IsBeforeOrAfterPhase(ordered[i].Phase)) continue;
-                    duringIndices.Add(i);
-                }
-            }
-
-            int peakDuringIdx = -1;
-            long peakTotalBytes = ordered[beforeIdx].TotalBytes;
-            for (int i = 0; i < duringIndices.Count; i++)
-            {
-                int idx = duringIndices[i];
-                if (peakDuringIdx < 0 || ordered[idx].TotalBytes > peakTotalBytes)
-                {
-                    peakTotalBytes = ordered[idx].TotalBytes;
-                    peakDuringIdx = idx;
-                }
-            }
-
-            report.BeforeSnapshotIndex = beforeIdx;
-            report.PeakDuringSnapshotIndex = peakDuringIdx;
-            report.AfterSnapshotIndex = afterIdx;
-            report.HasDuringPhase = (duringIndices.Count > 0);
-            report.HasTrendMetrics = report.HasDuringPhase && ordered.Count >= 3;
-            if (ordered.Count < 2)
-            {
-                report.ComparisonMode = "SINGLE";
-            }
-            else if (report.HasDuringPhase)
-            {
-                report.ComparisonMode = "TIME_SERIES";
-            }
-            else
-            {
-                report.ComparisonMode = "BEFORE_AFTER";
-                report.AnalysisNotes.Add(string.Format(
-                    "2時点比較モード (Before: {0} → After: {1}): 試験後残存率・During Peak・Before→During/During→After 差分・単調増加率は、試験中 (During) を含む3時点以上が必要なため N/A と表示します。リーク判定は Before→After の純増・増加率・新規出現クラス・HPROF Retained Size に基づきます。",
-                    DescribeSnapshot(ordered[beforeIdx]), DescribeSnapshot(ordered[afterIdx])));
-                if (beforeIdx > afterIdx)
-                {
-                    report.AnalysisNotes.Add("入力順序が After → Before になっていたため、フェーズラベルに従って Before→After の差分を算出しました。");
-                }
-            }
-            if (primaryHprof != null && ordered.Count >= 2)
-            {
-                for (int i = ordered.Count - 1; i >= 0; i--)
-                {
-                    if (ordered[i].HprofDetail == primaryHprof)
-                    {
-                        if (string.Equals(ordered[i].Phase, "Before", StringComparison.OrdinalIgnoreCase))
-                        {
-                            report.AnalysisNotes.Add("HPROF は試験前 (Before) のスナップショットのみです。Retained Size・GC Root 経路・WAR/JBoss 診断の各シートは試験前時点の値であり、試験後の状態ではありません。");
-                        }
-                        break;
-                    }
                 }
             }
 
@@ -728,9 +756,11 @@ namespace JavaHeapDumpTool
             }
 
             int snapCount = ordered.Count;
-            long finalHeapRef = Math.Max(1L, primaryHprof != null && primaryHprof.ReachableShallowBytes > 0
-                ? primaryHprof.ReachableShallowBytes
-                : report.FinalTotalBytes);
+            long finalHeapRef = Math.Max(1L, report.FinalTotalBytes);
+            long retainedHeapRef = primaryHasRetained
+                ? Math.Max(1L, !IsPrunedGraph(primaryHprof) && primaryHprof.ReachableShallowBytes > 0
+                    ? primaryHprof.ReachableShallowBytes : primaryHprof.TotalShallowBytes)
+                : 1L;
 
             List<TimeSeriesClassRow> allRows = new List<TimeSeriesClassRow>(allClasses.Count);
 
@@ -838,13 +868,14 @@ namespace JavaHeapDumpTool
 
                 // Enrich with HPROF Retained Size & GC Root Path
                 long latestRet;
-                if (primaryRetainedMap.TryGetValue(clsName, out latestRet))
+                if (primaryHasRetained && primaryRetainedMap.TryGetValue(clsName, out latestRet))
                 {
+                    row.HasLatestRetained = true;
                     row.LatestRetainedBytes = latestRet;
-                    row.LatestRetainedPercent = Math.Round(100.0 * latestRet / finalHeapRef, 2);
+                    row.LatestRetainedPercent = Math.Round(100.0 * latestRet / retainedHeapRef, 2);
                 }
                 long baseRet;
-                if (baselineRetainedMap.TryGetValue(clsName, out baseRet))
+                if (row.HasLatestRetained && baselineRetainedMap.TryGetValue(clsName, out baseRet))
                 {
                     row.BeforeRetainedBytes = baseRet;
                     row.RetainedDeltaBytes = row.LatestRetainedBytes - baseRet;
@@ -935,6 +966,37 @@ namespace JavaHeapDumpTool
             // Synthesize Executive Findings & Overall Verdict
             BuildExecutiveFindings(report, opts);
             return report;
+        }
+
+        private static SnapshotData FindHprofForEndpoint(List<SnapshotData> ordered, int endpoint, string phase)
+        {
+            SnapshotData at = ordered[endpoint];
+            if (ordered.Count == 1) return at.HprofDetail == null ? null : at;
+            if (at.HprofDetail != null &&
+                (string.Equals(at.Phase, phase, StringComparison.OrdinalIgnoreCase) ||
+                 string.IsNullOrEmpty(at.Phase) ||
+                 string.Equals(at.Phase, "Unknown", StringComparison.OrdinalIgnoreCase)))
+                return at;
+            if (!string.Equals(at.Phase, phase, StringComparison.OrdinalIgnoreCase)) return null;
+            // A histogram and an HPROF may be intentionally captured separately
+            // in the same explicit phase. Use the closest point by sequence within that phase.
+            int direction = phase == "After" ? -1 : 1;
+            for (int i = endpoint + direction; i >= 0 && i < ordered.Count; i += direction)
+            {
+                if (!string.Equals(ordered[i].Phase, phase, StringComparison.OrdinalIgnoreCase)) continue;
+                if (ordered[i].HprofDetail != null) return ordered[i];
+            }
+            return null;
+        }
+
+        private static bool IsPrunedGraph(HprofAnalysisResult hprof)
+        {
+            return hprof != null && (hprof.AnalysisModeUsed ?? "").StartsWith("Pruned-Leaf-Graph", StringComparison.Ordinal);
+        }
+
+        private static bool HasComputedRetained(HprofAnalysisResult hprof)
+        {
+            return hprof != null && (string.Equals(hprof.AnalysisModeUsed, "Full-Graph", StringComparison.Ordinal) || IsPrunedGraph(hprof));
         }
 
         private static bool IsBeforeOrAfterPhase(string phase)
@@ -1204,10 +1266,10 @@ namespace JavaHeapDumpTool
                     Severity = s.RiskLevel,
                     Category = ClassClassifier.IsActionableAppLayer(s.Layer) ? "WARクラス増大/滞留" : "JDK/FWオブジェクト滞留",
                     TargetProgram = s.ClassName + (string.IsNullOrEmpty(s.SuspectedHolder) ? "" : (" (保持元: " + s.SuspectedHolder + ")")),
-                    EvidenceSummary = string.Format("スコア {0}/100 | 純増 {1:+0.00;-0.00;0.00} MB | 残存率 {2} | Retained {3:0.00} MB",
+                    EvidenceSummary = string.Format("スコア {0}/100 | 純増 {1:+0.00;-0.00;0.00} MB | 残存率 {2} | Retained {3}",
                         s.LeakScore, s.NetGrowthBytes / (1024.0 * 1024.0),
                         (report.HasDuringPhase && s.HasUnreclaimedRatio) ? string.Format("{0:0.0}%", s.UnreclaimedRatio * 100.0) : "N/A",
-                        s.LatestRetainedBytes / (1024.0 * 1024.0)),
+                        s.HasLatestRetained ? string.Format("{0:0.00} MB", s.LatestRetainedBytes / (1024.0 * 1024.0)) : "N/A"),
                     RootCausePath = string.IsNullOrEmpty(s.ShortestPathToGcRoot) ? "(HPROF未指定または経路未検出)" : s.ShortestPathToGcRoot,
                     RecommendedAction = s.Diagnosis
                 });

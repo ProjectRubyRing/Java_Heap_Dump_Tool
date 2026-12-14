@@ -432,7 +432,7 @@ function New-ComTopSuspectMatrix {
         $mat2[$i, 2] = $x.LeakScore
         $mat2[$i, 3] = $x.RiskLevel
         $mat2[$i, 4] = ConvertTo-MbValue $x.NetGrowthBytes
-        $mat2[$i, 5] = ConvertTo-MbValue $x.LatestRetainedBytes
+        $mat2[$i, 5] = if ($x.HasLatestRetained) { ConvertTo-MbValue $x.LatestRetainedBytes } else { 'N/A' }
         $mat2[$i, 6] = ConvertTo-MbValue $x.BeforeBytes
         $mat2[$i, 7] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $x.PeakDuringBytes } else { 'N/A' }
         $mat2[$i, 8] = ConvertTo-MbValue $x.AfterBytes
@@ -462,8 +462,8 @@ function New-ComSuspectRankingMatrix {
         $mat[$i, 11] = if ($s.IsNewClass) { 'NEW' } else { $s.GrowthPercent / 100.0 }
         $mat[$i, 12] = if ($Report.HasDuringPhase -and $s.HasUnreclaimedRatio) { $s.UnreclaimedRatio } else { 'N/A' }
         $mat[$i, 13] = if ($Report.HasTrendMetrics) { $s.MonotonicityRatio } else { 'N/A' }
-        $mat[$i, 14] = ConvertTo-MbValue $s.LatestRetainedBytes
-        $mat[$i, 15] = $s.LatestRetainedPercent / 100.0
+        $mat[$i, 14] = if ($s.HasLatestRetained) { ConvertTo-MbValue $s.LatestRetainedBytes } else { 'N/A' }
+        $mat[$i, 15] = if ($s.HasLatestRetained) { $s.LatestRetainedPercent / 100.0 } else { 'N/A' }
         $mat[$i, 16] = Protect-ExcelCellText $(if ([string]::IsNullOrEmpty($s.SuspectedHolder)) { '-' } else { $s.SuspectedHolder })
         $detail = if ([string]::IsNullOrEmpty($s.ShortestPathToGcRoot)) { $s.Diagnosis } else { $s.Diagnosis + "`n[GC Root] " + $s.ShortestPathToGcRoot }
         $mat[$i, 17] = Protect-ExcelCellText $detail
@@ -835,7 +835,8 @@ function Export-HeapAnalysisExcelCom {
                     $ch2.ChartType = $script:XL_BAR_CLUSTERED
                     $ch2.HasTitle = $true
                     $ct2 = $ch2.ChartTitle
-                    $ct2.Text = 'リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)'
+                    $hasRetainedSeries = @($Report.LeakSuspects | Select-Object -First 10 | Where-Object { $_.HasLatestRetained }).Count -gt 0
+                    $ct2.Text = if ($hasRetainedSeries) { 'リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)' } else { 'リーク容疑クラス TOP10: 純増(MB)' }
                     $ch2.HasLegend = $true
                     $lg2 = $ch2.Legend
                     $lg2.Position = $script:XL_LEGEND_BOTTOM
@@ -849,13 +850,15 @@ function Export-HeapAnalysisExcelCom {
                     $fcObj.RGB = ConvertTo-ExcelBgrColor '#C00000'
                     Release-ComObjectSafe $fcObj; Release-ComObjectSafe $fl; Release-ComObjectSafe $fmt
 
-                    $b2 = $sc2.NewSeries()
-                    $b2.Name = 'Retained(MB)'
-                    $xr = $ws01.Range("A${topStart}:A${topEnd}"); $b2.XValues = $xr; Release-ComObjectSafe $xr
-                    $vr = $ws01.Range("F${topStart}:F${topEnd}"); $b2.Values = $vr; Release-ComObjectSafe $vr
-                    $fmt = $b2.Format; $fl = $fmt.Fill; $fcObj = $fl.ForeColor
-                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#2E75B6'
-                    Release-ComObjectSafe $fcObj; Release-ComObjectSafe $fl; Release-ComObjectSafe $fmt
+                    if ($hasRetainedSeries) {
+                        $b2 = $sc2.NewSeries()
+                        $b2.Name = 'Retained(MB)'
+                        $xr = $ws01.Range("A${topStart}:A${topEnd}"); $b2.XValues = $xr; Release-ComObjectSafe $xr
+                        $vr = $ws01.Range("F${topStart}:F${topEnd}"); $b2.Values = $vr; Release-ComObjectSafe $vr
+                        $fmt = $b2.Format; $fl = $fmt.Fill; $fcObj = $fl.ForeColor
+                        $fcObj.RGB = ConvertTo-ExcelBgrColor '#2E75B6'
+                        Release-ComObjectSafe $fcObj; Release-ComObjectSafe $fl; Release-ComObjectSafe $fmt
+                    }
                 }
                 catch {}
                 finally {
