@@ -213,6 +213,27 @@ public static class Program
                 transientRow != null ? transientRow.LeakScore : -1,
                 transientRow != null ? transientRow.RiskLevel : "null"));
 
+        // 4b. Two-file (Before / After only) comparison on real OpenJDK 21 HPROFs
+        List<SnapshotData> twoSnaps = new List<SnapshotData>();
+        SnapshotData t1 = HistogramParser.FromHprofResult(hpBefore); t1.SequenceOrder = 1; twoSnaps.Add(t1);
+        SnapshotData t2 = HistogramParser.FromHprofResult(hpAfter);  t2.SequenceOrder = 2; twoSnaps.Add(t2);
+        CombinedAnalysisReport twoReport = LeakAnalyzer.AnalyzeSnapshots(twoSnaps, new ScoringOptions());
+        Assert(twoReport.ComparisonMode == "BEFORE_AFTER" && !twoReport.HasDuringPhase && !twoReport.HasTrendMetrics &&
+               twoReport.PeakDuringSnapshotIndex == -1 && twoReport.BeforeSnapshotIndex == 0 && twoReport.AfterSnapshotIndex == 1,
+            "Two-file (Before/After HPROF) report runs in BEFORE_AFTER mode (no During, trend metrics N/A) (Mode=" + twoReport.ComparisonMode + ")");
+        TimeSeriesClassRow twoDto = null;
+        for (int i = 0; i < twoReport.TimeSeriesRows.Count; i++)
+        {
+            if (twoReport.TimeSeriesRows[i].ClassName == "com.example.orderapp.WarOrderDto") twoDto = twoReport.TimeSeriesRows[i];
+        }
+        Assert(twoReport.OverallVerdict == "CRITICAL" && twoDto != null && twoDto.Layer == "WAR:order-app.war" && twoDto.NetGrowthBytes > 0 && twoDto.LeakScore >= 55,
+            string.Format("Two-file comparison still detects WarOrderDto WAR leak (Verdict={0}, Score={1}, NetGrowth={2:0.00} MB)",
+                twoReport.OverallVerdict, twoDto != null ? twoDto.LeakScore : -1, twoDto != null ? twoDto.NetGrowthBytes / 1048576.0 : -1));
+        string twoXlsx = Path.Combine(Path.GetDirectoryName(outXlsx), "TwoFile_HeapLeakReport.xlsx");
+        OpenXmlReportBuilder.Generate(twoReport, twoXlsx, "Meiryo UI", true);
+        Assert(File.Exists(twoXlsx) && new FileInfo(twoXlsx).Length > 10000,
+            string.Format("Generated two-file (Before/After) Excel workbook ({0:N0} bytes)", new FileInfo(twoXlsx).Length));
+
         // 5. Generate full 9-sheet Excel report
         OpenXmlReportBuilder.Generate(report, outXlsx, "Meiryo UI", true);
         Assert(File.Exists(outXlsx) && new FileInfo(outXlsx).Length > 10000,

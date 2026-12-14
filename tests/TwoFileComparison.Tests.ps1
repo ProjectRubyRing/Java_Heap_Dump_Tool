@@ -1,0 +1,355 @@
+﻿#Requires -Version 5.1
+<#
+.SYNOPSIS
+    試験前 (Before) / 試験後 (After) の 2 ファイルだけで分析する「2時点比較モード」の回帰テスト。
+    JDK・Excel 不要 (合成 GC.class_histogram + OpenXml エンジン) で、Windows PowerShell 5.1 / PowerShell 7 の両方で動作します。
+
+.DESCRIPTION
+    検証内容:
+      - 2 ファイル (Before / After) で Before→After の純増・増加率・新規/消滅クラス・リーク容疑が算出されること
+      - 3 時点以上が必要な指標 (試験後残存率・During Peak・単調増加率) が N/A になり、0 除算や例外が起きないこと
+      - 同一内容ファイル、空の After、ヘッダのみの After、同一パス指定、逆順のファイル名・マニフェスト
+      - 2 フェーズ (Before×2 / After×2) 入力で After を During と誤推定しないこと
+      - 3 時点 (Before / During / After) 入力の結果が従来どおりであること
+
+.EXAMPLE
+    powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1
+#>
+[CmdletBinding()]
+param()
+
+Set-StrictMode -Version Latest
+$ErrorActionPreference = 'Stop'
+
+$repoRoot = Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path)
+$coreDir  = Join-Path $repoRoot 'src\core'
+$psModDir = Join-Path $repoRoot 'src\powershell'
+$tmpRoot  = Join-Path $repoRoot 'test-output\two_file_tests'
+$mainScript = Join-Path $repoRoot 'Analyze-HeapDumps.ps1'
+
+if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force }
+New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+
+$script:Passed = 0
+$script:Failed = 0
+
+function Write-Section {
+    param([string]$Title)
+    Write-Host ''
+    Write-Host $Title -ForegroundColor Cyan
+}
+
+function Test-Case {
+    param([string]$Name, [scriptblock]$Condition)
+    $ok = $false
+    $err = ''
+    try { $ok = [bool](& $Condition) }
+    catch { $ok = $false; $err = $_.Exception.Message }
+    if ($ok) {
+        $script:Passed++
+        Write-Host ("  [PASS] {0}" -f $Name) -ForegroundColor Green
+    }
+    else {
+        $script:Failed++
+        if ($err) { Write-Host ("  [FAIL] {0} (例外: {1})" -f $Name, $err) -ForegroundColor Red }
+        else { Write-Host ("  [FAIL] {0}" -f $Name) -ForegroundColor Red }
+    }
+}
+
+function New-HistogramFile {
+    param([string]$Path, [object[]]$Rows)
+    $sb = New-Object System.Text.StringBuilder
+    [void]$sb.AppendLine('12345:')
+    [void]$sb.AppendLine(' num     #instances         #bytes  class name (module)')
+    [void]$sb.AppendLine('-------------------------------------------------------')
+    $i = 1; $ti = [long]0; $tb = [long]0
+    foreach ($r in $Rows) {
+        [void]$sb.AppendLine(("{0,4}: {1,13} {2,14}  {3}" -f $i, $r[0], $r[1], $r[2]))
+        $ti += [long]$r[0]; $tb += [long]$r[1]; $i++
+    }
+    [void]$sb.AppendLine(("Total {0,13} {1,14}" -f $ti, $tb))
+    [System.IO.File]::WriteAllText($Path, $sb.ToString(), (New-Object System.Text.UTF8Encoding($false)))
+    # ファイル名・タイムスタンプ以外の要因で順序が変わらないよう mtime を固定
+    [System.IO.File]::SetLastWriteTimeUtc($Path, (New-Object DateTime(2026, 12, 14, 0, 0, 0, [System.DateTimeKind]::Utc)))
+}
+
+function Get-RowByName {
+    param($Report, [string]$ClassName)
+    foreach ($r in $Report.TimeSeriesRows) { if ($r.ClassName -eq $ClassName) { return $r } }
+    foreach ($r in $Report.LeakSuspects) { if ($r.ClassName -eq $ClassName) { return $r } }
+    return $null
+}
+
+function Invoke-Analyzer {
+    param([string[]]$Arguments)
+    $exe = (Get-Process -Id $PID).Path
+    $argList = @('-NoProfile')
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $argList += @('-ExecutionPolicy', 'Bypass') }
+    $argList += @('-File', $mainScript)
+    $argList += $Arguments
+    $prevEap = $ErrorActionPreference
+    $ErrorActionPreference = 'Continue'
+    try { $out = & $exe @argList 2>&1 | Out-String }
+    finally { $ErrorActionPreference = $prevEap }
+    return [PSCustomObject]@{ ExitCode = $LASTEXITCODE; Output = $out }
+}
+
+function Get-XlsxSheetXml {
+    param([string]$XlsxPath, [int]$SheetNo)
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $zip = [System.IO.Compression.ZipFile]::OpenRead($XlsxPath)
+    try {
+        $entry = $zip.GetEntry(("xl/worksheets/sheet{0}.xml" -f $SheetNo))
+        $sr = New-Object System.IO.StreamReader($entry.Open(), [System.Text.Encoding]::UTF8)
+        try { return $sr.ReadToEnd() } finally { $sr.Dispose() }
+    }
+    finally { $zip.Dispose() }
+}
+
+function Get-XlsxCellText {
+    param([string]$SheetXml, [string]$CellRef)
+    $m = [regex]::Match($SheetXml, ('<c r="{0}"[^>]*>(.*?)</c>' -f $CellRef))
+    if (-not $m.Success) { return $null }
+    $inner = $m.Groups[1].Value
+    $t = [regex]::Match($inner, '<t[^>]*>(.*?)</t>')
+    if ($t.Success) { return $t.Groups[1].Value }
+    $v = [regex]::Match($inner, '<v>(.*?)</v>')
+    if ($v.Success) { return $v.Groups[1].Value }
+    return $inner
+}
+
+Import-Module (Join-Path $psModDir 'EngineLoader.psm1')   -Force
+Import-Module (Join-Path $psModDir 'InputDiscovery.psm1') -Force
+
+Write-Section '=== 0. エンジンロード ==='
+Initialize-HeapDumpEngine -CoreSourceDir $coreDir -CacheDir (Join-Path $repoRoot '.cache')
+Test-Case 'LeakAnalyzer 型がロードされている' { $null -ne ([System.Management.Automation.PSTypeName]'JavaHeapDumpTool.LeakAnalyzer').Type }
+
+# 合成データ (jcmd GC.class_histogram 形式)
+$beforeRows = @(
+    @(1000, 1000000, '[B (java.base@21.0.5)'),
+    @(500, 20000, 'java.lang.String (java.base@21.0.5)'),
+    @(100, 10000, 'com.example.orderapp.WarOrderDto'),
+    @(50, 5000, 'com.example.orderapp.RemovedOnlyBefore')
+)
+$duringRows = @(
+    @(5000, 5000000, '[B (java.base@21.0.5)'),
+    @(800, 32000, 'java.lang.String (java.base@21.0.5)'),
+    @(30000, 3000000, 'com.example.orderapp.WarOrderDto'),
+    @(1500, 1500000, 'com.example.orderapp.NewOnlyAfter')
+)
+$afterRows = @(
+    @(1000, 1000000, '[B (java.base@21.0.5)'),
+    @(500, 20000, 'java.lang.String (java.base@21.0.5)'),
+    @(60000, 6000000, 'com.example.orderapp.WarOrderDto'),
+    @(3000, 3000000, 'com.example.orderapp.NewOnlyAfter')
+)
+
+$d2 = Join-Path $tmpRoot 'two'
+New-Item -ItemType Directory -Path $d2 -Force | Out-Null
+$b2 = Join-Path $d2 'run01_before_histo.txt'
+$a2 = Join-Path $d2 'run01_after_histo.txt'
+New-HistogramFile -Path $b2 -Rows $beforeRows
+New-HistogramFile -Path $a2 -Rows $afterRows
+
+$aOpts = New-Object JavaHeapDumpTool.AnalysisOptions
+$aOpts.AppPackagePrefixes = @('com.example.orderapp.')
+
+function Invoke-Core {
+    param([object[]]$Inputs)
+    $list = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
+    for ($i = 0; $i -lt $Inputs.Count; $i++) {
+        $it = $Inputs[$i]
+        $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $it.Phase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
+        $snap.SequenceOrder = $i + 1
+        $list.Add($snap)
+    }
+    return [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($list, (New-Object JavaHeapDumpTool.ScoringOptions))
+}
+
+Write-Section '=== 1. 2ファイル (Before / After) のコア分析 ==='
+$in2 = @(Get-SnapshotInputs -InputDir $d2)
+Test-Case '2 件検出・1件目 Before / 2件目 After' { $in2.Count -eq 2 -and $in2[0].Phase -eq 'Before' -and $in2[1].Phase -eq 'After' -and $in2[0].FileName -eq 'run01_before_histo.txt' }
+$rep2 = Invoke-Core -Inputs $in2
+Test-Case 'ComparisonMode = BEFORE_AFTER' { $rep2.ComparisonMode -eq 'BEFORE_AFTER' }
+Test-Case 'During なし・トレンド指標なし (HasDuringPhase / HasTrendMetrics = False, PeakDuringSnapshotIndex = -1)' { (-not $rep2.HasDuringPhase) -and (-not $rep2.HasTrendMetrics) -and $rep2.PeakDuringSnapshotIndex -eq -1 }
+Test-Case 'Before/After インデックス = 0 / 1' { $rep2.BeforeSnapshotIndex -eq 0 -and $rep2.AfterSnapshotIndex -eq 1 }
+Test-Case '総ヒープ純増 = After合計 - Before合計 (8,985,000 bytes)' { $rep2.NetTotalHeapGrowthBytes -eq (10020000 - 1035000) }
+$dto = Get-RowByName -Report $rep2 -ClassName 'com.example.orderapp.WarOrderDto'
+Test-Case 'WarOrderDto の純増 = +5,990,000 bytes / +59,900 件' { $null -ne $dto -and $dto.NetGrowthBytes -eq 5990000 -and $dto.NetGrowthInstances -eq 59900 }
+Test-Case 'WarOrderDto の増加率 = 59,900%' { $null -ne $dto -and [Math]::Abs($dto.GrowthPercent - 59900.0) -lt 0.01 }
+Test-Case 'WarOrderDto が HIGH 以上のリーク容疑 (スコア >= 55)' { $null -ne $dto -and $dto.LeakScore -ge 55 -and ($dto.RiskLevel -eq 'HIGH' -or $dto.RiskLevel -eq 'CRITICAL') }
+$newCls = Get-RowByName -Report $rep2 -ClassName 'com.example.orderapp.NewOnlyAfter'
+Test-Case 'After のみのクラス = 新規 (IsNewClass, Before 0 bytes, 純増 +3,000,000)' { $null -ne $newCls -and $newCls.IsNewClass -and $newCls.BeforeBytes -eq 0 -and $newCls.NetGrowthBytes -eq 3000000 }
+$rmCls = Get-RowByName -Report $rep2 -ClassName 'com.example.orderapp.RemovedOnlyBefore'
+Test-Case 'Before のみのクラス: After 0 / 純増 -5,000 / スコア 0 (例外なし)' { $null -ne $rmCls -and $rmCls.AfterBytes -eq 0 -and $rmCls.NetGrowthBytes -eq -5000 -and $rmCls.LeakScore -eq 0 }
+Test-Case 'リーク容疑 1位が WarOrderDto または NewOnlyAfter' { $rep2.LeakSuspects.Count -gt 0 -and ($rep2.LeakSuspects[0].ClassName -eq 'com.example.orderapp.WarOrderDto' -or $rep2.LeakSuspects[0].ClassName -eq 'com.example.orderapp.NewOnlyAfter') }
+Test-Case '所見の根拠に「残存率 N/A」が出る (100% の擬似値を出さない)' {
+    $okAll = $true; $any = $false
+    foreach ($f in $rep2.Findings) {
+        if ($f.EvidenceSummary -match '残存率') { $any = $true; if ($f.EvidenceSummary -notmatch '残存率 N/A') { $okAll = $false } }
+    }
+    $any -and $okAll
+}
+Test-Case '2時点比較の説明 (AnalysisNotes) が付与される' { $rep2.AnalysisNotes.Count -ge 1 -and ([string]::Join(' ', $rep2.AnalysisNotes.ToArray()) -match 'N/A') }
+Test-Case '数値に NaN / Infinity が含まれない' {
+    $bad = $false
+    foreach ($r in $rep2.TimeSeriesRows) {
+        if ([double]::IsNaN($r.UnreclaimedRatio) -or [double]::IsInfinity($r.UnreclaimedRatio) -or [double]::IsNaN($r.MonotonicityRatio) -or [double]::IsNaN($r.GrowthPercent)) { $bad = $true }
+    }
+    (-not $bad) -and (-not [double]::IsNaN($rep2.TotalUnreclaimedRatio))
+}
+
+Write-Section '=== 2. 2ファイルで片方が During と推定される名前 (t1) ==='
+$dT1 = Join-Path $tmpRoot 't1'
+New-Item -ItemType Directory -Path $dT1 -Force | Out-Null
+New-HistogramFile -Path (Join-Path $dT1 'heap_before.txt') -Rows $beforeRows
+New-HistogramFile -Path (Join-Path $dT1 'heap_t1.txt') -Rows $afterRows
+$inT1 = @(Get-SnapshotInputs -InputDir $dT1 -WarningAction SilentlyContinue)
+Test-Case '2件目が After として扱われる' { $inT1.Count -eq 2 -and $inT1[0].Phase -eq 'Before' -and $inT1[1].Phase -eq 'After' }
+$repT1 = Invoke-Core -Inputs $inT1
+Test-Case 'During なし (残存率 100% の擬似値を出さない)' { (-not $repT1.HasDuringPhase) -and $repT1.ComparisonMode -eq 'BEFORE_AFTER' }
+
+Write-Section '=== 3. コア API に During ラベル付き 2 スナップショットを直接渡す ==='
+$lst = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
+$s1 = [JavaHeapDumpTool.HistogramParser]::ParseFile($b2, 'Before', 'b', $null, $aOpts); $s1.SequenceOrder = 1; $lst.Add($s1)
+$s2 = [JavaHeapDumpTool.HistogramParser]::ParseFile($a2, 'During', 'd', $null, $aOpts); $s2.SequenceOrder = 2; $lst.Add($s2)
+$repApi = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($lst, (New-Object JavaHeapDumpTool.ScoringOptions))
+Test-Case '2 スナップショットでは During を使わず BEFORE_AFTER' { (-not $repApi.HasDuringPhase) -and $repApi.ComparisonMode -eq 'BEFORE_AFTER' -and $repApi.AfterSnapshotIndex -eq 1 }
+
+Write-Section '=== 4. 逆順 (ファイル名順・タイムスタンプ・マニフェスト) ==='
+$dRev = Join-Path $tmpRoot 'rev'
+New-Item -ItemType Directory -Path $dRev -Force | Out-Null
+New-HistogramFile -Path (Join-Path $dRev '1_after_histo.txt') -Rows $afterRows
+New-HistogramFile -Path (Join-Path $dRev '2_before_histo.txt') -Rows $beforeRows
+$inRev = @(Get-SnapshotInputs -InputDir $dRev)
+Test-Case 'ファイル名順に関係なく before ファイルが Before' { $inRev.Count -eq 2 -and $inRev[0].FileName -eq '2_before_histo.txt' -and $inRev[0].Phase -eq 'Before' -and $inRev[1].Phase -eq 'After' }
+
+$dTs = Join-Path $tmpRoot 'ts'
+New-Item -ItemType Directory -Path $dTs -Force | Out-Null
+New-HistogramFile -Path (Join-Path $dTs 'heap_a_20261214_090000.txt') -Rows $beforeRows
+New-HistogramFile -Path (Join-Path $dTs 'heap_b_20261214_180000.txt') -Rows $afterRows
+$inTs = @(Get-SnapshotInputs -InputDir $dTs)
+Test-Case 'フェーズ名なし: タイムスタンプが早い方が Before' { $inTs.Count -eq 2 -and $inTs[0].FileName -eq 'heap_a_20261214_090000.txt' -and $inTs[0].Phase -eq 'Before' -and $inTs[1].Phase -eq 'After' }
+$dTs2 = Join-Path $tmpRoot 'ts2'
+New-Item -ItemType Directory -Path $dTs2 -Force | Out-Null
+New-HistogramFile -Path (Join-Path $dTs2 'heap_a_20261214_180000.txt') -Rows $afterRows
+New-HistogramFile -Path (Join-Path $dTs2 'heap_b_20261214_090000.txt') -Rows $beforeRows
+$inTs2 = @(Get-SnapshotInputs -InputDir $dTs2)
+Test-Case 'フェーズ名なし: ファイル名順が逆でもタイムスタンプ順で Before/After' { $inTs2.Count -eq 2 -and $inTs2[0].FileName -eq 'heap_b_20261214_090000.txt' -and $inTs2[0].Phase -eq 'Before' }
+
+$manifest = Join-Path $dRev 'manifest.json'
+$mObj = @{ snapshots = @(
+    @{ path = '1_after_histo.txt'; phase = 'After' },
+    @{ path = '2_before_histo.txt'; phase = 'Before' }
+) }
+[System.IO.File]::WriteAllText($manifest, ($mObj | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+$inMan = @()
+$manErr = ''
+try { $inMan = @(Get-SnapshotInputs -ManifestPath $manifest -WarningAction SilentlyContinue) } catch { $manErr = $_.Exception.Message }
+Test-Case 'マニフェスト (phase のみ指定・timestampUtc 省略) を読み込める' { $manErr -eq '' -and $inMan.Count -eq 2 }
+Test-Case 'マニフェストで After が先でも Before → After の順に並べ直す' { $inMan.Count -eq 2 -and $inMan[0].Phase -eq 'Before' -and $inMan[0].FileName -eq '2_before_histo.txt' }
+Test-Case '逆順マニフェストでも純増 = After - Before (正の値)' { $repMan = Invoke-Core -Inputs $inMan; $repMan.NetTotalHeapGrowthBytes -eq 8985000 }
+
+Write-Section '=== 5. 2フェーズ・4ファイル (Before×2 / After×2) ==='
+$d4 = Join-Path $tmpRoot 'four'
+New-Item -ItemType Directory -Path $d4 -Force | Out-Null
+New-HistogramFile -Path (Join-Path $d4 'before_a.txt') -Rows $beforeRows
+New-HistogramFile -Path (Join-Path $d4 'before_b.txt') -Rows $beforeRows
+New-HistogramFile -Path (Join-Path $d4 'after_a.txt') -Rows $afterRows
+New-HistogramFile -Path (Join-Path $d4 'after_b.txt') -Rows $afterRows
+$in4 = @(Get-SnapshotInputs -InputDir $d4)
+$rep4 = Invoke-Core -Inputs $in4
+Test-Case 'After を During と誤推定しない (HasDuringPhase = False, BEFORE_AFTER)' { $in4.Count -eq 4 -and (-not $rep4.HasDuringPhase) -and $rep4.ComparisonMode -eq 'BEFORE_AFTER' -and (-not $rep4.HasTrendMetrics) }
+
+Write-Section '=== 6. 3時点 (Before / During / After) は従来どおり ==='
+$d3 = Join-Path $tmpRoot 'three'
+New-Item -ItemType Directory -Path $d3 -Force | Out-Null
+New-HistogramFile -Path (Join-Path $d3 'r_before.txt') -Rows $beforeRows
+New-HistogramFile -Path (Join-Path $d3 'r_during.txt') -Rows $duringRows
+New-HistogramFile -Path (Join-Path $d3 'r_after.txt') -Rows $afterRows
+$in3 = @(Get-SnapshotInputs -InputDir $d3)
+$rep3 = Invoke-Core -Inputs $in3
+Test-Case 'TIME_SERIES / HasDuringPhase / HasTrendMetrics' { $rep3.ComparisonMode -eq 'TIME_SERIES' -and $rep3.HasDuringPhase -and $rep3.HasTrendMetrics -and $rep3.PeakDuringSnapshotIndex -eq 1 }
+$b3 = Get-RowByName -Report $rep3 -ClassName 'byte[]'
+Test-Case 'byte[] は一過性 (残存率 0%, 単調増加率 50%)' { $null -ne $b3 -and $b3.UnreclaimedRatio -eq 0.0 -and $b3.MonotonicityRatio -eq 0.5 }
+$dto3 = Get-RowByName -Report $rep3 -ClassName 'com.example.orderapp.WarOrderDto'
+Test-Case 'WarOrderDto 残存率 = 200% (上限), 単調増加率 = 100%' { $null -ne $dto3 -and $dto3.UnreclaimedRatio -eq 2.0 -and $dto3.MonotonicityRatio -eq 1.0 }
+Test-Case '3時点では 2時点比較の注記を出さない' { $rep3.AnalysisNotes.Count -eq 0 }
+
+Write-Section '=== 7. 空スナップショットでも例外・0除算なし (コア API) ==='
+$hdrOnly = Join-Path $tmpRoot 'header_only.txt'
+New-HistogramFile -Path $hdrOnly -Rows @()
+$lstE = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
+$e1 = [JavaHeapDumpTool.HistogramParser]::ParseFile($hdrOnly, 'Before', 'e1', $null, $aOpts); $e1.SequenceOrder = 1; $lstE.Add($e1)
+$e2 = [JavaHeapDumpTool.HistogramParser]::ParseFile($hdrOnly, 'After', 'e2', $null, $aOpts); $e2.SequenceOrder = 2; $lstE.Add($e2)
+Test-Case '両方空でも AnalyzeSnapshots が例外を出さない' { $r = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($lstE, (New-Object JavaHeapDumpTool.ScoringOptions)); $null -ne $r -and $r.NetTotalHeapGrowthBytes -eq 0 -and -not [double]::IsNaN($r.TotalUnreclaimedRatio) }
+
+Write-Section '=== 8. Analyze-HeapDumps.ps1 E2E (OpenXml + JSON) ==='
+$x2 = Join-Path $tmpRoot 'e2e_two.xlsx'
+$res2 = Invoke-Analyzer -Arguments @('-BeforeFiles', $b2, '-AfterFiles', $a2, '-AppPackagePrefixes', 'com.example.orderapp.', '-ExcelEngine', 'OpenXml', '-OutputPath', $x2, '-ExportJsonSummary')
+Test-Case '2ファイル: 終了コード 0 で Excel 生成' { $res2.ExitCode -eq 0 -and (Test-Path -LiteralPath $x2) }
+Test-Case '2ファイル: コンソールに Before / After のファイル名を表示' { $res2.Output -match 'Before\s*:\s*run01_before_histo\.txt' -and $res2.Output -match 'After\s*:\s*run01_after_histo\.txt' }
+$j2Path = [System.IO.Path]::ChangeExtension($x2, '.summary.json')
+$j2 = $null
+if (Test-Path -LiteralPath $j2Path) { $j2 = Get-Content -LiteralPath $j2Path -Raw -Encoding UTF8 | ConvertFrom-Json }
+Test-Case 'JSON: comparisonMode = BEFORE_AFTER / hasDuringPhase = false' { $null -ne $j2 -and $j2.comparisonMode -eq 'BEFORE_AFTER' -and $j2.hasDuringPhase -eq $false }
+Test-Case 'JSON: unreclaimedRatio = null (N/A)' { $null -ne $j2 -and $null -eq $j2.unreclaimedRatio }
+Test-Case 'JSON: beforeSnapshot / afterSnapshot のファイル名' { $null -ne $j2 -and $j2.beforeSnapshot.fileName -eq 'run01_before_histo.txt' -and $j2.afterSnapshot.fileName -eq 'run01_after_histo.txt' }
+Test-Case 'JSON: 純増 MB と topSuspects (UnreclaimedRatio = null)' { $null -ne $j2 -and [Math]::Abs($j2.netHeapGrowthMB - 8.57) -lt 0.01 -and @($j2.topSuspects).Count -gt 0 -and $null -eq @($j2.topSuspects)[0].UnreclaimedRatio }
+if (Test-Path -LiteralPath $x2) {
+    $sh2 = Get-XlsxSheetXml -XlsxPath $x2 -SheetNo 2
+    Test-Case 'Excel 02: During Peak / 試験後残存率 / 単調増加率 = N/A' { (Get-XlsxCellText $sh2 'H5') -eq 'N/A' -and (Get-XlsxCellText $sh2 'M5') -eq 'N/A' -and (Get-XlsxCellText $sh2 'N5') -eq 'N/A' }
+    Test-Case 'Excel 02: 純増 (MB) は数値' { $v = Get-XlsxCellText $sh2 'J5'; $d = 0.0; [double]::TryParse($v, [System.Globalization.NumberStyles]::Float, [System.Globalization.CultureInfo]::InvariantCulture, [ref]$d) }
+    $sh3 = Get-XlsxSheetXml -XlsxPath $x2 -SheetNo 3
+    # 2 スナップショット: 6 + 2*2 = 10 列の後に Before→During(K), During→After(L), 純増(M), 残存率(N), 単調増加率(O)
+    Test-Case 'Excel 03: Before→During / During→After / 残存率 / 単調増加率 = N/A, 純増は数値' { (Get-XlsxCellText $sh3 'K5') -eq 'N/A' -and (Get-XlsxCellText $sh3 'L5') -eq 'N/A' -and (Get-XlsxCellText $sh3 'N5') -eq 'N/A' -and (Get-XlsxCellText $sh3 'O5') -eq 'N/A' -and (Get-XlsxCellText $sh3 'M5') -ne 'N/A' }
+    $sh1 = Get-XlsxSheetXml -XlsxPath $x2 -SheetNo 1
+    Test-Case 'Excel 01: 2時点比較モードの注記行 (A6)' { (Get-XlsxCellText $sh1 'A6') -match '2時点' }
+}
+else {
+    Test-Case 'Excel 02/03/01 の N/A 検証 (Excel 未生成)' { $false }
+}
+
+$xi = Join-Path $tmpRoot 'e2e_identical.xlsx'
+$idAfter = Join-Path $d2 'identical_after.txt'
+New-HistogramFile -Path $idAfter -Rows $beforeRows
+$resI = Invoke-Analyzer -Arguments @('-BeforeFiles', $b2, '-AfterFiles', $idAfter, '-AppPackagePrefixes', 'com.example.orderapp.', '-ExcelEngine', 'OpenXml', '-OutputPath', $xi, '-ExportJsonSummary')
+$jI = $null
+$jIPath = [System.IO.Path]::ChangeExtension($xi, '.summary.json')
+if (Test-Path -LiteralPath $jIPath) { $jI = Get-Content -LiteralPath $jIPath -Raw -Encoding UTF8 | ConvertFrom-Json }
+Test-Case '同一内容: 終了コード 0・純増 0・CRITICAL/HIGH にならない' { $resI.ExitCode -eq 0 -and $null -ne $jI -and $jI.netHeapGrowthMB -eq 0 -and $jI.overallVerdict -ne 'CRITICAL' -and $jI.overallVerdict -ne 'HIGH' }
+
+$emptyAfter = Join-Path $d2 'empty_after.txt'
+[System.IO.File]::WriteAllText($emptyAfter, '')
+$xE = Join-Path $tmpRoot 'e2e_empty.xlsx'
+$resE = Invoke-Analyzer -Arguments @('-BeforeFiles', $b2, '-AfterFiles', $emptyAfter, '-ExcelEngine', 'OpenXml', '-OutputPath', $xE)
+Test-Case '空の After: 0 以外の終了コードで比較できない理由を表示' { $resE.ExitCode -ne 0 -and $resE.Output -match '比較' -and -not (Test-Path -LiteralPath $xE) }
+
+$xH = Join-Path $tmpRoot 'e2e_hdr.xlsx'
+$resH = Invoke-Analyzer -Arguments @('-BeforeFiles', $b2, '-AfterFiles', $hdrOnly, '-ExcelEngine', 'OpenXml', '-OutputPath', $xH)
+Test-Case 'ヘッダのみ (クラス行 0 件) の After: 0 以外の終了コード' { $resH.ExitCode -ne 0 -and $resH.Output -match 'クラス行' -and -not (Test-Path -LiteralPath $xH) }
+
+$emptyHprof = Join-Path $d2 'empty_after.hprof'
+[System.IO.File]::WriteAllText($emptyHprof, '')
+$resEh = Invoke-Analyzer -Arguments @('-BeforeFiles', $b2, '-AfterFiles', $emptyHprof, '-ExcelEngine', 'OpenXml', '-OutputPath', (Join-Path $tmpRoot 'e2e_emptyhprof.xlsx'))
+Test-Case '空の After HPROF: 0 以外の終了コードでファイル名付きのエラー' { $resEh.ExitCode -ne 0 -and $resEh.Output -match 'empty_after\.hprof' -and $resEh.Output -match '解析に失敗' }
+
+$resS = Invoke-Analyzer -Arguments @('-BeforeFiles', $b2, '-AfterFiles', $b2, '-ExcelEngine', 'OpenXml', '-OutputPath', (Join-Path $tmpRoot 'e2e_same.xlsx'))
+Test-Case 'Before と After に同一パス: 0 以外の終了コード' { $resS.ExitCode -ne 0 -and $resS.Output -match '同一' }
+
+$x3 = Join-Path $tmpRoot 'e2e_three.xlsx'
+$res3 = Invoke-Analyzer -Arguments @('-InputDir', $d3, '-AppPackagePrefixes', 'com.example.orderapp.', '-ExcelEngine', 'OpenXml', '-OutputPath', $x3, '-ExportJsonSummary')
+$j3 = $null
+$j3Path = [System.IO.Path]::ChangeExtension($x3, '.summary.json')
+if (Test-Path -LiteralPath $j3Path) { $j3 = Get-Content -LiteralPath $j3Path -Raw -Encoding UTF8 | ConvertFrom-Json }
+Test-Case '3時点 E2E: TIME_SERIES・残存率は数値' { $res3.ExitCode -eq 0 -and $null -ne $j3 -and $j3.comparisonMode -eq 'TIME_SERIES' -and $null -ne $j3.unreclaimedRatio }
+
+Write-Host ''
+Write-Host '=========================================' -ForegroundColor Cyan
+Write-Host (" 2ファイル比較テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
+Write-Host '=========================================' -ForegroundColor Cyan
+
+if ($script:Failed -gt 0) { exit 1 }
+exit 0

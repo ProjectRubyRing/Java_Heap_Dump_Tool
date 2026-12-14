@@ -477,6 +477,21 @@ function Export-HeapAnalysisExcelCom {
             Release-ComObjectSafe $val
         }
 
+        # Row 6: 分析モード注記 (2時点 Before/After 比較など)。通常の時系列入力では出力しない。
+        if ($null -ne $Report.AnalysisNotes -and $Report.AnalysisNotes.Count -gt 0) {
+            $noteRng = $ws01.Range('A6:J6')
+            $noteRng.Merge()
+            $noteRng.Value2 = Protect-ExcelCellText ('【分析モード注記】 ' + [string]::Join(' / ', $Report.AnalysisNotes.ToArray()))
+            $noteRng.Font.Name = $FontName
+            $noteRng.Font.Size = 9.5
+            $noteRng.WrapText = $true
+            $noteRng.VerticalAlignment = $script:XL_VALIGN_CENTER
+            $noteRng.Interior.Color = ConvertTo-ExcelBgrColor '#FFF2CC'
+            $noteRng.Borders.LineStyle = $script:XL_CONTINUOUS
+            $ws01.Rows.Item(6).RowHeight = 46
+            Release-ComObjectSafe $noteRng
+        }
+
         # Section 1: Priority Findings
         Set-ExcelSectionBar -Sheet $ws01 -Row 7 -Title '1. リーク原因候補サマリー＆推奨アクション (優先度順)' -SpanCols 10 -FontName $FontName
         $fHeaders = @('優先度', '重要度', '分類', '原因候補プログラム / クラス', 'エビデンス概要', '', '保持経路 / GC Root (抜粋)', '', '推奨対策アクション', '')
@@ -577,9 +592,9 @@ function Export-HeapAnalysisExcelCom {
                 $mat2[$i, 4] = ConvertTo-MbValue $x.NetGrowthBytes
                 $mat2[$i, 5] = ConvertTo-MbValue $x.LatestRetainedBytes
                 $mat2[$i, 6] = ConvertTo-MbValue $x.BeforeBytes
-                $mat2[$i, 7] = ConvertTo-MbValue $x.PeakDuringBytes
+                $mat2[$i, 7] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $x.PeakDuringBytes } else { 'N/A' }
                 $mat2[$i, 8] = ConvertTo-MbValue $x.AfterBytes
-                $mat2[$i, 9] = $x.UnreclaimedRatio
+                $mat2[$i, 9] = if ($Report.HasDuringPhase) { $x.UnreclaimedRatio } else { 'N/A' }
             }
             $tr2 = Write-ExcelBulkMatrix -Sheet $ws01 -StartRow $topStart -StartCol 1 -Matrix $mat2 -FontName $FontName
             Release-ComObjectSafe $tr2
@@ -688,13 +703,13 @@ function Export-HeapAnalysisExcelCom {
                 $mat[$i, 4]  = Protect-ExcelCellText $s.ClassName
                 $mat[$i, 5]  = Protect-ExcelCellText $s.ClassLoaderName
                 $mat[$i, 6]  = ConvertTo-MbValue $s.BeforeBytes
-                $mat[$i, 7]  = ConvertTo-MbValue $s.PeakDuringBytes
+                $mat[$i, 7]  = if ($Report.HasDuringPhase) { ConvertTo-MbValue $s.PeakDuringBytes } else { 'N/A' }
                 $mat[$i, 8]  = ConvertTo-MbValue $s.AfterBytes
                 $mat[$i, 9]  = ConvertTo-MbValue $s.NetGrowthBytes
                 $mat[$i, 10] = [double]$s.NetGrowthInstances
                 $mat[$i, 11] = if ($s.IsNewClass) { 'NEW' } else { $s.GrowthPercent / 100.0 }
-                $mat[$i, 12] = $s.UnreclaimedRatio
-                $mat[$i, 13] = $s.MonotonicityRatio
+                $mat[$i, 12] = if ($Report.HasDuringPhase) { $s.UnreclaimedRatio } else { 'N/A' }
+                $mat[$i, 13] = if ($Report.HasTrendMetrics) { $s.MonotonicityRatio } else { 'N/A' }
                 $mat[$i, 14] = ConvertTo-MbValue $s.LatestRetainedBytes
                 $mat[$i, 15] = $s.LatestRetainedPercent / 100.0
                 $mat[$i, 16] = Protect-ExcelCellText $(if ([string]::IsNullOrEmpty($s.SuspectedHolder)) { '-' } else { $s.SuspectedHolder })
@@ -729,9 +744,10 @@ function Export-HeapAnalysisExcelCom {
         # Sheet 03: ヒストグラム時系列推移
         # =====================================================================
         $tsTotalCols = 6 + ($sCount * 2) + 5
+        $sub03 = if ($Report.HasDuringPhase) { '全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。' } else { '全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。During (試験中) スナップショットがないため、During 関連の差分・残存率・単調増加率は N/A です。' }
         Set-ExcelBanner -Sheet $ws03 `
             -Title 'クラス別 ヒストグラム時系列推移比較 (Before → During → After)' `
-            -Subtitle '全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。' `
+            -Subtitle $sub03 `
             -SpanCols $tsTotalCols -FontName $FontName
 
         $tsHeaders = New-Object System.Collections.Generic.List[string]
@@ -760,11 +776,11 @@ function Export-HeapAnalysisExcelCom {
                     $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.SnapshotBytes[$s]
                     $mat3[$i, $colIdx++] = [double]$t.SnapshotInstances[$s]
                 }
-                $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.DeltaBeforeToDuringBytes
-                $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.DeltaDuringToAfterBytes
+                $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaBeforeToDuringBytes } else { 'N/A' }
+                $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaDuringToAfterBytes } else { 'N/A' }
                 $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.NetGrowthBytes
-                $mat3[$i, $colIdx++] = $t.UnreclaimedRatio
-                $mat3[$i, $colIdx++] = $t.MonotonicityRatio
+                $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { $t.UnreclaimedRatio } else { 'N/A' }
+                $mat3[$i, $colIdx++] = if ($Report.HasTrendMetrics) { $t.MonotonicityRatio } else { 'N/A' }
             }
             $r03End = 4 + $tsCnt
             $rng03 = Write-ExcelBulkMatrix -Sheet $ws03 -StartRow 5 -StartCol 1 -Matrix $mat3 -FontName $FontName
@@ -1179,6 +1195,7 @@ function Export-HeapAnalysisExcelCom {
             @('Retained Size (MB)', 'Dominator Treeに基づき、そのオブジェクトがGC解放された場合に連鎖的に解放される総メモリ量。', 'ヒープ全体の 10% 以上を占めるオブジェクト/Staticフィールドは最優先調査対象。', '04_HPROF_Dominator分析の「蓄積点 (Accumulation Point)」と「GC Root経路」からコード行を特定。'),
             @('試験後残存率 (Unreclaimed Ratio)', '(After - Before) ÷ (During Peak - Before)。負荷中に増加した分のうち、試験終了後も解放されずに残った割合。', '70%以上 = 強いリーク兆候 / 20%未満 = 一過性負荷(正常にGC解放済)。', '試験終了後に jcmd <pid> GC.run を1〜2回実行してからAfterダンプを取得すると精度が最大化します。'),
             @('単調増加率 (Monotonicity)', '連続するスナップショット間(T0→T1→T2...)で一貫して増加した区間の割合。', '3時点以上で 75%〜100% 増加し続けるクラスは典型的なスローリーク。', '5〜10分おきに GC.class_histogram を複数取得してトレンドを見ると確実です。'),
+            @('2時点比較モード (Before / After のみ)', '試験前 (Before) と試験後 (After) の2ファイルだけで、クラス別の純増・増加率・新規出現クラス・Retained Size を比較するモード。', 'During を含む3時点以上が必要な 試験後残存率・During Peak・単調増加率 は N/A。純増が大きく増加率の高い WAR/APP クラスを優先調査。', '一過性の負荷とリークを分離するには、試験中 (During) のヒストグラムを1点以上追加すると残存率が算出されます。'),
             @('WAR 自動判別 (ModuleClassLoader)', 'JBoss EAP 8.1.9 の org.jboss.modules.ModuleClassLoader から deployment.<app>.war を自動解決。', 'WAR:<app.war> レイヤーの増加・高Retainedはアプリコード修正で直接解決可能。', '同一WARのModuleClassLoaderが2個以上ある場合は再デプロイ時のClassLoaderリーク(CRITICAL)。'),
             @('ThreadLocal リーク (Undertow)', 'JBoss Undertowのプールスレッド(default task-*)は常駐するため、ThreadLocal.remove()漏れが永続リークとなる。', 'Workerスレッド上のWARクラス残存・Stale Entry検出時は即修正対象。', 'Servlet Filter / JAX-RS ContainerResponseFilter / CDI Interceptor の finally で必ず remove() を呼ぶ。'),
             @('Static / Collection リーク', 'WARクラスの static Map / List / Cache や @ApplicationScoped Bean に上限・TTLなしで要素が蓄積するパターン。', '06_Static保持_コレクション分析で要素数・空きスロット率・保持元フィールドを確認。', 'Caffeine / Infinispan 等のサイズ上限・有効期限付きキャッシュへ置換する。'),

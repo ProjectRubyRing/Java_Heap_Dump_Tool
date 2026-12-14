@@ -104,6 +104,15 @@ function Resolve-InputFileType {
     return $null
 }
 
+function Get-OptionalJsonValue {
+    # Set-StrictMode -Version Latest では存在しないプロパティ参照が例外になるため、マニフェストの任意項目はこの関数で読む
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
 function Get-SnapshotInputs {
     <#
     .SYNOPSIS
@@ -173,18 +182,28 @@ function Get-SnapshotInputs {
         }
         $manifestDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ManifestPath))
         $json = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $manifestSnapshots = Get-OptionalJsonValue -Object $json -Name 'snapshots'
+        if ($null -eq $manifestSnapshots) {
+            throw "マニフェストに snapshots 配列がありません: $ManifestPath"
+        }
         $order = 1
-        foreach ($entry in $json.snapshots) {
-            $p = [string]$entry.path
+        foreach ($entry in @($manifestSnapshots)) {
+            $p = [string](Get-OptionalJsonValue -Object $entry -Name 'path')
+            if ([string]::IsNullOrEmpty($p)) {
+                throw "マニフェストの snapshots[$($order - 1)] に path がありません: $ManifestPath"
+            }
             if (-not [System.IO.Path]::IsPathRooted($p)) {
                 $p = Join-Path $manifestDir $p
             }
+            $tsRaw = Get-OptionalJsonValue -Object $entry -Name 'timestampUtc'
             $tsObj = $null
-            if ($null -ne $entry.timestampUtc -and -not [string]::IsNullOrEmpty([string]$entry.timestampUtc)) {
-                $tsObj = [DateTime]::Parse([string]$entry.timestampUtc, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
+            if ($null -ne $tsRaw -and -not [string]::IsNullOrEmpty([string]$tsRaw)) {
+                $tsObj = [DateTime]::Parse([string]$tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
             }
-            $ph = if ($null -ne $entry.phase) { [string]$entry.phase } else { '' }
-            $sid = if ($null -ne $entry.snapshotId) { [string]$entry.snapshotId } else { '' }
+            $phRaw = Get-OptionalJsonValue -Object $entry -Name 'phase'
+            $sidRaw = Get-OptionalJsonValue -Object $entry -Name 'snapshotId'
+            $ph = if ($null -ne $phRaw) { [string]$phRaw } else { '' }
+            $sid = if ($null -ne $sidRaw) { [string]$sidRaw } else { '' }
             & $addEntry $p $ph $sid $tsObj $order
             $order++
         }
@@ -225,6 +244,29 @@ function Get-SnapshotInputs {
         @{ Expression = { $_.PhaseRank } }, `
         @{ Expression = { $_.TimestampUtc } }, `
         @{ Expression = { $_.FileName } })
+
+    # 2 snapshots only (試験前・試験後の2ファイル比較): always Before -> After.
+    #  - manifest order After -> Before is swapped back by phase label
+    #  - Unknown / During / duplicated phase labels: earlier = Before, later = After
+    if ($sorted.Count -eq 2) {
+        $p0 = [string]$sorted[0].Phase
+        $p1 = [string]$sorted[1].Phase
+        if ($p0 -eq 'After' -and $p1 -eq 'Before') {
+            Write-Warning ("入力順序が After → Before になっているため、フェーズラベルに従って Before={0} / After={1} の順に並べ替えます。" -f $sorted[1].FileName, $sorted[0].FileName)
+            $tmpItem = $sorted[0]
+            $sorted[0] = $sorted[1]
+            $sorted[1] = $tmpItem
+        }
+        elseif (-not ($p0 -eq 'Before' -and $p1 -eq 'After')) {
+            if ($p0 -ne 'Unknown' -or $p1 -ne 'Unknown') {
+                Write-Warning ("入力が 2 件のため、{0} を Before (試験前)、{1} を After (試験後) として比較します (判定フェーズ: {2} / {3})。" -f $sorted[0].FileName, $sorted[1].FileName, $p0, $p1)
+            }
+            $sorted[0].Phase = 'Before'
+            $sorted[1].Phase = 'After'
+        }
+        $sorted[0].PhaseRank = (Get-PhaseSortRank -Phase $sorted[0].Phase)
+        $sorted[1].PhaseRank = (Get-PhaseSortRank -Phase $sorted[1].Phase)
+    }
 
     # If all phases are Unknown and >= 2 snapshots exist, infer first=Before, middle=During, last=After
     if ($sorted.Count -ge 2) {
