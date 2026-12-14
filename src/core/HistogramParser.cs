@@ -120,6 +120,14 @@ namespace JavaHeapDumpTool
         public int PeakDuringSnapshotIndex { get; set; }
         public int AfterSnapshotIndex { get; set; }
 
+        // "SINGLE" (1 snapshot) / "BEFORE_AFTER" (2-point comparison, no During snapshot) / "TIME_SERIES" (Before + During + After)
+        public string ComparisonMode { get; set; }
+        // True only when a During (middle) snapshot exists among >= 3 snapshots.
+        // Unreclaimed Ratio / During Peak / Monotonicity are meaningful only in this case; otherwise reports show them as N/A.
+        public bool HasTrendMetrics { get; set; }
+        // Human-readable notes (Japanese) on how the inputs were interpreted (shown on the summary sheet / console / JSON).
+        public List<string> AnalysisNotes { get; set; }
+
         public long BaselineTotalBytes { get; set; }
         public long PeakTotalBytes { get; set; }
         public long FinalTotalBytes { get; set; }
@@ -147,6 +155,9 @@ namespace JavaHeapDumpTool
             BeforeSnapshotIndex = 0;
             PeakDuringSnapshotIndex = -1;
             AfterSnapshotIndex = 0;
+            ComparisonMode = "SINGLE";
+            HasTrendMetrics = false;
+            AnalysisNotes = new List<string>();
         }
     }
 
@@ -511,10 +522,22 @@ namespace JavaHeapDumpTool
                 if (string.Equals(ordered[i].Phase, "During", StringComparison.OrdinalIgnoreCase))
                     duringIndices.Add(i);
             }
-            // If >= 3 snapshots and no explicit "During" labels, treat middle snapshots as During
+            // Two snapshots can never contain a separate During (peak) point: the second one is the After/end state.
+            // Otherwise the same snapshot would be used as both Peak and After (Unreclaimed Ratio = 100% artefact).
+            if (ordered.Count == 2 && duringIndices.Count > 0)
+            {
+                duringIndices.Clear();
+                report.AnalysisNotes.Add("スナップショットが2件のため During ラベルは使用せず、Before→After の2時点比較として分析しました。");
+            }
+            // If >= 3 snapshots and no explicit "During" labels, treat middle snapshots as During.
+            // Snapshots explicitly labeled Before/After (e.g. Before HPROF + Before histogram + After HPROF) are NOT a During point.
             if (duringIndices.Count == 0 && ordered.Count >= 3)
             {
-                for (int i = beforeIdx + 1; i < afterIdx; i++) duringIndices.Add(i);
+                for (int i = beforeIdx + 1; i < afterIdx; i++)
+                {
+                    if (IsBeforeOrAfterPhase(ordered[i].Phase)) continue;
+                    duringIndices.Add(i);
+                }
             }
 
             int peakDuringIdx = -1;
@@ -533,6 +556,40 @@ namespace JavaHeapDumpTool
             report.PeakDuringSnapshotIndex = peakDuringIdx;
             report.AfterSnapshotIndex = afterIdx;
             report.HasDuringPhase = (duringIndices.Count > 0);
+            report.HasTrendMetrics = report.HasDuringPhase && ordered.Count >= 3;
+            if (ordered.Count < 2)
+            {
+                report.ComparisonMode = "SINGLE";
+            }
+            else if (report.HasDuringPhase)
+            {
+                report.ComparisonMode = "TIME_SERIES";
+            }
+            else
+            {
+                report.ComparisonMode = "BEFORE_AFTER";
+                report.AnalysisNotes.Add(string.Format(
+                    "2時点比較モード (Before: {0} → After: {1}): 試験後残存率・During Peak・Before→During/During→After 差分・単調増加率は、試験中 (During) を含む3時点以上が必要なため N/A と表示します。リーク判定は Before→After の純増・増加率・新規出現クラス・HPROF Retained Size に基づきます。",
+                    DescribeSnapshot(ordered[beforeIdx]), DescribeSnapshot(ordered[afterIdx])));
+                if (beforeIdx > afterIdx)
+                {
+                    report.AnalysisNotes.Add("入力順序が After → Before になっていたため、フェーズラベルに従って Before→After の差分を算出しました。");
+                }
+            }
+            if (primaryHprof != null && ordered.Count >= 2)
+            {
+                for (int i = ordered.Count - 1; i >= 0; i--)
+                {
+                    if (ordered[i].HprofDetail == primaryHprof)
+                    {
+                        if (string.Equals(ordered[i].Phase, "Before", StringComparison.OrdinalIgnoreCase))
+                        {
+                            report.AnalysisNotes.Add("HPROF は試験前 (Before) のスナップショットのみです。Retained Size・GC Root 経路・WAR/JBoss 診断の各シートは試験前時点の値であり、試験後の状態ではありません。");
+                        }
+                        break;
+                    }
+                }
+            }
 
             report.BaselineTotalBytes = ordered[beforeIdx].TotalBytes;
             report.FinalTotalBytes = ordered[afterIdx].TotalBytes;
@@ -769,6 +826,18 @@ namespace JavaHeapDumpTool
             return report;
         }
 
+        private static bool IsBeforeOrAfterPhase(string phase)
+        {
+            return string.Equals(phase, "Before", StringComparison.OrdinalIgnoreCase) ||
+                   string.Equals(phase, "After", StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static string DescribeSnapshot(SnapshotData s)
+        {
+            string name = !string.IsNullOrEmpty(s.FileName) ? s.FileName : s.SnapshotId;
+            return string.Format("{0} [{1}]", name ?? "(unknown)", s.SourceType ?? "?");
+        }
+
         private static int ComputeLeakScore(
             TimeSeriesClassRow row,
             CombinedAnalysisReport report,
@@ -812,7 +881,9 @@ namespace JavaHeapDumpTool
                     }
 
                     // 3. Monotonicity across snapshots (0..14 pts)
-                    if (report.Snapshots.Count >= 3)
+                    //    Requires a real time-series (Before + During + After). Inputs without a During point
+                    //    (2 files, or Before x N / After x N) use the 2-point bonus below.
+                    if (report.HasTrendMetrics)
                     {
                         if (row.MonotonicityRatio >= 0.99) score += 14.0;
                         else if (row.MonotonicityRatio >= 0.66) score += 9.0;
@@ -1022,8 +1093,10 @@ namespace JavaHeapDumpTool
                     Severity = s.RiskLevel,
                     Category = ClassClassifier.IsActionableAppLayer(s.Layer) ? "WARクラス増大/滞留" : "JDK/FWオブジェクト滞留",
                     TargetProgram = s.ClassName + (string.IsNullOrEmpty(s.SuspectedHolder) ? "" : (" (保持元: " + s.SuspectedHolder + ")")),
-                    EvidenceSummary = string.Format("スコア {0}/100 | 純増 {1:+0.00;-0.00;0.00} MB | 残存率 {2:0.0}% | Retained {3:0.00} MB",
-                        s.LeakScore, s.NetGrowthBytes / (1024.0 * 1024.0), s.UnreclaimedRatio * 100.0, s.LatestRetainedBytes / (1024.0 * 1024.0)),
+                    EvidenceSummary = string.Format("スコア {0}/100 | 純増 {1:+0.00;-0.00;0.00} MB | 残存率 {2} | Retained {3:0.00} MB",
+                        s.LeakScore, s.NetGrowthBytes / (1024.0 * 1024.0),
+                        report.HasDuringPhase ? string.Format("{0:0.0}%", s.UnreclaimedRatio * 100.0) : "N/A",
+                        s.LatestRetainedBytes / (1024.0 * 1024.0)),
                     RootCausePath = string.IsNullOrEmpty(s.ShortestPathToGcRoot) ? "(HPROF未指定または経路未検出)" : s.ShortestPathToGcRoot,
                     RecommendedAction = s.Diagnosis
                 });

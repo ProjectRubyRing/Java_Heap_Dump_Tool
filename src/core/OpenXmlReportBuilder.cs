@@ -35,6 +35,14 @@ namespace JavaHeapDumpTool
             return Math.Round(bytes / MB, 2);
         }
 
+        // Metrics that need a During (middle) snapshot are written as "N/A" text in 2-point (Before/After) mode.
+        private const string NotApplicable = "N/A";
+
+        private static void SetNaCell(XlsxSheet ws, int row, int col, bool zebra)
+        {
+            ws.SetCell(row, col, NotApplicable, zebra ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+        }
+
         private static XlsxCellStyle RiskStyle(string risk)
         {
             if (risk == "CRITICAL") return XlsxCellStyle.BadgeCritical;
@@ -128,6 +136,15 @@ namespace JavaHeapDumpTool
 
             ws.SetRowHeight(4, 20);
             ws.SetRowHeight(5, 34);
+
+            // Row 6: analysis notes (e.g. 2-point Before/After comparison mode). Empty for regular time-series inputs.
+            if (r.AnalysisNotes != null && r.AnalysisNotes.Count > 0)
+            {
+                ws.SetCell(6, 1, "【分析モード注記】 " + string.Join(" / ", r.AnalysisNotes.ToArray()), XlsxCellStyle.DataTextWrap);
+                for (int c = 2; c <= 10; c++) ws.SetCell(6, c, "", XlsxCellStyle.DataTextWrap);
+                ws.MergeCells(6, 1, 6, 10);
+                ws.SetRowHeight(6, 46);
+            }
 
             // Section 1: Priority Findings Table
             WriteSectionBar(ws, 7, "1. リーク原因候補サマリー＆推奨アクション (優先度順)", 10);
@@ -234,9 +251,11 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 5, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
                 ws.SetCell(row, 6, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 ws.SetCell(row, 7, ToMb(s.BeforeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                if (r.HasDuringPhase) ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                else SetNaCell(ws, row, 8, z);
                 ws.SetCell(row, 9, ToMb(s.AfterBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 10, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (r.HasDuringPhase) ws.SetCell(row, 10, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                else SetNaCell(ws, row, 10, z);
                 row++;
             }
             int topEnd = row - 1;
@@ -324,14 +343,17 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 5, s.ClassName, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
                 ws.SetCell(row, 6, s.ClassLoaderName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
                 ws.SetCell(row, 7, ToMb(s.BeforeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                if (r.HasDuringPhase) ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                else SetNaCell(ws, row, 8, z);
                 ws.SetCell(row, 9, ToMb(s.AfterBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 ws.SetCell(row, 10, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
                 ws.SetCell(row, 11, s.NetGrowthInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                 ws.SetCell(row, 12, s.IsNewClass ? (object)"NEW" : (object)(s.GrowthPercent / 100.0),
                     s.IsNewClass ? XlsxCellStyle.BadgeHigh : (z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent));
-                ws.SetCell(row, 13, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
-                ws.SetCell(row, 14, s.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (r.HasDuringPhase) ws.SetCell(row, 13, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                else SetNaCell(ws, row, 13, z);
+                if (r.HasTrendMetrics) ws.SetCell(row, 14, s.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                else SetNaCell(ws, row, 14, z);
                 ws.SetCell(row, 15, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 ws.SetCell(row, 16, s.LatestRetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 ws.SetCell(row, 17, string.IsNullOrEmpty(s.SuspectedHolder) ? "-" : s.SuspectedHolder, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
@@ -363,7 +385,9 @@ namespace JavaHeapDumpTool
 
             WriteBanner(ws,
                 "クラス別 ヒストグラム時系列推移比較 (Before → During → After)",
-                "全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。",
+                r.HasDuringPhase
+                    ? "全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。"
+                    : "全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。During (試験中) スナップショットがないため、During 関連の差分・残存率・単調増加率は N/A です。",
                 totalCols);
 
             ws.SetRowHeight(4, 30);
@@ -407,11 +431,21 @@ namespace JavaHeapDumpTool
                     ws.SetCell(row, c++, ToMb(t.SnapshotBytes[s]), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                     ws.SetCell(row, c++, t.SnapshotInstances[s], z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                 }
-                ws.SetCell(row, c++, ToMb(t.DeltaBeforeToDuringBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
-                ws.SetCell(row, c++, ToMb(t.DeltaDuringToAfterBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                if (r.HasDuringPhase)
+                {
+                    ws.SetCell(row, c++, ToMb(t.DeltaBeforeToDuringBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                    ws.SetCell(row, c++, ToMb(t.DeltaDuringToAfterBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                }
+                else
+                {
+                    SetNaCell(ws, row, c++, z);
+                    SetNaCell(ws, row, c++, z);
+                }
                 ws.SetCell(row, c++, ToMb(t.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
-                ws.SetCell(row, c++, t.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
-                ws.SetCell(row, c++, t.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (r.HasDuringPhase) ws.SetCell(row, c++, t.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                else SetNaCell(ws, row, c++, z);
+                if (r.HasTrendMetrics) ws.SetCell(row, c++, t.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                else SetNaCell(ws, row, c++, z);
                 row++;
             }
 
@@ -837,6 +871,7 @@ namespace JavaHeapDumpTool
                 { "Retained Size (MB)", "Dominator Treeに基づき、そのオブジェクトがGC解放された場合に連鎖的に解放される総メモリ量。", "ヒープ全体の 10% 以上を占めるオブジェクト/Staticフィールドは最優先調査対象。", "04_HPROF_Dominator分析の「蓄積点 (Accumulation Point)」と「GC Root経路」からコード行を特定。" },
                 { "試験後残存率 (Unreclaimed Ratio)", "(After - Before) ÷ (During Peak - Before)。負荷中に増加した分のうち、試験終了後も解放されずに残った割合。", "70%以上 = 強いリーク兆候 / 20%未満 = 一過性負荷(正常にGC解放済)。", "試験終了後に jcmd <pid> GC.run を1〜2回実行してからAfterダンプを取得すると精度が最大化します。" },
                 { "単調増加率 (Monotonicity)", "連続するスナップショット間(T0→T1→T2...)で一貫して増加した区間の割合。", "3時点以上で 75%〜100% 増加し続けるクラスは典型的なスローリーク。", "5〜10分おきに GC.class_histogram を複数取得してトレンドを見ると確実です。" },
+                { "2時点比較モード (Before / After のみ)", "試験前 (Before) と試験後 (After) の2ファイルだけで、クラス別の純増・増加率・新規出現クラス・Retained Size を比較するモード。", "During を含む3時点以上が必要な 試験後残存率・During Peak・単調増加率 は N/A。純増が大きく増加率の高い WAR/APP クラスを優先調査。", "一過性の負荷とリークを分離するには、試験中 (During) のヒストグラムを1点以上追加すると残存率が算出されます。" },
                 { "WAR 自動判別 (ModuleClassLoader)", "JBoss EAP 8.1.9 の org.jboss.modules.ModuleClassLoader から deployment.<app>.war を自動解決。", "WAR:<app.war> レイヤーの増加・高Retainedはアプリコード修正で直接解決可能。", "同一WARのModuleClassLoaderが2個以上ある場合は再デプロイ時のClassLoaderリーク(CRITICAL)。" },
                 { "ThreadLocal リーク (Undertow)", "JBoss Undertowのプールスレッド(default task-*)は常駐するため、ThreadLocal.remove()漏れが永続リークとなる。", "Workerスレッド上のWARクラス残存・Stale Entry検出時は即修正対象。", "Servlet Filter / JAX-RS ContainerResponseFilter / CDI Interceptor の finally で必ず remove() を呼ぶ。" },
                 { "Static / Collection リーク", "WARクラスの static Map / List / Cache や @ApplicationScoped Bean に上限・TTLなしで要素が蓄積するパターン。", "06_Static保持_コレクション分析で要素数・空きスロット率・保持元フィールドを確認。", "Caffeine / Infinispan 等のサイズ上限・有効期限付きキャッシュへ置換する。" },

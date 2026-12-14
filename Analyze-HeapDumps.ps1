@@ -114,6 +114,18 @@ Write-Host '====================================================================
 Write-Host ' Java Heap Dump & Leak Analyzer (OpenJDK 21 / JBoss EAP 8.1.9 / ECS)' -ForegroundColor Cyan
 Write-Host '========================================================================' -ForegroundColor Cyan
 
+# 同じファイルをマニフェスト・-BeforeFiles/-DuringFiles/-AfterFiles で 2 回以上指定した場合は、件数に関係なく止める
+# (例: マニフェストの Before と After に同じ path、マニフェストの Before と -AfterFiles に同じファイル、
+#  -BeforeFiles B -AfterFiles B に別のファイルを含む -InputDir を加えた場合。黙って片方を無視しない)
+$dupFile = Find-DuplicateSnapshotPath `
+    -BeforeFiles $BeforeFiles `
+    -DuringFiles $DuringFiles `
+    -AfterFiles $AfterFiles `
+    -ManifestPath $ManifestPath
+if ($null -ne $dupFile) {
+    throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $dupFile)
+}
+
 # 入力ファイル探索
 $phaseCfg = if ($null -ne $cfg) { $cfg.phaseDetection } else { $null }
 $inputs = @(Get-SnapshotInputs `
@@ -127,6 +139,22 @@ $inputs = @(Get-SnapshotInputs `
 
 if ($inputs.Count -eq 0) {
     throw '解析対象の .hprof / .hprof.gz または GC.class_histogram (.txt) ファイルが見つかりませんでした。-InputDir または -BeforeFiles/-DuringFiles/-AfterFiles を指定してください。'
+}
+
+# 解析候補を 2 件以上指定 (-BeforeFiles/-DuringFiles/-AfterFiles・-ManifestPath・-InputDir 内の候補ファイル) したのに
+# 有効な入力が 1 件しか残らない場合は、比較できない理由を示して中止する
+# (従来は単一スナップショット解析に黙って切り替わり、Before だけの結果が試験後の結果のように出力されていた)
+$requestedFiles = @(Get-SnapshotCandidatePaths `
+    -InputDir $InputDir `
+    -BeforeFiles $BeforeFiles `
+    -DuringFiles $DuringFiles `
+    -AfterFiles $AfterFiles `
+    -ManifestPath $ManifestPath `
+    -Recurse:$Recurse)
+# マニフェスト・明示指定どうしの重複は冒頭の Find-DuplicateSnapshotPath で止めている。
+# $requestedFiles は -InputDir 由来の重複だけ除去済み (同じファイルを明示指定と -InputDir の両方で指定しても 1 件)
+if ($requestedFiles.Count -ge 2 -and $inputs.Count -lt 2) {
+    throw ("指定された {0} 件のうち解析できる入力が {1} 件のみのため、Before/After 比較ができません。空ファイル・未対応形式・ヒストグラムヘッダ未検出のファイルがないか、上記の警告を確認してください。" -f $requestedFiles.Count, $inputs.Count)
 }
 
 Write-Host ("検出された入力スナップショット: {0} 件" -f $inputs.Count) -ForegroundColor Green
@@ -173,7 +201,13 @@ for ($i = 0; $i -lt $inputs.Count; $i++) {
 
     if ($it.SourceType -eq 'HPROF') {
         Write-Host ("  -> HPROF解析開始: {0} (Phase={1}, Mode={2})..." -f $it.FileName, $it.Phase, $aOpts.Mode)
-        $hRes = $hprofAnalyzer.Analyze($it.FilePath, $it.Phase, $it.SnapshotId)
+        try {
+            $hRes = $hprofAnalyzer.Analyze($it.FilePath, $it.Phase, $it.SnapshotId)
+        }
+        catch {
+            # 元の例外 (スタックトレース・型) を InnerException として保持する
+            throw (New-Object System.Exception(("HPROF の解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message), $_.Exception))
+        }
         $snap = [JavaHeapDumpTool.HistogramParser]::FromHprofResult($hRes)
         $snap.SequenceOrder = $i + 1
         $snapshotList.Add($snap)
@@ -182,7 +216,12 @@ for ($i = 0; $i -lt $inputs.Count; $i++) {
     }
     else {
         Write-Host ("  -> Histogram解析開始: {0} (Phase={1})..." -f $it.FileName, $it.Phase)
-        $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $it.Phase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
+        try {
+            $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $it.Phase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
+        }
+        catch {
+            throw (New-Object System.Exception(("ヒストグラムの解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message), $_.Exception))
+        }
         $snap.SequenceOrder = $i + 1
         $snapshotList.Add($snap)
         Write-Host ("     完了: {0:0.00}s | Classes={1:N0} | Instances={2:N0} | Heap={3:0.00} MB" -f `
@@ -208,6 +247,16 @@ if ($null -ne $cfg -and $null -ne $cfg.analysis) {
 }
 
 $report = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshotList, $sOpts)
+
+# 比較の基準 (Before) と比較対象 (After) にクラス行が 1 件もない場合は、比較結果が無意味 (全クラス解放/全クラス新規) になるため中止する
+if ($report.Snapshots.Count -ge 2) {
+    foreach ($chkIdx in @($report.BeforeSnapshotIndex, $report.AfterSnapshotIndex)) {
+        $chkSnap = $report.Snapshots[$chkIdx]
+        if ($chkSnap.ClassCount -eq 0) {
+            throw ("{0} スナップショット '{1}' からクラス行を 1 件も読み取れませんでした (空のヒストグラム・取得失敗の可能性)。Before/After を比較できないため中止します。" -f $chkSnap.Phase, $chkSnap.FileName)
+        }
+    }
+}
 
 # 出力パス決定
 if ([string]::IsNullOrEmpty($OutputPath)) {
@@ -263,10 +312,16 @@ if ($ExportJsonSummary) {
         baselineTotalMB    = [Math]::Round($report.BaselineTotalBytes / 1MB, 2)
         finalTotalMB       = [Math]::Round($report.FinalTotalBytes / 1MB, 2)
         netHeapGrowthMB    = [Math]::Round($report.NetTotalHeapGrowthBytes / 1MB, 2)
-        unreclaimedRatio   = [Math]::Round($report.TotalUnreclaimedRatio * 100.0, 1)
+        unreclaimedRatio   = $(if ($report.HasDuringPhase) { [Math]::Round($report.TotalUnreclaimedRatio * 100.0, 1) } else { $null })
         findingsCount      = $report.Findings.Count
         topFindings        = @($report.Findings | Select-Object -First 10)
-        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, NetGrowthBytes, LatestRetainedBytes, UnreclaimedRatio, SuspectedHolder, ShortestPathToGcRoot)
+        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, NetGrowthBytes, LatestRetainedBytes, @{ Name = 'UnreclaimedRatio'; Expression = { if ($report.HasDuringPhase) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
+        comparisonMode     = $report.ComparisonMode
+        hasDuringPhase     = $report.HasDuringPhase
+        hasTrendMetrics    = $report.HasTrendMetrics
+        beforeSnapshot     = $(if ($report.Snapshots.Count -gt 0) { $bs = $report.Snapshots[$report.BeforeSnapshotIndex]; [PSCustomObject]@{ fileName = $bs.FileName; phase = $bs.Phase; sourceType = $bs.SourceType } } else { $null })
+        afterSnapshot      = $(if ($report.Snapshots.Count -gt 0) { $as = $report.Snapshots[$report.AfterSnapshotIndex]; [PSCustomObject]@{ fileName = $as.FileName; phase = $as.Phase; sourceType = $as.SourceType } } else { $null })
+        analysisNotes      = @($report.AnalysisNotes)
     }
     $summaryObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonOut -Encoding UTF8
     Write-Host ("JSON サマリー出力: {0}" -f $jsonOut) -ForegroundColor Gray
@@ -281,13 +336,30 @@ $vColor = switch ($report.OverallVerdict) {
     default    { 'Green' }
 }
 Write-Host (" 総合判定        : {0}" -f $report.OverallVerdictJa) -ForegroundColor $vColor
+$modeJa = switch ($report.ComparisonMode) {
+    'BEFORE_AFTER' { '2時点比較 (Before → After)' }
+    'TIME_SERIES'  { '時系列比較 (Before → During → After)' }
+    default        { '単一スナップショット解析' }
+}
+Write-Host (" 比較モード      : {0}" -f $modeJa)
+if ($report.Snapshots.Count -ge 2) {
+    Write-Host (" Before          : {0}" -f $report.Snapshots[$report.BeforeSnapshotIndex].FileName)
+    Write-Host (" After           : {0}" -f $report.Snapshots[$report.AfterSnapshotIndex].FileName)
+}
 Write-Host (" 総ヒープ推移    : {0:0.00} MB -> {1:0.00} MB (純増 {2:+0.00;-0.00;0.00} MB)" -f ($report.BaselineTotalBytes / 1MB), ($report.FinalTotalBytes / 1MB), ($report.NetTotalHeapGrowthBytes / 1MB))
 if ($report.HasDuringPhase) {
     Write-Host (" 試験後 残存率   : {0:0.0}%" -f ($report.TotalUnreclaimedRatio * 100.0))
 }
+else {
+    Write-Host ' 試験後 残存率   : N/A (During スナップショットなし)'
+}
 Write-Host (" 検出 WAR        : {0}" -f $(if ($report.DetectedWars.Count -gt 0) { [string]::Join(', ', $report.DetectedWars.ToArray()) } else { '(なし)' }))
 Write-Host (" 出力 Excel      : {0}" -f $finalExcelPath) -ForegroundColor Green
 Write-Host "=========================================================================`n" -ForegroundColor Cyan
+
+foreach ($note in $report.AnalysisNotes) {
+    Write-Host ("[注記] {0}" -f $note) -ForegroundColor Yellow
+}
 
 if ($report.Findings.Count -gt 0) {
     Write-Host '【最優先 調査対象 (TOP 5)】' -ForegroundColor White

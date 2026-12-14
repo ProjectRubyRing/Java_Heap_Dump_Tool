@@ -104,6 +104,133 @@ function Resolve-InputFileType {
     return $null
 }
 
+function Get-OptionalJsonValue {
+    # Set-StrictMode -Version Latest では存在しないプロパティ参照が例外になるため、マニフェストの任意項目はこの関数で読む
+    param($Object, [string]$Name)
+    if ($null -eq $Object) { return $null }
+    $prop = $Object.PSObject.Properties[$Name]
+    if ($null -eq $prop) { return $null }
+    return $prop.Value
+}
+
+function Test-IsSnapshotCandidateName {
+    # -InputDir 探索で解析候補とするファイル名 (拡張子) か
+    param([string]$FileName)
+    $low = $FileName.ToLowerInvariant()
+    return ($low.EndsWith('.hprof') -or $low.EndsWith('.hprof.gz') -or
+        $low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or $low.EndsWith('.histo'))
+}
+
+function ConvertTo-ManifestUtcTimestamp {
+    # マニフェストの timestampUtc を UTC (Kind=Utc) の DateTime に変換する。未指定・空文字は $null
+    #  - オフセット付き (Z / +09:00 など) はその時刻を UTC に換算する
+    #  - オフセットなし (例: 2026-12-14T09:00:00) は項目名どおり UTC とみなし、実行マシンのタイムゾーンでずらさない
+    param($Value)
+    $tsRaw = $Value
+    $tsObj = $null
+    if ($tsRaw -is [DateTime]) {
+        # PowerShell 7 の ConvertFrom-Json は ISO 8601 文字列を DateTime に変換済み (PS 5.1 は文字列のまま下の Parse を通る)
+        if ($tsRaw.Kind -eq [System.DateTimeKind]::Unspecified) {
+            # オフセットなしの値は Kind=Unspecified になる。ToUniversalTime() は現地時刻とみなしてずらすため使わない
+            $tsObj = [DateTime]::SpecifyKind($tsRaw, [System.DateTimeKind]::Utc)
+        }
+        else {
+            $tsObj = $tsRaw.ToUniversalTime()
+        }
+    }
+    elseif ($null -ne $tsRaw -and -not [string]::IsNullOrEmpty([string]$tsRaw)) {
+        # AssumeUniversal: オフセットなしの文字列を UTC とみなす (Kind=Utc になる)。AdjustToUniversal: オフセット付きは UTC に換算する
+        $tsObj = [DateTime]::Parse([string]$tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
+    }
+    return $tsObj
+}
+
+function Get-SnapshotRequestedPaths {
+    <#
+    .SYNOPSIS
+        マニフェストの各エントリと -BeforeFiles / -DuringFiles / -AfterFiles で指定されたファイルを、
+        正規化したフルパス (".." 等を解決) で指定順に返す。重複は除去しない。
+    #>
+    [CmdletBinding()]
+    param(
+        [string[]]$BeforeFiles = @(),
+        [string[]]$DuringFiles = @(),
+        [string[]]$AfterFiles = @(),
+        [string]$ManifestPath = ''
+    )
+    $paths = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrEmpty($ManifestPath) -and (Test-Path -LiteralPath $ManifestPath)) {
+        $manifestDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ManifestPath))
+        $json = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($entry in @(Get-OptionalJsonValue -Object $json -Name 'snapshots')) {
+            $p = [string](Get-OptionalJsonValue -Object $entry -Name 'path')
+            if ([string]::IsNullOrEmpty($p)) { continue }
+            if (-not [System.IO.Path]::IsPathRooted($p)) { $p = Join-Path $manifestDir $p }
+            $paths.Add([System.IO.Path]::GetFullPath($p))
+        }
+    }
+    foreach ($f in @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles))) {
+        if (-not [string]::IsNullOrEmpty($f)) { $paths.Add([System.IO.Path]::GetFullPath($f)) }
+    }
+    return $paths.ToArray()
+}
+
+function Find-DuplicateSnapshotPath {
+    <#
+    .SYNOPSIS
+        マニフェストと -BeforeFiles / -DuringFiles / -AfterFiles を合わせて、同じファイルが 2 回以上指定されていれば
+        そのフルパスを返す (なければ $null)。-InputDir 由来のファイルは対象外。
+        比較は Get-SnapshotInputs の重複除去と同じく、正規化したフルパスで大文字小文字を区別しない。
+    #>
+    [CmdletBinding()]
+    param(
+        [string[]]$BeforeFiles = @(),
+        [string[]]$DuringFiles = @(),
+        [string[]]$AfterFiles = @(),
+        [string]$ManifestPath = ''
+    )
+    $dupSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($full in @(Get-SnapshotRequestedPaths -BeforeFiles $BeforeFiles -DuringFiles $DuringFiles -AfterFiles $AfterFiles -ManifestPath $ManifestPath)) {
+        if (-not $dupSet.Add($full)) { return $full }
+    }
+    return $null
+}
+
+function Get-SnapshotCandidatePaths {
+    <#
+    .SYNOPSIS
+        マニフェスト・明示指定ファイル群・-InputDir から、解析候補として要求されたファイルのフルパス一覧を返す (-InputDir 由来の重複だけ除去)。
+        空ファイル・未対応形式などで有効な入力が減った場合に、要求件数と比較してエラーにするために使う。
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$InputDir = '',
+        [string[]]$BeforeFiles = @(),
+        [string[]]$DuringFiles = @(),
+        [string[]]$AfterFiles = @(),
+        [string]$ManifestPath = '',
+        [switch]$Recurse
+    )
+    $paths = New-Object System.Collections.Generic.List[string]
+    # マニフェスト・明示指定の重複は Find-DuplicateSnapshotPath で事前にエラーにするため、ここでは除去しない。
+    # 除去するのは -InputDir 由来の重複 (例: -BeforeFiles x と x だけを含む -InputDir) だけで、1 件として数える
+    # (Get-SnapshotInputs の重複除去と同じく大文字小文字を区別しない)
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($full in @(Get-SnapshotRequestedPaths -BeforeFiles $BeforeFiles -DuringFiles $DuringFiles -AfterFiles $AfterFiles -ManifestPath $ManifestPath)) {
+        [void]$seen.Add($full)
+        $paths.Add($full)
+    }
+    if (-not [string]::IsNullOrEmpty($InputDir) -and (Test-Path -LiteralPath $InputDir)) {
+        $gciParams = @{ LiteralPath = $InputDir; File = $true }
+        if ($Recurse) { $gciParams['Recurse'] = $true }
+        foreach ($fi in @(Get-ChildItem @gciParams)) {
+            if ((Test-IsSnapshotCandidateName -FileName $fi.Name) -and $seen.Add($fi.FullName)) { $paths.Add($fi.FullName) }
+        }
+    }
+    # 呼び出し側は @(...) で受ける (0 件・1 件でも配列になる)
+    return $paths.ToArray()
+}
+
 function Get-SnapshotInputs {
     <#
     .SYNOPSIS
@@ -152,7 +279,7 @@ function Get-SnapshotInputs {
             }
             $base
         }
-        $ts = if ($null -ne $ExplicitTs) { $ExplicitTs.Value } else { Resolve-TimestampFromName -FilePath $full }
+        $ts = if ($null -ne $ExplicitTs) { [DateTime]$ExplicitTs } else { Resolve-TimestampFromName -FilePath $full }
 
         [void]$items.Add([PSCustomObject]@{
             FilePath      = $full
@@ -173,18 +300,24 @@ function Get-SnapshotInputs {
         }
         $manifestDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ManifestPath))
         $json = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        $manifestSnapshots = Get-OptionalJsonValue -Object $json -Name 'snapshots'
+        if ($null -eq $manifestSnapshots) {
+            throw "マニフェストに snapshots 配列がありません: $ManifestPath"
+        }
         $order = 1
-        foreach ($entry in $json.snapshots) {
-            $p = [string]$entry.path
+        foreach ($entry in @($manifestSnapshots)) {
+            $p = [string](Get-OptionalJsonValue -Object $entry -Name 'path')
+            if ([string]::IsNullOrEmpty($p)) {
+                throw "マニフェストの snapshots[$($order - 1)] に path がありません: $ManifestPath"
+            }
             if (-not [System.IO.Path]::IsPathRooted($p)) {
                 $p = Join-Path $manifestDir $p
             }
-            $tsObj = $null
-            if ($null -ne $entry.timestampUtc -and -not [string]::IsNullOrEmpty([string]$entry.timestampUtc)) {
-                $tsObj = [DateTime]::Parse([string]$entry.timestampUtc, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
-            }
-            $ph = if ($null -ne $entry.phase) { [string]$entry.phase } else { '' }
-            $sid = if ($null -ne $entry.snapshotId) { [string]$entry.snapshotId } else { '' }
+            $tsObj = ConvertTo-ManifestUtcTimestamp -Value (Get-OptionalJsonValue -Object $entry -Name 'timestampUtc')
+            $phRaw = Get-OptionalJsonValue -Object $entry -Name 'phase'
+            $sidRaw = Get-OptionalJsonValue -Object $entry -Name 'snapshotId'
+            $ph = if ($null -ne $phRaw) { [string]$phRaw } else { '' }
+            $sid = if ($null -ne $sidRaw) { [string]$sidRaw } else { '' }
             & $addEntry $p $ph $sid $tsObj $order
             $order++
         }
@@ -211,9 +344,7 @@ function Get-SnapshotInputs {
         if ($Recurse) { $gciParams['Recurse'] = $true }
         $candidates = Get-ChildItem @gciParams | Sort-Object Name
         foreach ($fi in $candidates) {
-            $low = $fi.Name.ToLowerInvariant()
-            if ($low.EndsWith('.hprof') -or $low.EndsWith('.hprof.gz') -or
-                $low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or $low.EndsWith('.histo')) {
+            if (Test-IsSnapshotCandidateName -FileName $fi.Name) {
                 & $addEntry $fi.FullName '' '' $null 1000
             }
         }
@@ -225,6 +356,52 @@ function Get-SnapshotInputs {
         @{ Expression = { $_.PhaseRank } }, `
         @{ Expression = { $_.TimestampUtc } }, `
         @{ Expression = { $_.FileName } })
+
+    # 2 snapshots only (試験前・試験後の2ファイル比較): always Before -> After.
+    #  - manifest order After -> Before is swapped back by phase label
+    #  - only one side labelled Before/After: keep that label, the other side becomes the opposite
+    #  - no Before/After label (Unknown / During) or duplicated labels: earlier = Before, later = After
+    #  - a warning is written whenever a phase is relabelled or the order is changed
+    if ($sorted.Count -eq 2) {
+        $p0 = [string]$sorted[0].Phase
+        $p1 = [string]$sorted[1].Phase
+        $isBA0 = ($p0 -eq 'Before' -or $p0 -eq 'After')
+        $isBA1 = ($p1 -eq 'Before' -or $p1 -eq 'After')
+        if ($p0 -eq 'After' -and $p1 -eq 'Before') {
+            Write-Warning ("入力順序が After → Before になっているため、フェーズラベルに従って Before={0} / After={1} の順に並べ替えます。" -f $sorted[1].FileName, $sorted[0].FileName)
+            $tmpItem = $sorted[0]
+            $sorted[0] = $sorted[1]
+            $sorted[1] = $tmpItem
+        }
+        elseif ($isBA0 -xor $isBA1) {
+            # 片方だけに Before / After のラベル (マニフェスト・-BeforeFiles 等の明示指定、またはファイル名から判定) がある:
+            # そのラベルを優先し、もう片方を反対側として扱う (位置で付け替えると Before/After が逆転し、リークを見逃すため)
+            if ($isBA0) { $labeled = $sorted[0]; $other = $sorted[1] } else { $labeled = $sorted[1]; $other = $sorted[0] }
+            $otherPhase = [string]$other.Phase
+            if ([string]$labeled.Phase -eq 'Before') {
+                $labeled.Phase = 'Before'
+                $other.Phase = 'After'
+                $sorted[0] = $labeled
+                $sorted[1] = $other
+            }
+            else {
+                $labeled.Phase = 'After'
+                $other.Phase = 'Before'
+                $sorted[0] = $other
+                $sorted[1] = $labeled
+            }
+            Write-Warning ("入力が 2 件のため、フェーズ {0} が指定された {1} を優先し、{2} (判定フェーズ: {3}) を {4} として比較します (Before={5} / After={6})。" -f $labeled.Phase, $labeled.FileName, $other.FileName, $otherPhase, $other.Phase, $sorted[0].FileName, $sorted[1].FileName)
+        }
+        elseif (-not ($p0 -eq 'Before' -and $p1 -eq 'After')) {
+            if ($p0 -ne 'Unknown' -or $p1 -ne 'Unknown') {
+                Write-Warning ("入力が 2 件のため、{0} を Before (試験前)、{1} を After (試験後) として比較します (判定フェーズ: {2} / {3})。" -f $sorted[0].FileName, $sorted[1].FileName, $p0, $p1)
+            }
+            $sorted[0].Phase = 'Before'
+            $sorted[1].Phase = 'After'
+        }
+        $sorted[0].PhaseRank = (Get-PhaseSortRank -Phase $sorted[0].Phase)
+        $sorted[1].PhaseRank = (Get-PhaseSortRank -Phase $sorted[1].Phase)
+    }
 
     # If all phases are Unknown and >= 2 snapshots exist, infer first=Before, middle=During, last=After
     if ($sorted.Count -ge 2) {
@@ -244,4 +421,4 @@ function Get-SnapshotInputs {
     return $sorted
 }
 
-Export-ModuleMember -Function Get-SnapshotInputs, Resolve-SnapshotPhase, Test-IsHistogramTextFile
+Export-ModuleMember -Function Get-SnapshotInputs, Get-SnapshotCandidatePaths, Get-SnapshotRequestedPaths, Find-DuplicateSnapshotPath, Resolve-SnapshotPhase, Test-IsHistogramTextFile
