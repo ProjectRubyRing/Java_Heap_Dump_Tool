@@ -124,7 +124,14 @@ if ([string]::IsNullOrEmpty($ConfigPath)) {
 }
 
 $cfg = $null
-if (-not [string]::IsNullOrEmpty($ConfigPath) -and (Test-Path -LiteralPath $ConfigPath)) {
+if (-not [string]::IsNullOrEmpty($ConfigPath)) {
+    if (-not (Test-Path -LiteralPath $ConfigPath)) {
+        # この時点で $ConfigPath が空でないのは「明示指定された」場合のみ
+        # (既定パスは存在する場合にだけ上で代入される)。存在しない明示パスを
+        # 黙って無視すると、パスのタイポに気づけないままデフォルト設定の
+        # レポートが出てしまうため、明示的にエラーにする。
+        throw "指定された設定ファイルが見つかりません: $ConfigPath"
+    }
     $cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
 }
 

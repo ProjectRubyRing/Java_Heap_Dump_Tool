@@ -67,7 +67,10 @@ param(
 
     [string]$LocalOutputDir = '.\dumps',
 
-    [switch]$DryRun
+    [switch]$DryRun,
+
+    # STW を伴う操作 (GC.run / GC.heap_dump) の実行前確認をスキップする (非対話実行用)
+    [switch]$Force
 )
 
 Set-StrictMode -Version Latest
@@ -91,6 +94,27 @@ function Invoke-AwsCli {
     return ($out -join "`n")
 }
 
+function Assert-CaptureExitCode {
+    param([string]$Output, [string]$Context)
+    if ($DryRun) { return }
+    if ([string]::IsNullOrEmpty($Output)) { return }
+    $m = [regex]::Match($Output, '__CAPTURE_EXIT__=(\d+)')
+    if ($m.Success) {
+        $rc = [int]$m.Groups[1].Value
+        if ($rc -ne 0) {
+            throw ("{0}: コンテナ内コマンドが失敗しました (exit {1})。出力内容を確認してください。" -f $Context, $rc)
+        }
+        return
+    }
+    # マーカーが無い場合でも、コンテナ側スクリプトの ERR 行があれば失敗として扱う
+    # (PID 特定失敗時は exit で即終了するためマーカー自体が出力されない)。
+    $errMatch = [regex]::Match($Output, '(?m)^.*ERR:.*$')
+    if ($errMatch.Success) {
+        throw ("{0}: コンテナ内コマンドが失敗しました: {1}" -f $Context, $errMatch.Value.Trim())
+    }
+    Write-Warning ("{0}: コンテナ内コマンドの終了マーカーを確認できませんでした。Session Manager の出力が途中で切断された可能性があります。" -f $Context)
+}
+
 if (-not $DryRun -and -not (Get-Command aws -ErrorAction SilentlyContinue)) {
     throw 'AWS CLI (aws) が見つかりません。AWS CLI v2 と Session Manager Plugin をインストールしてください。'
 }
@@ -110,9 +134,26 @@ if ([string]::IsNullOrEmpty($TaskId)) {
         if ($null -eq $tasksObj.taskArns -or $tasksObj.taskArns.Count -eq 0) {
             throw "実行中の ECS タスクが見つかりません (Cluster=$Cluster, Service=$Service)"
         }
-        $firstArn = [string]$tasksObj.taskArns[0]
-        $TaskId = $firstArn.Split('/')[-1]
-        Write-Host ("対象タスクを自動選択しました: {0} (稼働タスク数: {1})" -f $TaskId, $tasksObj.taskArns.Count) -ForegroundColor Green
+        $selectedArn = [string]$tasksObj.taskArns[0]
+        if ($tasksObj.taskArns.Count -gt 1) {
+            # 先頭タスクの無条件採用は、意図しない (トラフィック処理中の) タスクへ
+            # STW を発生させ得るため、複数稼働時は明示的に選択させる。
+            if (-not [Environment]::UserInteractive) {
+                throw ("複数の ECS タスクが稼働しています ({0} 件)。対象を特定できないため -TaskId を明示指定してください。" -f $tasksObj.taskArns.Count)
+            }
+            Write-Host '複数のタスクが稼働しています。対象を選択してください:' -ForegroundColor Yellow
+            for ($ti = 0; $ti -lt $tasksObj.taskArns.Count; $ti++) {
+                Write-Host ("  [{0}] {1}" -f $ti, [string]$tasksObj.taskArns[$ti])
+            }
+            $sel = Read-Host '番号を入力してください'
+            $selIdx = -1
+            if (-not [int]::TryParse($sel, [ref]$selIdx) -or $selIdx -lt 0 -or $selIdx -ge $tasksObj.taskArns.Count) {
+                throw "タスク選択が不正です: '$sel'"
+            }
+            $selectedArn = [string]$tasksObj.taskArns[$selIdx]
+        }
+        $TaskId = $selectedArn.Split('/')[-1]
+        Write-Host ("対象タスク: {0} (稼働タスク数: {1})" -f $TaskId, $tasksObj.taskArns.Count) -ForegroundColor Green
     }
 }
 
@@ -130,11 +171,26 @@ $absLocalDir = [System.IO.Path]::GetFullPath($LocalOutputDir)
 # コンテナ内で JBoss EAP 8.1.9 の JVM PID を自動特定する POSIX シェル断片
 $pidSnippet = 'PID=$(jcmd | grep -E "jboss-modules\.jar|org\.jboss\.as\.standalone|wildfly" | head -n 1 | awk "{print \$1}"); if [ -z "$PID" ]; then PID=$(jcmd | grep -v "jdk.jcmd" | head -n 1 | awk "{print \$1}"); fi; if [ -z "$PID" ]; then echo "ERR: JVM PID not found" >&2; exit 2; fi'
 
+# STW を伴う操作 (GC.run / GC.heap_dump) の実行前確認
+$needsStwConfirm = $RunGcBeforeDump -or ($Action -eq 'HeapDump' -or $Action -eq 'Both')
+if ($needsStwConfirm -and -not $Force -and -not $DryRun) {
+    Write-Host ("対象: Cluster={0} / Task={1} / Container={2} / Phase={3} / Action={4}{5}" -f $Cluster, $TaskId, $Container, $Phase, $Action, $(if ($RunGcBeforeDump) { ' / GC.run あり' } else { '' })) -ForegroundColor Yellow
+    if (-not [Environment]::UserInteractive) {
+        throw 'GC.run / GC.heap_dump は対象タスクに STW を発生させます。非対話環境で実行する場合は内容を確認のうえ -Force を指定してください。'
+    }
+    $ans = Read-Host 'GC.run / GC.heap_dump は対象タスクに STW (処理停止) を発生させます。実行してよいですか？ (y/N)'
+    if ($ans -notmatch '^(y|yes)$') {
+        Write-Host '中止しました。' -ForegroundColor Yellow
+        return
+    }
+}
+
 # オプション: 試験後ダンプ前の Full GC 実行
 if ($RunGcBeforeDump) {
     Write-Host "コンテナ内 JBoss JVM に対して GC.run を実行しています..." -ForegroundColor Yellow
-    $gcCmd = "sh -c '$pidSnippet; echo \"Running GC on PID=\$PID\"; jcmd \$PID GC.run; sleep 3; jcmd \$PID GC.run'"
-    [void](Invoke-AwsCli @('ecs', 'execute-command', '--cluster', $Cluster, '--task', $TaskId, '--container', $Container, '--interactive', '--command', $gcCmd))
+    $gcCmd = "sh -c '$pidSnippet; echo \"Running GC on PID=\$PID\"; jcmd \$PID GC.run; sleep 3; jcmd \$PID GC.run; echo \"__CAPTURE_EXIT__=\$?\""
+    $gcOut = Invoke-AwsCli @('ecs', 'execute-command', '--cluster', $Cluster, '--task', $TaskId, '--container', $Container, '--interactive', '--command', $gcCmd)
+    Assert-CaptureExitCode -Output $gcOut -Context 'GC.run'
 }
 
 # 1. GC.class_histogram 取得
@@ -143,8 +199,10 @@ if ($Action -eq 'Histogram' -or $Action -eq 'Both') {
     $localHistoPath = Join-Path $absLocalDir ("{0}_histogram.txt" -f $baseName)
     Write-Host ("GC.class_histogram を取得しています -> {0}" -f $localHistoPath) -ForegroundColor Cyan
 
-    $histoCmd = "sh -c '$pidSnippet; jcmd \$PID GC.class_histogram $histoFlag'"
+    $histoCmd = "sh -c '$pidSnippet; jcmd \$PID GC.class_histogram $histoFlag; echo \"__CAPTURE_EXIT__=\$?\""
     $rawOut = Invoke-AwsCli @('ecs', 'execute-command', '--cluster', $Cluster, '--task', $TaskId, '--container', $Container, '--interactive', '--command', $histoCmd)
+    # PID 特定失敗 (exit 2) などを「ヘッダ未検出のため生出力を保存」という正常系に化けさせない
+    Assert-CaptureExitCode -Output $rawOut -Context 'GC.class_histogram'
 
     if (-not $DryRun) {
         # Session Manager バナー・ANSIコードを除去し UTF-8 (BOMなし) で保存
@@ -195,11 +253,14 @@ if ($Action -eq 'HeapDump' -or $Action -eq 'Both') {
         "echo ""S3Bucket未指定のためコンテナ内に保存しました: $remoteGz"""
     }
 
-    $dumpCmd = "sh -c 'set -e; mkdir -p $ContainerDumpDir; " +
-        "FREE_MB=\$(df -Pm $ContainerDumpDir | tail -1 | awk \"{print \\\$4}\"); " +
-        "echo \"Free space on ${ContainerDumpDir}: \${FREE_MB}MB\"; " +
-        "if [ \"\$FREE_MB\" -lt $MinFreeSpaceMB ]; then echo \"ERR: Insufficient free space (\${FREE_MB}MB < ${MinFreeSpaceMB}MB)\" >&2; exit 3; fi; " +
+    $dumpCmd = "sh -c 'trap \"echo __CAPTURE_EXIT__=\$?\" EXIT; set -e; mkdir -p $ContainerDumpDir; " +
         "$pidSnippet; " +
+        "FREE_MB=\$(df -Pm $ContainerDumpDir | tail -1 | awk \"{print \\\$4}\"); " +
+        "HEAP_BYTES=\$(jcmd \$PID VM.flags -all | grep -o \"MaxHeapSize *:= *[0-9]*\" | grep -o \"[0-9]*\$\" || true); " +
+        "HEAP_MB=\$(( \${HEAP_BYTES:-0} / 1048576 )); " +
+        "REQ_MB=$MinFreeSpaceMB; if [ \"\$HEAP_MB\" -gt \"\$REQ_MB\" ]; then REQ_MB=\$HEAP_MB; fi; " +
+        "echo \"Free space on ${ContainerDumpDir}: \${FREE_MB}MB (required: \${REQ_MB}MB = max(MinFreeSpaceMB=${MinFreeSpaceMB}MB, MaxHeap=\${HEAP_MB}MB))\"; " +
+        "if [ \"\$FREE_MB\" -lt \"\$REQ_MB\" ]; then echo \"ERR: Insufficient free space (\${FREE_MB}MB < \${REQ_MB}MB)\" >&2; exit 3; fi; " +
         "echo \"Capturing heap dump from PID=\$PID to $remoteRaw ...\"; " +
         "jcmd \$PID GC.heap_dump $remoteRaw; " +
         "echo \"Compressing with gzip -1 ...\"; " +
@@ -209,6 +270,7 @@ if ($Action -eq 'HeapDump' -or $Action -eq 'Both') {
 
     Write-Host ("コンテナ内で GC.heap_dump + gzip を実行しています (Phase={0})..." -f $Phase) -ForegroundColor Cyan
     $dumpOut = Invoke-AwsCli @('ecs', 'execute-command', '--cluster', $Cluster, '--task', $TaskId, '--container', $Container, '--interactive', '--command', $dumpCmd)
+    Assert-CaptureExitCode -Output $dumpOut -Context 'GC.heap_dump'
     if (-not [string]::IsNullOrEmpty($dumpOut)) {
         Write-Host $dumpOut -ForegroundColor Gray
     }

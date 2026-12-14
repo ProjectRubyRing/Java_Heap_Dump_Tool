@@ -56,7 +56,11 @@ namespace JavaHeapDumpTool
         {
             if (verdict == "CRITICAL") return XlsxCellStyle.KpiValueCritical;
             if (verdict == "HIGH") return XlsxCellStyle.KpiValueHigh;
-            return XlsxCellStyle.KpiValueLow;
+            if (verdict == "LOW") return XlsxCellStyle.KpiValueLow;
+            // MEDIUM (and INFO/unknown): neutral KPI style, matching the COM engine.
+            // Previously every non-CRITICAL/HIGH verdict fell through to KpiValueLow
+            // (the low-risk color), so a MEDIUM verdict was displayed as low risk.
+            return XlsxCellStyle.KpiValue;
         }
 
         private static void WriteBanner(XlsxSheet ws, string title, string subtitle, int spanCols)
@@ -254,7 +258,7 @@ namespace JavaHeapDumpTool
                 if (r.HasDuringPhase) ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 else SetNaCell(ws, row, 8, z);
                 ws.SetCell(row, 9, ToMb(s.AfterBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                if (r.HasDuringPhase) ws.SetCell(row, 10, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (r.HasDuringPhase && s.HasUnreclaimedRatio) ws.SetCell(row, 10, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, 10, z);
                 row++;
             }
@@ -350,7 +354,7 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 11, s.NetGrowthInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                 ws.SetCell(row, 12, s.IsNewClass ? (object)"NEW" : (object)(s.GrowthPercent / 100.0),
                     s.IsNewClass ? XlsxCellStyle.BadgeHigh : (z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent));
-                if (r.HasDuringPhase) ws.SetCell(row, 13, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (r.HasDuringPhase && s.HasUnreclaimedRatio) ws.SetCell(row, 13, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, 13, z);
                 if (r.HasTrendMetrics) ws.SetCell(row, 14, s.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, 14, z);
@@ -442,7 +446,7 @@ namespace JavaHeapDumpTool
                     SetNaCell(ws, row, c++, z);
                 }
                 ws.SetCell(row, c++, ToMb(t.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
-                if (r.HasDuringPhase) ws.SetCell(row, c++, t.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (r.HasDuringPhase && t.HasUnreclaimedRatio) ws.SetCell(row, c++, t.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, c++, z);
                 if (r.HasTrendMetrics) ws.SetCell(row, c++, t.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, c++, z);

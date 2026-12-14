@@ -976,6 +976,24 @@ function Expand-ZipSelectedTargets {
         $dirName = 'JavaHeapDumpTool_Zip_{0}_{1}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8))
         $DestinationRoot = Join-Path ([System.IO.Path]::GetTempPath()) $dirName
     }
+
+    # 展開前の空き容量チェック: 数GB級の hprof を展開し切れずに途中失敗すると原因の
+    # 分かりにくい I/O エラーになるため、必要量を確保できない場合は明確な理由で停止する。
+    $totalUncompressedBytes = [long]0
+    foreach ($t in $targets) {
+        $ubProp = $t.PSObject.Properties['UncompressedBytes']
+        if ($null -ne $ubProp -and $null -ne $ubProp.Value) { $totalUncompressedBytes += [long]$ubProp.Value }
+    }
+    if ($totalUncompressedBytes -gt 0) {
+        $driveRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($DestinationRoot))
+        if (-not [string]::IsNullOrEmpty($driveRoot)) {
+            $drive = New-Object System.IO.DriveInfo($driveRoot)
+            if ($drive.IsReady -and $drive.AvailableFreeSpace -lt $totalUncompressedBytes) {
+                throw ("展開先ドライブ ({0}) の空き容量が不足しています。必要: 約 {1} MB / 空き: 約 {2} MB。不要なファイルを削除するか、TEMP の向き先を変更してください。" -f $driveRoot, [Math]::Ceiling($totalUncompressedBytes / 1MB), [Math]::Floor($drive.AvailableFreeSpace / 1MB))
+            }
+        }
+    }
+
     if (-not (Test-Path -LiteralPath $DestinationRoot)) {
         New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
         $createdRoot = $true

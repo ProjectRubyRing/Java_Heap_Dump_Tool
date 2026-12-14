@@ -316,7 +316,21 @@ function Get-SnapshotInputs {
             $tsObj = ConvertTo-ManifestUtcTimestamp -Value (Get-OptionalJsonValue -Object $entry -Name 'timestampUtc')
             $phRaw = Get-OptionalJsonValue -Object $entry -Name 'phase'
             $sidRaw = Get-OptionalJsonValue -Object $entry -Name 'snapshotId'
-            $ph = if ($null -ne $phRaw) { [string]$phRaw } else { '' }
+            $ph = ''
+            if ($null -ne $phRaw) {
+                # phase の表記ゆれ (大文字小文字・前後空白) を正規化し、許可値以外は
+                # 警告のうえ未指定として扱う。正規化しないと並び順・フェーズ補正の
+                # 前提 ('Before'/'After' の完全一致) が崩れ、誤った比較になる。
+                $phTrimmed = ([string]$phRaw).Trim()
+                if ($phTrimmed -ieq 'Before') { $ph = 'Before' }
+                elseif ($phTrimmed -ieq 'During') { $ph = 'During' }
+                elseif ($phTrimmed -ieq 'After') { $ph = 'After' }
+                elseif ($phTrimmed -ieq 'Unknown' -or $phTrimmed -eq '') { $ph = '' }
+                else {
+                    Write-Warning "マニフェストの phase 値 '$phRaw' は未対応のため無視します (対象: $p)。フェーズはファイル名等から推定されます。"
+                    $ph = ''
+                }
+            }
             $sid = if ($null -ne $sidRaw) { [string]$sidRaw } else { '' }
             & $addEntry $p $ph $sid $tsObj $order
             $order++
