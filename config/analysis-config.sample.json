@@ -1,0 +1,77 @@
+{
+  "target": {
+    "environmentName": "ECS / OpenJDK 21 / JBoss EAP 8.1.9",
+    "appPackagePrefixes": [
+      "com.example.",
+      "jp.co.example."
+    ],
+    "warNames": [],
+    "jbossPackagePrefixes": [
+      "org.jboss.",
+      "org.wildfly.",
+      "io.undertow.",
+      "org.hibernate.",
+      "org.infinispan.",
+      "org.picketbox.",
+      "org.xnio.",
+      "org.jgroups.",
+      "org.apache.activemq.",
+      "jakarta.",
+      "io.smallrye.",
+      "org.resteasy."
+    ],
+    "thirdPartyPackagePrefixes": [
+      "org.apache.",
+      "com.fasterxml.",
+      "org.slf4j.",
+      "ch.qos.",
+      "com.google.",
+      "io.netty.",
+      "software.amazon.",
+      "com.amazonaws.",
+      "org.postgresql.",
+      "com.mysql.",
+      "oracle.jdbc.",
+      "com.microsoft.sqlserver.",
+      "org.springframework.",
+      "com.zaxxer.",
+      "io.micrometer.",
+      "io.opentelemetry.",
+      "org.yaml.",
+      "org.codehaus.",
+      "net.bytebuddy."
+    ]
+  },
+  "phaseDetection": {
+    "beforePatterns": [
+      "(?i)(^|[_\\-./\\\\])(before|pre|baseline|init|start|t0|00|01_before|mae)([_\\-./\\\\.]|$)"
+    ],
+    "duringPatterns": [
+      "(?i)(^|[_\\-./\\\\])(during|mid|load|peak|run|stress|perf|chu|t[1-9])([_\\-./\\\\.]|$)"
+    ],
+    "afterPatterns": [
+      "(?i)(^|[_\\-./\\\\])(after|post|end|final|soak|cooldown|postgc|ato)([_\\-./\\\\.]|$)"
+    ]
+  },
+  "analysis": {
+    "mode": "Auto",
+    "maxGraphObjects": 22000000,
+    "topSuspects": 100,
+    "topHistogramClasses": 500,
+    "topDominators": 100,
+    "topStaticHolders": 100,
+    "topCollections": 100,
+    "minCollectionElements": 1000,
+    "minGrowthBytesForAlert": 1048576,
+    "highUnreclaimedRatioThreshold": 0.70,
+    "criticalLeakScoreThreshold": 75,
+    "highLeakScoreThreshold": 55,
+    "mediumLeakScoreThreshold": 35
+  },
+  "report": {
+    "excelEngine": "Com",
+    "includeCharts": true,
+    "fontName": "Meiryo UI",
+    "maxGcRootPathDepth": 25
+  }
+}

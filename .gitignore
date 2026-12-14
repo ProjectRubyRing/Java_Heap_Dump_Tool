@@ -1,0 +1,15 @@
+# Analysis outputs and temporary files
+output/
+*.xlsx
+*.hprof
+*.hprof.gz
+*.log
+*.dll
+*.pdb
+.cache/
+scratch/
+test-output/
+sample-data/
+bin/
+obj/
+*.class

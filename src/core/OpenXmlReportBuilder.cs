@@ -1,0 +1,865 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+
+namespace JavaHeapDumpTool
+{
+    // =========================================================================
+    // 9-Sheet Executive & Engineering Excel Report Builder (OpenXML Backend)
+    // Mirrors ExcelComReport.psm1 sheet-for-sheet.
+    // =========================================================================
+
+    public static class OpenXmlReportBuilder
+    {
+        private const double MB = 1024.0 * 1024.0;
+
+        public static void Generate(CombinedAnalysisReport report, string outputPath, string fontName, bool includeCharts)
+        {
+            OpenXmlWorkbookWriter wb = new OpenXmlWorkbookWriter(fontName);
+
+            BuildSheet01ExecutiveSummary(wb, report, includeCharts);
+            BuildSheet02LeakSuspects(wb, report);
+            BuildSheet03TimeSeriesHistogram(wb, report);
+            BuildSheet04HprofDominator(wb, report);
+            BuildSheet05WarClassLoader(wb, report);
+            BuildSheet06StaticAndCollections(wb, report);
+            BuildSheet07JBossWarDiagnostics(wb, report);
+            BuildSheet08SnapshotAudit(wb, report);
+            BuildSheet09Guide(wb, report);
+
+            wb.Save(outputPath);
+        }
+
+        private static double ToMb(long bytes)
+        {
+            return Math.Round(bytes / MB, 2);
+        }
+
+        private static XlsxCellStyle RiskStyle(string risk)
+        {
+            if (risk == "CRITICAL") return XlsxCellStyle.BadgeCritical;
+            if (risk == "HIGH") return XlsxCellStyle.BadgeHigh;
+            if (risk == "MEDIUM") return XlsxCellStyle.BadgeMedium;
+            if (risk == "LOW") return XlsxCellStyle.BadgeLow;
+            return XlsxCellStyle.BadgeInfo;
+        }
+
+        private static XlsxCellStyle KpiVerdictStyle(string verdict)
+        {
+            if (verdict == "CRITICAL") return XlsxCellStyle.KpiValueCritical;
+            if (verdict == "HIGH") return XlsxCellStyle.KpiValueHigh;
+            return XlsxCellStyle.KpiValueLow;
+        }
+
+        private static void WriteBanner(XlsxSheet ws, string title, string subtitle, int spanCols)
+        {
+            ws.SetCell(1, 1, title, XlsxCellStyle.Title);
+            ws.SetCell(2, 1, subtitle, XlsxCellStyle.Subtitle);
+            for (int c = 2; c <= spanCols; c++)
+            {
+                ws.SetCell(1, c, "", XlsxCellStyle.Title);
+                ws.SetCell(2, c, "", XlsxCellStyle.Subtitle);
+            }
+            ws.MergeCells(1, 1, 1, spanCols);
+            ws.MergeCells(2, 1, 2, spanCols);
+            ws.SetRowHeight(1, 28);
+            ws.SetRowHeight(2, 19);
+        }
+
+        private static void WriteSectionBar(XlsxSheet ws, int row, string title, int spanCols)
+        {
+            ws.SetCell(row, 1, title, XlsxCellStyle.SectionHeader);
+            for (int c = 2; c <= spanCols; c++) ws.SetCell(row, c, "", XlsxCellStyle.SectionHeader);
+            ws.MergeCells(row, 1, row, spanCols);
+            ws.SetRowHeight(row, 22);
+        }
+
+        // =====================================================================
+        // Sheet 01: エグゼクティブサマリー
+        // =====================================================================
+        private static void BuildSheet01ExecutiveSummary(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r, bool includeCharts)
+        {
+            XlsxSheet ws = wb.AddSheet("01_エグゼクティブサマリー", "1F4E79");
+            WriteBanner(ws,
+                "Java ヒープダンプ / メモリリーク分析レポート (エグゼクティブサマリー)",
+                string.Format("対象環境: {0} | 出力日時: {1:yyyy-MM-dd HH:mm:ss} | 検出WAR: {2}",
+                    r.EnvironmentName, r.GeneratedAtLocal,
+                    r.DetectedWars.Count > 0 ? string.Join(", ", r.DetectedWars.ToArray()) : "(自動検出なし / パッケージ指定判定)"),
+                10);
+
+            // KPI Cards (Rows 4-6)
+            ws.SetCell(4, 1, "総合判定", XlsxCellStyle.KpiLabel);
+            ws.SetCell(4, 2, "", XlsxCellStyle.KpiLabel);
+            ws.MergeCells(4, 1, 4, 2);
+            ws.SetCell(5, 1, r.OverallVerdictJa, KpiVerdictStyle(r.OverallVerdict));
+            ws.SetCell(5, 2, "", KpiVerdictStyle(r.OverallVerdict));
+            ws.MergeCells(5, 1, 5, 2);
+
+            ws.SetCell(4, 3, "総ヒープ純増 (Before→After)", XlsxCellStyle.KpiLabel);
+            ws.SetCell(4, 4, "", XlsxCellStyle.KpiLabel);
+            ws.MergeCells(4, 3, 4, 4);
+            ws.SetCell(5, 3, string.Format("{0:+0.00;-0.00;0.00} MB ({1:0.0}→{2:0.0} MB)",
+                ToMb(r.NetTotalHeapGrowthBytes), ToMb(r.BaselineTotalBytes), ToMb(r.FinalTotalBytes)), XlsxCellStyle.KpiValue);
+            ws.SetCell(5, 4, "", XlsxCellStyle.KpiValue);
+            ws.MergeCells(5, 3, 5, 4);
+
+            ws.SetCell(4, 5, "試験後 残存率 (Unreclaimed)", XlsxCellStyle.KpiLabel);
+            ws.SetCell(4, 6, "", XlsxCellStyle.KpiLabel);
+            ws.MergeCells(4, 5, 4, 6);
+            ws.SetCell(5, 5, r.HasDuringPhase ? string.Format("{0:0.0}%", r.TotalUnreclaimedRatio * 100.0) : "N/A (2時点/単一)",
+                (r.HasDuringPhase && r.TotalUnreclaimedRatio >= 0.70) ? XlsxCellStyle.KpiValueCritical : XlsxCellStyle.KpiValue);
+            ws.SetCell(5, 6, "", XlsxCellStyle.KpiValue);
+            ws.MergeCells(5, 5, 5, 6);
+
+            ws.SetCell(4, 7, "WAR/APP領域 純増", XlsxCellStyle.KpiLabel);
+            ws.SetCell(4, 8, "", XlsxCellStyle.KpiLabel);
+            ws.MergeCells(4, 7, 4, 8);
+            ws.SetCell(5, 7, string.Format("{0:+0.00;-0.00;0.00} MB (最終 {1:0.00} MB)",
+                ToMb(r.NetWarGrowthBytes), ToMb(r.FinalWarBytes)), XlsxCellStyle.KpiValue);
+            ws.SetCell(5, 8, "", XlsxCellStyle.KpiValue);
+            ws.MergeCells(5, 7, 5, 8);
+
+            ws.SetCell(4, 9, "検出された主要リスク件数", XlsxCellStyle.KpiLabel);
+            ws.SetCell(4, 10, "", XlsxCellStyle.KpiLabel);
+            ws.MergeCells(4, 9, 4, 10);
+            ws.SetCell(5, 9, string.Format("{0} 件 (分析スナップショット: {1})", r.Findings.Count, r.Snapshots.Count), XlsxCellStyle.KpiValue);
+            ws.SetCell(5, 10, "", XlsxCellStyle.KpiValue);
+            ws.MergeCells(5, 9, 5, 10);
+
+            ws.SetRowHeight(4, 20);
+            ws.SetRowHeight(5, 34);
+
+            // Section 1: Priority Findings Table
+            WriteSectionBar(ws, 7, "1. リーク原因候補サマリー＆推奨アクション (優先度順)", 10);
+            string[] fHeaders = new string[] { "優先度", "重要度", "分類", "原因候補プログラム / クラス", "エビデンス概要", "保持経路 / GC Root (抜粋)", "推奨対策アクション" };
+            int[] fColStart = new int[] { 1, 2, 3, 4, 5, 7, 9 };
+            int[] fColEnd = new int[] { 1, 2, 3, 4, 6, 8, 10 };
+            ws.SetRowHeight(8, 24);
+            for (int i = 0; i < fHeaders.Length; i++)
+            {
+                ws.SetCell(8, fColStart[i], fHeaders[i], XlsxCellStyle.TableHeader);
+                for (int c = fColStart[i] + 1; c <= fColEnd[i]; c++) ws.SetCell(8, c, "", XlsxCellStyle.TableHeader);
+                if (fColEnd[i] > fColStart[i]) ws.MergeCells(8, fColStart[i], 8, fColEnd[i]);
+            }
+
+            int row = 9;
+            if (r.Findings.Count == 0)
+            {
+                ws.SetCell(row, 1, "顕著なメモリリーク所見は検出されませんでした。詳細は各シートを確認してください。", XlsxCellStyle.DataText);
+                for (int c = 2; c <= 10; c++) ws.SetCell(row, c, "", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 10);
+                row++;
+            }
+            else
+            {
+                for (int i = 0; i < r.Findings.Count; i++)
+                {
+                    ExecutiveFinding f = r.Findings[i];
+                    bool z = (i % 2 == 1);
+                    XlsxCellStyle txtWrap = z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap;
+                    XlsxCellStyle ctr = z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter;
+
+                    ws.SetCell(row, 1, f.Priority, ctr);
+                    ws.SetCell(row, 2, f.Severity, RiskStyle(f.Severity));
+                    ws.SetCell(row, 3, f.Category, txtWrap);
+                    ws.SetCell(row, 4, f.TargetProgram, txtWrap);
+
+                    ws.SetCell(row, 5, f.EvidenceSummary, txtWrap);
+                    ws.SetCell(row, 6, "", txtWrap);
+                    ws.MergeCells(row, 5, row, 6);
+
+                    ws.SetCell(row, 7, f.RootCausePath, txtWrap);
+                    ws.SetCell(row, 8, "", txtWrap);
+                    ws.MergeCells(row, 7, row, 8);
+
+                    ws.SetCell(row, 9, f.RecommendedAction, txtWrap);
+                    ws.SetCell(row, 10, "", txtWrap);
+                    ws.MergeCells(row, 9, row, 10);
+
+                    ws.SetRowHeight(row, 40);
+                    row++;
+                }
+            }
+
+            // Section 2: Chart Source Data Table - Heap Trend Across Snapshots
+            row++;
+            int trendSectionRow = row;
+            WriteSectionBar(ws, row, "2. スナップショット別 ヒープ推移サマリー (グラフ元データ)", 10);
+            row++;
+            int trendHeaderRow = row;
+            string[] tHeaders = new string[] { "スナップショット", "フェーズ", "種別", "総ヒープ(MB)", "WAR/APP(MB)", "JBoss EAP(MB)", "3rdParty(MB)", "JDK(MB)", "インスタンス数", "取得日時(UTC)" };
+            for (int c = 0; c < tHeaders.Length; c++) ws.SetCell(row, c + 1, tHeaders[c], XlsxCellStyle.TableHeader);
+            ws.SetRowHeight(row, 22);
+            row++;
+
+            int trendDataStart = row;
+            for (int i = 0; i < r.Snapshots.Count; i++)
+            {
+                SnapshotData s = r.Snapshots[i];
+                bool z = (i % 2 == 1);
+                ws.SetCell(row, 1, s.SnapshotId, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                ws.SetCell(row, 2, s.Phase, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 3, s.SourceType, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 4, ToMb(s.TotalBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 5, ToMb(s.WarAppBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 6, ToMb(s.JBossBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 7, ToMb(s.ThirdPartyBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 8, ToMb(s.JdkBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 9, s.TotalInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 10, s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss"), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                row++;
+            }
+            int trendDataEnd = row - 1;
+
+            // Section 3: Top 10 Suspects Summary (Chart 2 source)
+            row++;
+            WriteSectionBar(ws, row, "3. リーク容疑クラス TOP10 (グラフ元データ)", 10);
+            row++;
+            string[] sHeaders = new string[] { "クラス名(短縮)", "レイヤー", "スコア", "リスク", "純増(MB)", "Retained(MB)", "Before(MB)", "During Peak(MB)", "After(MB)", "残存率" };
+            for (int c = 0; c < sHeaders.Length; c++) ws.SetCell(row, c + 1, sHeaders[c], XlsxCellStyle.TableHeader);
+            ws.SetRowHeight(row, 22);
+            row++;
+
+            int topStart = row;
+            int topCount = Math.Min(10, r.LeakSuspects.Count);
+            for (int i = 0; i < topCount; i++)
+            {
+                TimeSeriesClassRow s = r.LeakSuspects[i];
+                bool z = (i % 2 == 1);
+                string shortName = s.ClassName.Length > 42 ? ("..." + s.ClassName.Substring(s.ClassName.Length - 39)) : s.ClassName;
+                ws.SetCell(row, 1, shortName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                ws.SetCell(row, 2, s.Layer, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 3, s.LeakScore, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 4, s.RiskLevel, RiskStyle(s.RiskLevel));
+                ws.SetCell(row, 5, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                ws.SetCell(row, 6, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 7, ToMb(s.BeforeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 9, ToMb(s.AfterBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 10, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                row++;
+            }
+            int topEnd = row - 1;
+
+            // Embed Native Charts below the summary tables
+            if (includeCharts)
+            {
+                int chartRowStart = row + 1;
+                string sheetRef = "'" + ws.Name + "'!";
+
+                if (trendDataEnd >= trendDataStart)
+                {
+                    XlsxChartSpec c1 = new XlsxChartSpec();
+                    c1.Title = "スナップショット別 ヒープ使用量推移 (MB)";
+                    c1.ChartType = "line";
+                    c1.FromCol = 0; c1.FromRow = chartRowStart;
+                    c1.ToCol = 5; c1.ToRow = chartRowStart + 16;
+                    c1.CategoryRangeFormula = string.Format("{0}$A${1}:$A${2}", sheetRef, trendDataStart, trendDataEnd);
+                    c1.SeriesNames.Add("総ヒープ(MB)");
+                    c1.SeriesValueFormulas.Add(string.Format("{0}$D${1}:$D${2}", sheetRef, trendDataStart, trendDataEnd));
+                    c1.SeriesColorsHex.Add("1F4E79");
+                    c1.SeriesNames.Add("WAR/APP(MB)");
+                    c1.SeriesValueFormulas.Add(string.Format("{0}$E${1}:$E${2}", sheetRef, trendDataStart, trendDataEnd));
+                    c1.SeriesColorsHex.Add("C00000");
+                    c1.SeriesNames.Add("JDK(MB)");
+                    c1.SeriesValueFormulas.Add(string.Format("{0}$H${1}:$H${2}", sheetRef, trendDataStart, trendDataEnd));
+                    c1.SeriesColorsHex.Add("70AD47");
+                    ws.Charts.Add(c1);
+                }
+
+                if (topEnd >= topStart)
+                {
+                    XlsxChartSpec c2 = new XlsxChartSpec();
+                    c2.Title = "リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)";
+                    c2.ChartType = "bar";
+                    c2.FromCol = 5; c2.FromRow = chartRowStart;
+                    c2.ToCol = 10; c2.ToRow = chartRowStart + 16;
+                    c2.CategoryRangeFormula = string.Format("{0}$A${1}:$A${2}", sheetRef, topStart, topEnd);
+                    c2.SeriesNames.Add("純増(MB)");
+                    c2.SeriesValueFormulas.Add(string.Format("{0}$E${1}:$E${2}", sheetRef, topStart, topEnd));
+                    c2.SeriesColorsHex.Add("C00000");
+                    c2.SeriesNames.Add("Retained(MB)");
+                    c2.SeriesValueFormulas.Add(string.Format("{0}$F${1}:$F${2}", sheetRef, topStart, topEnd));
+                    c2.SeriesColorsHex.Add("2E75B6");
+                    ws.Charts.Add(c2);
+                }
+            }
+
+            double[] widths = new double[] { 22, 13, 18, 30, 16, 16, 18, 18, 18, 18 };
+            for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
+        }
+
+        // =====================================================================
+        // Sheet 02: リーク容疑ランキング
+        // =====================================================================
+        private static void BuildSheet02LeakSuspects(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
+        {
+            XlsxSheet ws = wb.AddSheet("02_リーク容疑ランキング", "C00000");
+            WriteBanner(ws,
+                "リーク容疑クラス ランキング (時系列推移 × HPROF Retained Size × GC Root経路)",
+                "WAR/APPクラスと増加・滞留の大きいクラスをリークスコア(0-100)順にランク付けし、保持元(Holder)とGC Root経路を特定します。",
+                18);
+
+            string[] headers = new string[]
+            {
+                "順位", "リスク", "スコア", "レイヤー", "クラス名", "ClassLoader / Module",
+                "Before (MB)", "During Peak (MB)", "After (MB)", "純増 (MB)", "純増インスタンス",
+                "増加率(%)", "試験後残存率", "単調増加率", "Retained (MB)", "Retained占有(%)",
+                "推定保持元 (Holder)", "GC Root 最短経路 / 診断コメント"
+            };
+            ws.SetRowHeight(4, 28);
+            for (int c = 0; c < headers.Length; c++) ws.SetCell(4, c + 1, headers[c], XlsxCellStyle.TableHeader);
+
+            int row = 5;
+            for (int i = 0; i < r.LeakSuspects.Count; i++)
+            {
+                TimeSeriesClassRow s = r.LeakSuspects[i];
+                bool z = (i % 2 == 1);
+                bool isWar = ClassClassifier.IsActionableAppLayer(s.Layer);
+
+                ws.SetCell(row, 1, s.Rank, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 2, s.RiskLevel, RiskStyle(s.RiskLevel));
+                ws.SetCell(row, 3, s.LeakScore, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 4, s.Layer, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter));
+                ws.SetCell(row, 5, s.ClassName, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                ws.SetCell(row, 6, s.ClassLoaderName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                ws.SetCell(row, 7, ToMb(s.BeforeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 9, ToMb(s.AfterBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 10, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                ws.SetCell(row, 11, s.NetGrowthInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 12, s.IsNewClass ? (object)"NEW" : (object)(s.GrowthPercent / 100.0),
+                    s.IsNewClass ? XlsxCellStyle.BadgeHigh : (z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent));
+                ws.SetCell(row, 13, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                ws.SetCell(row, 14, s.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                ws.SetCell(row, 15, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 16, s.LatestRetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                ws.SetCell(row, 17, string.IsNullOrEmpty(s.SuspectedHolder) ? "-" : s.SuspectedHolder, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+
+                string detail = string.IsNullOrEmpty(s.ShortestPathToGcRoot)
+                    ? s.Diagnosis
+                    : (s.Diagnosis + "\n[GC Root] " + s.ShortestPathToGcRoot);
+                ws.SetCell(row, 18, detail, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                ws.SetRowHeight(row, string.IsNullOrEmpty(s.ShortestPathToGcRoot) ? 24 : 42);
+                row++;
+            }
+
+            ws.FreezeRow = 4;
+            ws.FreezeCol = 5;
+            if (row > 5) ws.AutoFilterRange = "A4:R" + (row - 1);
+
+            double[] widths = new double[] { 7, 11, 8, 18, 40, 24, 12, 14, 12, 13, 14, 11, 12, 11, 13, 13, 34, 58 };
+            for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
+        }
+
+        // =====================================================================
+        // Sheet 03: ヒストグラム時系列推移
+        // =====================================================================
+        private static void BuildSheet03TimeSeriesHistogram(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
+        {
+            XlsxSheet ws = wb.AddSheet("03_ヒストグラム時系列推移", "2E75B6");
+            int snapCount = r.Snapshots.Count;
+            int totalCols = 6 + snapCount * 2 + 5;
+
+            WriteBanner(ws,
+                "クラス別 ヒストグラム時系列推移比較 (Before → During → After)",
+                "全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。",
+                totalCols);
+
+            ws.SetRowHeight(4, 30);
+            ws.SetCell(4, 1, "リスク", XlsxCellStyle.TableHeader);
+            ws.SetCell(4, 2, "スコア", XlsxCellStyle.TableHeader);
+            ws.SetCell(4, 3, "レイヤー", XlsxCellStyle.TableHeader);
+            ws.SetCell(4, 4, "クラス名", XlsxCellStyle.TableHeader);
+            ws.SetCell(4, 5, "パッケージ", XlsxCellStyle.TableHeader);
+            ws.SetCell(4, 6, "ClassLoader", XlsxCellStyle.TableHeader);
+
+            int col = 7;
+            for (int s = 0; s < snapCount; s++)
+            {
+                string label = string.Format("[{0}] {1}", r.Snapshots[s].Phase, r.Snapshots[s].SnapshotId);
+                ws.SetCell(4, col++, label + "\n(MB)", XlsxCellStyle.TableHeader);
+                ws.SetCell(4, col++, label + "\n(件数)", XlsxCellStyle.TableHeader);
+            }
+            ws.SetCell(4, col++, "Before→During\n差分(MB)", XlsxCellStyle.TableHeader);
+            ws.SetCell(4, col++, "During→After\n差分(MB)", XlsxCellStyle.TableHeader);
+            ws.SetCell(4, col++, "Before→After\n純増(MB)", XlsxCellStyle.TableHeader);
+            ws.SetCell(4, col++, "試験後残存率", XlsxCellStyle.TableHeader);
+            ws.SetCell(4, col++, "単調増加率", XlsxCellStyle.TableHeader);
+
+            int row = 5;
+            for (int i = 0; i < r.TimeSeriesRows.Count; i++)
+            {
+                TimeSeriesClassRow t = r.TimeSeriesRows[i];
+                bool z = (i % 2 == 1);
+                bool isWar = ClassClassifier.IsActionableAppLayer(t.Layer);
+
+                ws.SetCell(row, 1, t.RiskLevel, RiskStyle(t.RiskLevel));
+                ws.SetCell(row, 2, t.LeakScore, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 3, t.Layer, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter));
+                ws.SetCell(row, 4, t.ClassName, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                ws.SetCell(row, 5, t.PackagePrefix, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                ws.SetCell(row, 6, t.ClassLoaderName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+
+                int c = 7;
+                for (int s = 0; s < snapCount; s++)
+                {
+                    ws.SetCell(row, c++, ToMb(t.SnapshotBytes[s]), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, c++, t.SnapshotInstances[s], z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                }
+                ws.SetCell(row, c++, ToMb(t.DeltaBeforeToDuringBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                ws.SetCell(row, c++, ToMb(t.DeltaDuringToAfterBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                ws.SetCell(row, c++, ToMb(t.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                ws.SetCell(row, c++, t.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                ws.SetCell(row, c++, t.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                row++;
+            }
+
+            ws.FreezeRow = 4;
+            ws.FreezeCol = 4;
+            if (row > 5) ws.AutoFilterRange = "A4:" + OpenXmlWorkbookWriter.ToColLetter(totalCols) + (row - 1);
+
+            ws.SetColumnWidth(1, 10);
+            ws.SetColumnWidth(2, 8);
+            ws.SetColumnWidth(3, 18);
+            ws.SetColumnWidth(4, 44);
+            ws.SetColumnWidth(5, 24);
+            ws.SetColumnWidth(6, 22);
+            for (int c = 7; c <= totalCols; c++) ws.SetColumnWidth(c, 14);
+        }
+
+        // =====================================================================
+        // Sheet 04: HPROF_Dominator分析
+        // =====================================================================
+        private static void BuildSheet04HprofDominator(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
+        {
+            XlsxSheet ws = wb.AddSheet("04_HPROF_Dominator分析", "3F51B5");
+            WriteBanner(ws,
+                "HPROF Dominator Tree 分析 (Retained Size 上位オブジェクト / 蓄積点 / GC Root経路)",
+                r.PrimaryHprof != null
+                    ? string.Format("対象HPROF: {0} ({1}) | Reachable: {2:0.00} MB | Unreachable(GC待ち): {3:0.00} MB",
+                        r.PrimaryHprof.FileName, r.PrimaryHprof.AnalysisModeUsed,
+                        ToMb(r.PrimaryHprof.ReachableShallowBytes), ToMb(r.PrimaryHprof.UnreachableShallowBytes))
+                    : "HPROFファイルが入力されていないため、Dominator分析はスキップされました。",
+                13);
+
+            string[] headers = new string[]
+            {
+                "順位", "Object ID", "レイヤー", "Dominator クラス名", "ClassLoader",
+                "Shallow (MB)", "Retained (MB)", "ヒープ占有(%)", "蓄積点 (Accumulation Point)",
+                "支配子オブジェクト数", "主な保持子クラス", "GC Root種別", "GC Root 最短経路 & 診断"
+            };
+            ws.SetRowHeight(4, 26);
+            for (int c = 0; c < headers.Length; c++) ws.SetCell(4, c + 1, headers[c], XlsxCellStyle.TableHeader);
+
+            int row = 5;
+            if (r.PrimaryHprof != null && r.PrimaryHprof.TopDominators.Count > 0)
+            {
+                for (int i = 0; i < r.PrimaryHprof.TopDominators.Count; i++)
+                {
+                    DominatorSuspect d = r.PrimaryHprof.TopDominators[i];
+                    bool z = (i % 2 == 1);
+                    bool isWar = ClassClassifier.IsActionableAppLayer(d.Layer);
+
+                    ws.SetCell(row, 1, d.Rank, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 2, d.ObjectIdHex, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 3, d.Layer, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter));
+                    ws.SetCell(row, 4, d.ClassName, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                    ws.SetCell(row, 5, d.ClassLoaderName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 6, ToMb(d.ShallowBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 7, ToMb(d.RetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 8, d.RetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    ws.SetCell(row, 9, d.AccumulationPointClass, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 10, d.DominatedChildCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 11, d.TopDominatedSummary, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.SetCell(row, 12, d.GcRootType, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 13, d.ShortestPathToGcRoot + "\n[" + d.DiagnosisHint + "]", z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.SetRowHeight(row, 42);
+                    row++;
+                }
+            }
+            else
+            {
+                ws.SetCell(row, 1, "HPROF Dominatorデータなし (HPROFファイル指定、またはStreamingモード以外で解析してください)", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 13);
+            }
+
+            ws.FreezeRow = 4;
+            if (row > 5) ws.AutoFilterRange = "A4:M" + (row - 1);
+
+            double[] widths = new double[] { 7, 16, 18, 38, 22, 12, 13, 12, 34, 14, 30, 18, 60 };
+            for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
+        }
+
+        // =====================================================================
+        // Sheet 05: WAR_ClassLoader分析
+        // =====================================================================
+        private static void BuildSheet05WarClassLoader(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
+        {
+            XlsxSheet ws = wb.AddSheet("05_WAR_ClassLoader分析", "00897B");
+            WriteBanner(ws,
+                "JBoss EAP 8.1.9 WAR / ModuleClassLoader・レイヤー・パッケージ別 ヒープ内訳",
+                "org.jboss.modules.ModuleClassLoader (deployment.<app>.war) を自動検出し、WAR別メモリ占有とClassLoaderリークを診断します。",
+                11);
+
+            int row = 4;
+            WriteSectionBar(ws, row, "A. ClassLoader / JBoss ModuleClassLoader 一覧 (同一WARの重複検出)", 11);
+            row++;
+            string[] clHeaders = new string[] { "Module / WAR名", "WAR判定", "重複インスタンス数", "ClassLoaderクラス", "Object ID", "ロード済クラス数", "インスタンス数", "Shallow (MB)", "Retained (MB)", "占有(%)", "診断 / GC Root経路" };
+            for (int c = 0; c < clHeaders.Length; c++) ws.SetCell(row, c + 1, clHeaders[c], XlsxCellStyle.TableHeader);
+            ws.SetRowHeight(row, 24);
+            row++;
+
+            if (r.PrimaryHprof != null && r.PrimaryHprof.ClassLoaders.Count > 0)
+            {
+                int maxCl = Math.Min(r.PrimaryHprof.ClassLoaders.Count, 150);
+                for (int i = 0; i < maxCl; i++)
+                {
+                    ClassLoaderDiagnostic cl = r.PrimaryHprof.ClassLoaders[i];
+                    bool z = (i % 2 == 1);
+                    bool leak = cl.IsWarDeployment && cl.DuplicateCountForSameModule > 1;
+                    ws.SetCell(row, 1, cl.ModuleName, cl.IsWarDeployment ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                    ws.SetCell(row, 2, cl.IsWarDeployment ? "WAR" : "-", cl.IsWarDeployment ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter));
+                    ws.SetCell(row, 3, cl.DuplicateCountForSameModule, leak ? XlsxCellStyle.BadgeCritical : (z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt));
+                    ws.SetCell(row, 4, cl.ClassLoaderClassName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 5, cl.ClassLoaderObjectIdHex, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 6, cl.LoadedClassCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 7, cl.TotalInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 8, ToMb(cl.TotalShallowBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 9, ToMb(cl.RetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 10, cl.RetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    string warn = string.IsNullOrEmpty(cl.GcRootPath) ? cl.Warning : (cl.Warning + "\n" + cl.GcRootPath);
+                    ws.SetCell(row, 11, warn, leak ? XlsxCellStyle.BadgeCritical : (z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap));
+                    if (leak) ws.SetRowHeight(row, 38);
+                    row++;
+                }
+            }
+            else
+            {
+                ws.SetCell(row, 1, "HPROFファイル未入力のためClassLoader一覧は空です。", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 11);
+                row++;
+            }
+
+            // Section B: Layer Summary
+            row++;
+            WriteSectionBar(ws, row, "B. レイヤー別 (WAR / JBoss EAP / 3rdParty / JDK) メモリ内訳", 11);
+            row++;
+            string[] lHeaders = new string[] { "レイヤー", "クラス数", "インスタンス数", "Shallow (MB)", "Shallow占有(%)", "Retained (MB)" };
+            for (int c = 0; c < lHeaders.Length; c++) ws.SetCell(row, c + 1, lHeaders[c], XlsxCellStyle.TableHeader);
+            row++;
+
+            if (r.PrimaryHprof != null)
+            {
+                for (int i = 0; i < r.PrimaryHprof.LayerSummaries.Count; i++)
+                {
+                    LayerSummary ls = r.PrimaryHprof.LayerSummaries[i];
+                    bool z = (i % 2 == 1);
+                    ws.SetCell(row, 1, ls.Layer, ClassClassifier.IsActionableAppLayer(ls.Layer) ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                    ws.SetCell(row, 2, ls.ClassCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 3, ls.InstanceCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 4, ToMb(ls.ShallowBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 5, ls.ShallowPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    ws.SetCell(row, 6, ToMb(ls.RetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    row++;
+                }
+            }
+
+            // Section C: Package Breakdown
+            row++;
+            WriteSectionBar(ws, row, "C. パッケージ別 ヒープ占有 TOP (アプリ内のリーク箇所特定用)", 11);
+            row++;
+            string[] pHeaders = new string[] { "パッケージプレフィックス", "レイヤー", "クラス数", "インスタンス数", "Shallow (MB)", "Shallow占有(%)", "Retained (MB)" };
+            for (int c = 0; c < pHeaders.Length; c++) ws.SetCell(row, c + 1, pHeaders[c], XlsxCellStyle.TableHeader);
+            row++;
+
+            if (r.PrimaryHprof != null)
+            {
+                for (int i = 0; i < r.PrimaryHprof.PackageSummaries.Count; i++)
+                {
+                    PackageSummary ps = r.PrimaryHprof.PackageSummaries[i];
+                    bool z = (i % 2 == 1);
+                    ws.SetCell(row, 1, ps.PackagePrefix, ClassClassifier.IsActionableAppLayer(ps.Layer) ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                    ws.SetCell(row, 2, ps.Layer, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 3, ps.ClassCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 4, ps.InstanceCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 5, ToMb(ps.ShallowBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 6, ps.ShallowPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    ws.SetCell(row, 7, ToMb(ps.RetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    row++;
+                }
+            }
+
+            double[] widths = new double[] { 34, 14, 14, 34, 16, 14, 14, 13, 13, 12, 46 };
+            for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
+        }
+
+        // =====================================================================
+        // Sheet 06: Static保持_コレクション分析
+        // =====================================================================
+        private static void BuildSheet06StaticAndCollections(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
+        {
+            XlsxSheet ws = wb.AddSheet("06_Static保持_コレクション分析", "EF6C00");
+            WriteBanner(ws,
+                "Staticフィールド保持 & 肥大化コレクション (Map / List / Set) 分析",
+                "WARアプリのStatic変数・シングルトンキャッシュおよび要素数の肥大化したコレクションと保持元GC Rootを一覧表示します。",
+                11);
+
+            int row = 4;
+            WriteSectionBar(ws, row, "A. Static フィールドによるヒープ保持 TOP (WAR/APPクラス優先表示)", 11);
+            row++;
+            string[] shHeaders = new string[] { "順位", "レイヤー", "保持元クラス", "Staticフィールド名", "ClassLoader", "保持対象クラス", "Object ID", "Shallow (MB)", "Retained (MB)", "占有(%)", "診断コメント" };
+            for (int c = 0; c < shHeaders.Length; c++) ws.SetCell(row, c + 1, shHeaders[c], XlsxCellStyle.TableHeader);
+            ws.SetRowHeight(row, 24);
+            row++;
+
+            if (r.PrimaryHprof != null && r.PrimaryHprof.StaticHolders.Count > 0)
+            {
+                for (int i = 0; i < r.PrimaryHprof.StaticHolders.Count; i++)
+                {
+                    StaticHolderDiagnostic sh = r.PrimaryHprof.StaticHolders[i];
+                    bool z = (i % 2 == 1);
+                    bool isWar = ClassClassifier.IsActionableAppLayer(sh.Layer);
+                    ws.SetCell(row, 1, sh.Rank, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 2, sh.Layer, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter));
+                    ws.SetCell(row, 3, sh.OwnerClassName, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                    ws.SetCell(row, 4, sh.FieldName, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                    ws.SetCell(row, 5, sh.ClassLoaderName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 6, sh.TargetClassName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 7, sh.TargetObjectIdHex, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 8, ToMb(sh.TargetShallowBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 9, ToMb(sh.TargetRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 10, sh.RetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    ws.SetCell(row, 11, sh.Detail, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    row++;
+                }
+            }
+            else
+            {
+                ws.SetCell(row, 1, "検出なし (またはHPROF未指定)", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 11);
+                row++;
+            }
+
+            row++;
+            WriteSectionBar(ws, row, "B. 肥大化コレクション一覧 (HashMap / ConcurrentHashMap / ArrayList 等)", 11);
+            row++;
+            string[] cHeaders = new string[] { "順位", "Object ID", "コレクション型", "要素数(size)", "配列容量", "空きスロット率", "Retained (MB)", "占有(%)", "保持元クラス・フィールド", "格納要素サンプル型", "GC Root 経路" };
+            for (int c = 0; c < cHeaders.Length; c++) ws.SetCell(row, c + 1, cHeaders[c], XlsxCellStyle.TableHeader);
+            ws.SetRowHeight(row, 24);
+            row++;
+
+            if (r.PrimaryHprof != null && r.PrimaryHprof.OversizedCollections.Count > 0)
+            {
+                for (int i = 0; i < r.PrimaryHprof.OversizedCollections.Count; i++)
+                {
+                    CollectionDiagnostic cd = r.PrimaryHprof.OversizedCollections[i];
+                    bool z = (i % 2 == 1);
+                    ws.SetCell(row, 1, cd.Rank, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 2, cd.ObjectIdHex, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 3, cd.CollectionClassName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 4, cd.ElementCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 5, cd.BackingCapacity, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 6, cd.EmptySlotRatio / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    ws.SetCell(row, 7, ToMb(cd.RetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 8, cd.RetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    ws.SetCell(row, 9, cd.OwnerClassName, ClassClassifier.IsActionableAppLayer(cd.OwnerLayer) ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                    ws.SetCell(row, 10, cd.SampleContentTypes, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.SetCell(row, 11, cd.OwnerGcRootPath, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.SetRowHeight(row, 36);
+                    row++;
+                }
+            }
+            else
+            {
+                ws.SetCell(row, 1, "閾値以上の肥大化コレクションは検出されませんでした。", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 11);
+                row++;
+            }
+
+            double[] widths = new double[] { 7, 16, 36, 22, 18, 30, 15, 12, 30, 26, 52 };
+            for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
+        }
+
+        // =====================================================================
+        // Sheet 07: JBoss_WAR特化診断
+        // =====================================================================
+        private static void BuildSheet07JBossWarDiagnostics(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
+        {
+            XlsxSheet ws = wb.AddSheet("07_JBoss_WAR特化診断", "6A1B9A");
+            WriteBanner(ws,
+                "JBoss EAP 8.1.9 / OpenJDK 21 / ECS 特化リーク診断 (ThreadLocal・Session・CDI・Hibernate・JDBC・Off-Heap)",
+                "Undertowワーカースレッド上のThreadLocal解放漏れ、HTTPセッション肥大化、CDI/JPA/JDBCリソース、ECS OOMKill要因となるDirectBufferを診断します。",
+                9);
+
+            int row = 4;
+            WriteSectionBar(ws, row, "A. スレッド / ThreadLocal リーク診断 (Undertow default task-* 等)", 9);
+            row++;
+            string[] tlHeaders = new string[] { "リスク", "スレッド名", "Workerスレッド", "ThreadLocal Key クラス", "保持値(Value) クラス", "Valueレイヤー", "Retained (MB)", "スレッド実行スタック先頭", "診断・対策" };
+            for (int c = 0; c < tlHeaders.Length; c++) ws.SetCell(row, c + 1, tlHeaders[c], XlsxCellStyle.TableHeader);
+            ws.SetRowHeight(row, 24);
+            row++;
+
+            if (r.PrimaryHprof != null && r.PrimaryHprof.ThreadLocals.Count > 0)
+            {
+                for (int i = 0; i < r.PrimaryHprof.ThreadLocals.Count; i++)
+                {
+                    ThreadLocalDiagnostic tl = r.PrimaryHprof.ThreadLocals[i];
+                    bool z = (i % 2 == 1);
+                    ws.SetCell(row, 1, tl.RiskLevel, RiskStyle(tl.RiskLevel));
+                    ws.SetCell(row, 2, tl.ThreadName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 3, tl.IsUndertowOrWorkerThread ? "YES (Pooled)" : "NO", tl.IsUndertowOrWorkerThread ? XlsxCellStyle.BadgeHigh : (z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter));
+                    ws.SetCell(row, 4, tl.ThreadLocalKeyClass, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 5, tl.ValueClassName, ClassClassifier.IsActionableAppLayer(tl.ValueLayer) ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
+                    ws.SetCell(row, 6, tl.ValueLayer, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 7, ToMb(tl.ValueRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 8, tl.ThreadTopFrame, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 9, tl.Note, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.SetRowHeight(row, 32);
+                    row++;
+                }
+            }
+            else
+            {
+                ws.SetCell(row, 1, "危険なThreadLocal残存は検出されませんでした (またはHPROF未指定)。", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 9);
+                row++;
+            }
+
+            row++;
+            WriteSectionBar(ws, row, "B. JBoss EAP 8.1.9 コンテナ / リソース / ECS オフヒープ診断", 9);
+            row++;
+            string[] jbHeaders = new string[] { "リスク", "カテゴリ", "対象クラス / モジュール", "インスタンス数", "Shallow (MB)", "Retained (MB)", "ネイティブ/Direct (MB)", "検出詳細", "推奨対策" };
+            for (int c = 0; c < jbHeaders.Length; c++) ws.SetCell(row, c + 1, jbHeaders[c], XlsxCellStyle.TableHeader);
+            ws.SetRowHeight(row, 24);
+            row++;
+
+            if (r.PrimaryHprof != null && r.PrimaryHprof.JBossDiagnostics.Count > 0)
+            {
+                for (int i = 0; i < r.PrimaryHprof.JBossDiagnostics.Count; i++)
+                {
+                    JBossResourceDiagnostic jd = r.PrimaryHprof.JBossDiagnostics[i];
+                    bool z = (i % 2 == 1);
+                    ws.SetCell(row, 1, jd.RiskLevel, RiskStyle(jd.RiskLevel));
+                    ws.SetCell(row, 2, jd.Category, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 3, jd.ClassName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 4, jd.InstanceCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 5, ToMb(jd.ShallowBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 6, ToMb(jd.RetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 7, jd.ExtraMetricBytes > 0 ? (object)ToMb(jd.ExtraMetricBytes) : (object)"-", z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 8, jd.Detail, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.SetCell(row, 9, jd.Remediation, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.SetRowHeight(row, 34);
+                    row++;
+                }
+            }
+            else
+            {
+                ws.SetCell(row, 1, "JBoss EAP / オフヒープの閾値超過項目は検出されませんでした。", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 9);
+                row++;
+            }
+
+            double[] widths = new double[] { 11, 24, 34, 24, 30, 16, 15, 36, 46 };
+            for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
+        }
+
+        // =====================================================================
+        // Sheet 08: スナップショット比較一覧
+        // =====================================================================
+        private static void BuildSheet08SnapshotAudit(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
+        {
+            XlsxSheet ws = wb.AddSheet("08_スナップショット比較一覧", "546E7A");
+            WriteBanner(ws,
+                "入力スナップショット監査ログ (性能試験エビデンス一覧)",
+                "本レポートのインプットとなったHPROF / GC.class_histogramファイルのメタデータと解析所要時間一覧です。",
+                13);
+
+            string[] headers = new string[]
+            {
+                "順", "スナップショットID", "フェーズ", "入力種別", "ファイル名", "ファイルサイズ(MB)",
+                "取得日時(UTC)", "総オブジェクト数", "総ヒープ(MB)", "WAR/APP(MB)", "クラス数", "解析モード / 所要(秒)", "警告・備考"
+            };
+            ws.SetRowHeight(4, 26);
+            for (int c = 0; c < headers.Length; c++) ws.SetCell(4, c + 1, headers[c], XlsxCellStyle.TableHeader);
+
+            int row = 5;
+            for (int i = 0; i < r.Snapshots.Count; i++)
+            {
+                SnapshotData s = r.Snapshots[i];
+                bool z = (i % 2 == 1);
+                ws.SetCell(row, 1, i + 1, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 2, s.SnapshotId, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                ws.SetCell(row, 3, s.Phase, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 4, s.SourceType, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 5, s.FileName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                ws.SetCell(row, 6, ToMb(s.FileSizeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 7, s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss"), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 8, s.TotalInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 9, ToMb(s.TotalBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 10, ToMb(s.WarAppBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 11, s.ClassCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 12, string.Format("{0} ({1:0.00}s)", s.AnalysisMode, s.ParseSeconds), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 13, s.Warnings.Count > 0 ? string.Join(" / ", s.Warnings.ToArray()) : "-", z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                row++;
+            }
+
+            // Summary formula row
+            if (row > 5)
+            {
+                ws.SetCell(row, 1, "集計", XlsxCellStyle.BoldLabel);
+                ws.SetCell(row, 2, "最大値 / 合計", XlsxCellStyle.BoldLabel);
+                ws.SetFormula(row, 6, string.Format("SUM(F5:F{0})", row - 1), XlsxCellStyle.DataDecimal);
+                ws.SetFormula(row, 9, string.Format("MAX(I5:I{0})", row - 1), XlsxCellStyle.DataDecimal);
+                ws.SetFormula(row, 10, string.Format("MAX(J5:J{0})", row - 1), XlsxCellStyle.DataDecimal);
+            }
+
+            ws.FreezeRow = 4;
+            double[] widths = new double[] { 6, 22, 12, 13, 30, 15, 20, 16, 13, 13, 11, 24, 38 };
+            for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
+        }
+
+        // =====================================================================
+        // Sheet 09: 分析ガイド・凡例
+        // =====================================================================
+        private static void BuildSheet09Guide(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
+        {
+            XlsxSheet ws = wb.AddSheet("09_分析ガイド・凡例", "78909C");
+            WriteBanner(ws,
+                "分析指標・判定基準・JBoss EAP 8.1.9 / ECS メモリリーク調査プレイブック",
+                "本Excelレポートの各指標の読み方と、原因プログラム特定〜修正までの標準手順をまとめています。",
+                4);
+
+            string[,] items = new string[,]
+            {
+                { "指標 / 項目", "計算定義・意味", "リーク判定の目安", "実務での確認ポイント" },
+                { "Shallow Size (MB)", "そのクラス/オブジェクト自体が直接消費するヒープ容量（参照先は含まない）。", "byte[] / String / HashMap$Node が上位になりやすい。", "Shallowだけでは真犯人が分からないため、必ずRetained SizeとGC Root経路を確認する。" },
+                { "Retained Size (MB)", "Dominator Treeに基づき、そのオブジェクトがGC解放された場合に連鎖的に解放される総メモリ量。", "ヒープ全体の 10% 以上を占めるオブジェクト/Staticフィールドは最優先調査対象。", "04_HPROF_Dominator分析の「蓄積点 (Accumulation Point)」と「GC Root経路」からコード行を特定。" },
+                { "試験後残存率 (Unreclaimed Ratio)", "(After - Before) ÷ (During Peak - Before)。負荷中に増加した分のうち、試験終了後も解放されずに残った割合。", "70%以上 = 強いリーク兆候 / 20%未満 = 一過性負荷(正常にGC解放済)。", "試験終了後に jcmd <pid> GC.run を1〜2回実行してからAfterダンプを取得すると精度が最大化します。" },
+                { "単調増加率 (Monotonicity)", "連続するスナップショット間(T0→T1→T2...)で一貫して増加した区間の割合。", "3時点以上で 75%〜100% 増加し続けるクラスは典型的なスローリーク。", "5〜10分おきに GC.class_histogram を複数取得してトレンドを見ると確実です。" },
+                { "WAR 自動判別 (ModuleClassLoader)", "JBoss EAP 8.1.9 の org.jboss.modules.ModuleClassLoader から deployment.<app>.war を自動解決。", "WAR:<app.war> レイヤーの増加・高Retainedはアプリコード修正で直接解決可能。", "同一WARのModuleClassLoaderが2個以上ある場合は再デプロイ時のClassLoaderリーク(CRITICAL)。" },
+                { "ThreadLocal リーク (Undertow)", "JBoss Undertowのプールスレッド(default task-*)は常駐するため、ThreadLocal.remove()漏れが永続リークとなる。", "Workerスレッド上のWARクラス残存・Stale Entry検出時は即修正対象。", "Servlet Filter / JAX-RS ContainerResponseFilter / CDI Interceptor の finally で必ず remove() を呼ぶ。" },
+                { "Static / Collection リーク", "WARクラスの static Map / List / Cache や @ApplicationScoped Bean に上限・TTLなしで要素が蓄積するパターン。", "06_Static保持_コレクション分析で要素数・空きスロット率・保持元フィールドを確認。", "Caffeine / Infinispan 等のサイズ上限・有効期限付きキャッシュへ置換する。" },
+                { "ECS コンテナ OOMKill 対策", "ヒープ以外(DirectByteBuffer / Metaspace / Native / Thread Stack)の増大でコンテナメモリ上限を超過しSIGKILL(Exit 137)される。", "07_JBoss_WAR特化診断の DirectByteBuffer容量、Zip/Inflater/Stream残存数を確認。", "-XX:MaxRAMPercentage=60〜75% かつ -XX:MaxDirectMemorySize を明示設定し、Stream/Zipのclose漏れを排除する。" }
+            };
+
+            ws.SetRowHeight(4, 24);
+            for (int col = 0; col < 4; col++) ws.SetCell(4, col + 1, items[0, col], XlsxCellStyle.TableHeader);
+            for (int rIdx = 1; rIdx < items.GetLength(0); rIdx++)
+            {
+                bool z = (rIdx % 2 == 0);
+                int row = 4 + rIdx;
+                ws.SetCell(row, 1, items[rIdx, 0], XlsxCellStyle.BoldLabel);
+                ws.SetCell(row, 2, items[rIdx, 1], z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                ws.SetCell(row, 3, items[rIdx, 2], z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                ws.SetCell(row, 4, items[rIdx, 3], z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                ws.SetRowHeight(row, 42);
+            }
+
+            ws.SetColumnWidth(1, 28);
+            ws.SetColumnWidth(2, 44);
+            ws.SetColumnWidth(3, 38);
+            ws.SetColumnWidth(4, 52);
+        }
+    }
+}

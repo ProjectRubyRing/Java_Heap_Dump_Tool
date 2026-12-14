@@ -1,0 +1,4418 @@
+using System;
+using System.Collections.Generic;
+using System.Diagnostics;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+
+namespace JavaHeapDumpTool
+{
+    // =========================================================================
+    // Configuration & Classification
+    // =========================================================================
+
+    public class AnalysisOptions
+    {
+        public string Mode { get; set; } // "Auto", "Full", "Pruned", "Streaming"
+        public int MaxGraphObjects { get; set; }
+        public int TopDominators { get; set; }
+        public int TopStaticHolders { get; set; }
+        public int TopCollections { get; set; }
+        public int MinCollectionElements { get; set; }
+        public int MaxGcRootPathDepth { get; set; }
+        public string[] AppPackagePrefixes { get; set; }
+        public string[] JBossPackagePrefixes { get; set; }
+        public string[] ThirdPartyPackagePrefixes { get; set; }
+
+        public AnalysisOptions()
+        {
+            Mode = "Auto";
+            MaxGraphObjects = 22000000;
+            TopDominators = 100;
+            TopStaticHolders = 100;
+            TopCollections = 100;
+            MinCollectionElements = 500;
+            MaxGcRootPathDepth = 25;
+            AppPackagePrefixes = new string[0];
+            JBossPackagePrefixes = new string[]
+            {
+                "org.jboss.", "org.wildfly.", "io.undertow.", "org.hibernate.",
+                "org.infinispan.", "org.picketbox.", "org.xnio.", "org.jgroups.",
+                "org.apache.activemq.", "jakarta.", "io.smallrye.", "org.resteasy."
+            };
+            ThirdPartyPackagePrefixes = new string[]
+            {
+                "org.apache.", "com.fasterxml.", "org.slf4j.", "ch.qos.",
+                "com.google.", "io.netty.", "software.amazon.", "com.amazonaws.",
+                "org.postgresql.", "com.mysql.", "oracle.jdbc.", "com.microsoft.sqlserver.",
+                "org.springframework.", "com.zaxxer.", "io.micrometer.", "io.opentelemetry.",
+                "org.yaml.", "org.codehaus.", "net.bytebuddy."
+            };
+        }
+    }
+
+    public static class ClassClassifier
+    {
+        public static string FormatJvmClassName(string raw)
+        {
+            if (string.IsNullOrEmpty(raw)) return "<unknown>";
+            string s = raw.Replace('/', '.');
+            if (!s.StartsWith("[")) return s;
+
+            int dims = 0;
+            while (dims < s.Length && s[dims] == '[') dims++;
+            string rest = s.Substring(dims);
+            string baseName;
+            if (rest == "B") baseName = "byte";
+            else if (rest == "C") baseName = "char";
+            else if (rest == "D") baseName = "double";
+            else if (rest == "F") baseName = "float";
+            else if (rest == "I") baseName = "int";
+            else if (rest == "J") baseName = "long";
+            else if (rest == "S") baseName = "short";
+            else if (rest == "Z") baseName = "boolean";
+            else if (rest.StartsWith("L") && rest.EndsWith(";"))
+                baseName = rest.Substring(1, rest.Length - 2);
+            else
+                baseName = rest;
+
+            StringBuilder sb = new StringBuilder(baseName.Length + dims * 2);
+            sb.Append(baseName);
+            for (int i = 0; i < dims; i++) sb.Append("[]");
+            return sb.ToString();
+        }
+
+        public static string ExtractBaseClassName(string formattedName)
+        {
+            if (string.IsNullOrEmpty(formattedName)) return "";
+            string s = formattedName;
+            while (s.EndsWith("[]")) s = s.Substring(0, s.Length - 2);
+            return s;
+        }
+
+        public static string ExtractPackagePrefix(string formattedName, int maxSegments)
+        {
+            string baseName = ExtractBaseClassName(formattedName);
+            int lastDot = baseName.LastIndexOf('.');
+            if (lastDot <= 0) return "(default/primitive)";
+            string pkg = baseName.Substring(0, lastDot);
+            string[] parts = pkg.Split('.');
+            if (parts.Length <= maxSegments) return pkg;
+            StringBuilder sb = new StringBuilder();
+            for (int i = 0; i < maxSegments; i++)
+            {
+                if (i > 0) sb.Append('.');
+                sb.Append(parts[i]);
+            }
+            return sb.ToString();
+        }
+
+        public static string ClassifyLayer(string formattedClassName, string classLoaderName, AnalysisOptions opts)
+        {
+            string baseName = ExtractBaseClassName(formattedClassName);
+
+            // Primitive arrays and standard JDK types are always JDK even if referenced inside a WAR
+            if (IsJdkClass(baseName)) return "JDK";
+
+            // Auto-detected JBoss EAP 8.1 WAR deployment via ModuleClassLoader
+            if (!string.IsNullOrEmpty(classLoaderName))
+            {
+                if (classLoaderName.StartsWith("deployment.", StringComparison.OrdinalIgnoreCase))
+                {
+                    string depName = classLoaderName.Substring("deployment.".Length);
+                    // Strip module slot suffix if present (e.g. "app.war:main")
+                    int colon = depName.IndexOf(':');
+                    if (colon > 0) depName = depName.Substring(0, colon);
+
+                    // If user configured explicit app prefixes and this matches, or if it is not 3rd-party/JBoss
+                    if (MatchesAnyPrefix(baseName, opts.AppPackagePrefixes))
+                        return "WAR:" + depName;
+                    if (MatchesAnyPrefix(baseName, opts.JBossPackagePrefixes))
+                        return "JBOSS_EAP";
+                    if (MatchesAnyPrefix(baseName, opts.ThirdPartyPackagePrefixes))
+                        return "3RD_PARTY(" + depName + ")";
+                    return "WAR:" + depName;
+                }
+            }
+
+            if (opts != null && MatchesAnyPrefix(baseName, opts.AppPackagePrefixes))
+                return "APP";
+            if (opts != null && MatchesAnyPrefix(baseName, opts.JBossPackagePrefixes))
+                return "JBOSS_EAP";
+            if (opts != null && MatchesAnyPrefix(baseName, opts.ThirdPartyPackagePrefixes))
+                return "3RD_PARTY";
+
+            // Heuristic fallback: non-JDK, non-JBoss, non-common-3rd-party classes in an app dump
+            if (baseName.IndexOf('.') > 0)
+            {
+                if (baseName.StartsWith("org.eclipse.") || baseName.StartsWith("org.antlr.") ||
+                    baseName.StartsWith("org.objectweb.") || baseName.StartsWith("io.grpc.") ||
+                    baseName.StartsWith("com.github.") || baseName.StartsWith("org.bouncycastle."))
+                    return "3RD_PARTY";
+                return "APP_CANDIDATE";
+            }
+
+            return "JDK";
+        }
+
+        public static bool IsActionableAppLayer(string layer)
+        {
+            if (string.IsNullOrEmpty(layer)) return false;
+            return layer.StartsWith("WAR:") || layer == "APP" || layer == "APP_CANDIDATE";
+        }
+
+        public static bool IsJdkClass(string baseName)
+        {
+            if (string.IsNullOrEmpty(baseName)) return true;
+            if (baseName == "byte" || baseName == "char" || baseName == "short" ||
+                baseName == "int" || baseName == "long" || baseName == "float" ||
+                baseName == "double" || baseName == "boolean")
+                return true;
+
+            return baseName.StartsWith("java.") ||
+                   baseName.StartsWith("javax.") ||
+                   baseName.StartsWith("jdk.") ||
+                   baseName.StartsWith("sun.") ||
+                   baseName.StartsWith("com.sun.") ||
+                   baseName.StartsWith("org.w3c.") ||
+                   baseName.StartsWith("org.xml.") ||
+                   baseName.StartsWith("org.ietf.");
+        }
+
+        private static bool MatchesAnyPrefix(string name, string[] prefixes)
+        {
+            if (prefixes == null || prefixes.Length == 0) return false;
+            for (int i = 0; i < prefixes.Length; i++)
+            {
+                string p = prefixes[i];
+                if (!string.IsNullOrEmpty(p) && name.StartsWith(p, StringComparison.Ordinal))
+                    return true;
+            }
+            return false;
+        }
+    }
+
+    // =========================================================================
+    // Compact Paged Arrays (No 2GB Single-Array Limit on .NET Framework 4.x)
+    // =========================================================================
+
+    internal sealed class PagedIntArray
+    {
+        private const int Shift = 20; // 1,048,576 ints = 4 MB per chunk
+        private const int ChunkSize = 1 << Shift;
+        private const int Mask = ChunkSize - 1;
+        private int[][] _chunks;
+        private int _length;
+
+        public PagedIntArray(int length)
+        {
+            _length = length;
+            int chunkCount = (int)(((long)length + ChunkSize - 1) >> Shift);
+            if (chunkCount == 0) chunkCount = 1;
+            _chunks = new int[chunkCount][];
+            for (int i = 0; i < chunkCount; i++)
+            {
+                int sz = (i == chunkCount - 1) ? (length - (i << Shift)) : ChunkSize;
+                if (sz <= 0) sz = 1;
+                _chunks[i] = new int[sz];
+            }
+        }
+
+        public int Length { get { return _length; } }
+
+        public int this[int index]
+        {
+            get { return _chunks[index >> Shift][index & Mask]; }
+            set { _chunks[index >> Shift][index & Mask] = value; }
+        }
+
+        public void Fill(int value)
+        {
+            for (int c = 0; c < _chunks.Length; c++)
+            {
+                int[] chunk = _chunks[c];
+                for (int i = 0; i < chunk.Length; i++) chunk[i] = value;
+            }
+        }
+    }
+
+    internal sealed class PagedUShortArray
+    {
+        private const int Shift = 21; // 2,097,152 ushorts = 4 MB per chunk
+        private const int ChunkSize = 1 << Shift;
+        private const int Mask = ChunkSize - 1;
+        private ushort[][] _chunks;
+        private int _length;
+
+        public PagedUShortArray(int length)
+        {
+            _length = length;
+            int chunkCount = (int)(((long)length + ChunkSize - 1) >> Shift);
+            if (chunkCount == 0) chunkCount = 1;
+            _chunks = new ushort[chunkCount][];
+            for (int i = 0; i < chunkCount; i++)
+            {
+                int sz = (i == chunkCount - 1) ? (length - (i << Shift)) : ChunkSize;
+                if (sz <= 0) sz = 1;
+                _chunks[i] = new ushort[sz];
+            }
+        }
+
+        public ushort this[int index]
+        {
+            get { return _chunks[index >> Shift][index & Mask]; }
+            set { _chunks[index >> Shift][index & Mask] = value; }
+        }
+    }
+
+    internal sealed class PagedLongArray
+    {
+        private const int Shift = 19; // 524,288 longs = 4 MB per chunk
+        private const int ChunkSize = 1 << Shift;
+        private const int Mask = ChunkSize - 1;
+        private long[][] _chunks;
+        private int _length;
+
+        public PagedLongArray(int length)
+        {
+            _length = length;
+            int chunkCount = (int)(((long)length + ChunkSize - 1) >> Shift);
+            if (chunkCount == 0) chunkCount = 1;
+            _chunks = new long[chunkCount][];
+            for (int i = 0; i < chunkCount; i++)
+            {
+                int sz = (i == chunkCount - 1) ? (length - (i << Shift)) : ChunkSize;
+                if (sz <= 0) sz = 1;
+                _chunks[i] = new long[sz];
+            }
+        }
+
+        public int Length { get { return _length; } }
+
+        public long this[int index]
+        {
+            get { return _chunks[index >> Shift][index & Mask]; }
+            set { _chunks[index >> Shift][index & Mask] = value; }
+        }
+    }
+
+    internal sealed class PagedByteArray
+    {
+        private const int Shift = 22; // 4 MB per chunk
+        private const int ChunkSize = 1 << Shift;
+        private const int Mask = ChunkSize - 1;
+        private byte[][] _chunks;
+
+        public PagedByteArray(int length)
+        {
+            int chunkCount = (int)(((long)length + ChunkSize - 1) >> Shift);
+            if (chunkCount == 0) chunkCount = 1;
+            _chunks = new byte[chunkCount][];
+            for (int i = 0; i < chunkCount; i++)
+            {
+                int sz = (i == chunkCount - 1) ? (length - (i << Shift)) : ChunkSize;
+                if (sz <= 0) sz = 1;
+                _chunks[i] = new byte[sz];
+            }
+        }
+
+        public byte this[int index]
+        {
+            get { return _chunks[index >> Shift][index & Mask]; }
+            set { _chunks[index >> Shift][index & Mask] = value; }
+        }
+    }
+
+    // Memory-efficient open-addressed hash table: long objectId -> int nodeIdx (1..N)
+    // Stores only 4 bytes per slot by referencing external PagedLongArray of keys.
+    internal sealed class PagedObjectIdMap
+    {
+        private readonly PagedLongArray _keys;
+        private readonly PagedIntArray _slots;
+        private readonly int _mask;
+
+        public PagedObjectIdMap(PagedLongArray keys, int expectedCount)
+        {
+            _keys = keys;
+            long cap = 16;
+            long minCap = (long)expectedCount * 10L / 6L + 16L;
+            while (cap < minCap && cap < (1L << 30)) cap <<= 1;
+            if (cap > (1L << 30)) cap = (1L << 30);
+            _slots = new PagedIntArray((int)cap);
+            _mask = (int)(cap - 1);
+        }
+
+        private int Hash(long id)
+        {
+            ulong x = (ulong)id;
+            x ^= x >> 33;
+            x *= 0xff51afd7ed558ccdUL;
+            x ^= x >> 33;
+            x *= 0xc4ceb9fe1a85ec53UL;
+            x ^= x >> 33;
+            return (int)(x & (ulong)_mask);
+        }
+
+        public void Insert(long objectId, int nodeIdx)
+        {
+            int pos = Hash(objectId);
+            while (true)
+            {
+                int existing = _slots[pos];
+                if (existing == 0)
+                {
+                    _slots[pos] = nodeIdx;
+                    return;
+                }
+                if (_keys[existing] == objectId)
+                {
+                    return; // Duplicate object ID guard
+                }
+                pos = (pos + 1) & _mask;
+            }
+        }
+
+        public int Lookup(long objectId)
+        {
+            if (objectId == 0) return -1;
+            int pos = Hash(objectId);
+            while (true)
+            {
+                int existing = _slots[pos];
+                if (existing == 0) return -1;
+                if (_keys[existing] == objectId) return existing;
+                pos = (pos + 1) & _mask;
+            }
+        }
+    }
+
+    // Dynamic paged int list for streaming edge collection without 2GB array limit
+    internal sealed class PagedIntList
+    {
+        private const int Shift = 20;
+        private const int ChunkSize = 1 << Shift;
+        private const int Mask = ChunkSize - 1;
+        private readonly List<int[]> _chunks = new List<int[]>();
+        private int _count;
+
+        public int Count { get { return _count; } }
+
+        public void Add(int value)
+        {
+            int ci = _count >> Shift;
+            if (ci >= _chunks.Count) _chunks.Add(new int[ChunkSize]);
+            _chunks[ci][_count & Mask] = value;
+            _count++;
+        }
+
+        public int this[int index]
+        {
+            get { return _chunks[index >> Shift][index & Mask]; }
+        }
+    }
+
+    internal sealed class PagedUShortList
+    {
+        private const int Shift = 21;
+        private const int ChunkSize = 1 << Shift;
+        private const int Mask = ChunkSize - 1;
+        private readonly List<ushort[]> _chunks = new List<ushort[]>();
+        private int _count;
+
+        public int Count { get { return _count; } }
+
+        public void Add(ushort value)
+        {
+            int ci = _count >> Shift;
+            if (ci >= _chunks.Count) _chunks.Add(new ushort[ChunkSize]);
+            _chunks[ci][_count & Mask] = value;
+            _count++;
+        }
+
+        public ushort this[int index]
+        {
+            get { return _chunks[index >> Shift][index & Mask]; }
+        }
+    }
+
+    // =========================================================================
+    // Fast Buffered Big-Endian HPROF Reader
+    // =========================================================================
+
+    internal sealed class HprofBinaryReader : IDisposable
+    {
+        private readonly Stream _stream;
+        private readonly byte[] _buf;
+        private int _pos;
+        private int _len;
+        private long _totalBytesRead;
+        private bool _eof;
+
+        public int IdSize { get; set; }
+        public long Position { get { return _totalBytesRead + _pos; } }
+
+        public HprofBinaryReader(Stream stream, int bufferSize)
+        {
+            _stream = stream;
+            _buf = new byte[bufferSize];
+            _pos = 0;
+            _len = 0;
+            _totalBytesRead = 0;
+            IdSize = 8;
+        }
+
+        public void Dispose()
+        {
+            if (_stream != null) _stream.Dispose();
+        }
+
+        private bool FillBuffer(int minBytes)
+        {
+            int remaining = _len - _pos;
+            if (remaining >= minBytes) return true;
+
+            if (remaining > 0 && _pos > 0)
+            {
+                Buffer.BlockCopy(_buf, _pos, _buf, 0, remaining);
+            }
+            _totalBytesRead += _pos;
+            _pos = 0;
+            _len = remaining;
+
+            while (_len < minBytes)
+            {
+                int read = _stream.Read(_buf, _len, _buf.Length - _len);
+                if (read <= 0)
+                {
+                    _eof = true;
+                    return false;
+                }
+                _len += read;
+            }
+            return true;
+        }
+
+        public bool TryReadByte(out byte value)
+        {
+            if (_pos < _len)
+            {
+                value = _buf[_pos++];
+                return true;
+            }
+            if (!FillBuffer(1))
+            {
+                value = 0;
+                return false;
+            }
+            value = _buf[_pos++];
+            return true;
+        }
+
+        public byte ReadByte()
+        {
+            if (_pos < _len) return _buf[_pos++];
+            if (!FillBuffer(1)) throw new EndOfStreamException("Unexpected EOF in HPROF.");
+            return _buf[_pos++];
+        }
+
+        public ushort ReadUInt16()
+        {
+            if (_len - _pos < 2 && !FillBuffer(2)) throw new EndOfStreamException("Unexpected EOF reading UInt16.");
+            int v = (_buf[_pos] << 8) | _buf[_pos + 1];
+            _pos += 2;
+            return (ushort)v;
+        }
+
+        public int ReadInt32()
+        {
+            if (_len - _pos < 4 && !FillBuffer(4)) throw new EndOfStreamException("Unexpected EOF reading Int32.");
+            int v = (_buf[_pos] << 24) | (_buf[_pos + 1] << 16) | (_buf[_pos + 2] << 8) | _buf[_pos + 3];
+            _pos += 4;
+            return v;
+        }
+
+        public uint ReadUInt32()
+        {
+            return (uint)ReadInt32();
+        }
+
+        public long ReadInt64()
+        {
+            if (_len - _pos < 8 && !FillBuffer(8)) throw new EndOfStreamException("Unexpected EOF reading Int64.");
+            uint hi = (uint)((_buf[_pos] << 24) | (_buf[_pos + 1] << 16) | (_buf[_pos + 2] << 8) | _buf[_pos + 3]);
+            uint lo = (uint)((_buf[_pos + 4] << 24) | (_buf[_pos + 5] << 16) | (_buf[_pos + 6] << 8) | _buf[_pos + 7]);
+            _pos += 8;
+            return ((long)hi << 32) | (long)lo;
+        }
+
+        public long ReadId()
+        {
+            if (IdSize == 8) return ReadInt64();
+            return (long)ReadUInt32();
+        }
+
+        public string ReadNullTerminatedAscii()
+        {
+            StringBuilder sb = new StringBuilder();
+            while (true)
+            {
+                byte b = ReadByte();
+                if (b == 0) break;
+                sb.Append((char)b);
+            }
+            return sb.ToString();
+        }
+
+        public byte[] ReadBytes(int count)
+        {
+            byte[] result = new byte[count];
+            int offset = 0;
+            while (offset < count)
+            {
+                int avail = _len - _pos;
+                if (avail <= 0)
+                {
+                    if (!FillBuffer(1)) throw new EndOfStreamException("Unexpected EOF reading bytes.");
+                    avail = _len - _pos;
+                }
+                int take = Math.Min(avail, count - offset);
+                Buffer.BlockCopy(_buf, _pos, result, offset, take);
+                _pos += take;
+                offset += take;
+            }
+            return result;
+        }
+
+        public void ReadBytesInto(byte[] dest, int count)
+        {
+            int offset = 0;
+            while (offset < count)
+            {
+                int avail = _len - _pos;
+                if (avail <= 0)
+                {
+                    if (!FillBuffer(1)) throw new EndOfStreamException("Unexpected EOF reading bytes.");
+                    avail = _len - _pos;
+                }
+                int take = Math.Min(avail, count - offset);
+                Buffer.BlockCopy(_buf, _pos, dest, offset, take);
+                _pos += take;
+                offset += take;
+            }
+        }
+
+        public void Skip(long count)
+        {
+            if (count <= 0) return;
+            long avail = _len - _pos;
+            if (count <= avail)
+            {
+                _pos += (int)count;
+                return;
+            }
+            count -= avail;
+            _totalBytesRead += _len;
+            _pos = 0;
+            _len = 0;
+
+            if (_stream.CanSeek)
+            {
+                _stream.Seek(count, SeekOrigin.Current);
+                _totalBytesRead += count;
+                return;
+            }
+
+            while (count > 0)
+            {
+                int toRead = (int)Math.Min(count, (long)_buf.Length);
+                int r = _stream.Read(_buf, 0, toRead);
+                if (r <= 0)
+                {
+                    _eof = true;
+                    throw new EndOfStreamException("Unexpected EOF while skipping.");
+                }
+                _totalBytesRead += r;
+                count -= r;
+            }
+        }
+
+        public bool IsEof { get { return _eof && _pos >= _len; } }
+    }
+
+    // =========================================================================
+    // Result Data Transfer Objects (Consumed by PowerShell & Excel Builders)
+    // =========================================================================
+
+    public class HprofClassStat
+    {
+        public long ClassObjectId { get; set; }
+        public string RawName { get; set; }
+        public string ClassName { get; set; }
+        public string PackagePrefix { get; set; }
+        public string Layer { get; set; }
+        public long ClassLoaderId { get; set; }
+        public string ClassLoaderName { get; set; }
+        public long InstanceCount { get; set; }
+        public long ShallowBytes { get; set; }
+        public long RetainedBytes { get; set; }
+    }
+
+    public class DominatorSuspect
+    {
+        public int Rank { get; set; }
+        public long ObjectId { get; set; }
+        public string ObjectIdHex { get; set; }
+        public string ClassName { get; set; }
+        public string Layer { get; set; }
+        public string ClassLoaderName { get; set; }
+        public long ShallowBytes { get; set; }
+        public long RetainedBytes { get; set; }
+        public double RetainedPercent { get; set; }
+        public string AccumulationPointClass { get; set; }
+        public long AccumulationPointObjectId { get; set; }
+        public long AccumulationPointRetainedBytes { get; set; }
+        public int DominatedChildCount { get; set; }
+        public string TopDominatedSummary { get; set; }
+        public string GcRootType { get; set; }
+        public string GcRootDetail { get; set; }
+        public string ShortestPathToGcRoot { get; set; }
+        public string DiagnosisHint { get; set; }
+    }
+
+    public class ClassLoaderDiagnostic
+    {
+        public long ClassLoaderObjectId { get; set; }
+        public string ClassLoaderObjectIdHex { get; set; }
+        public string ClassLoaderClassName { get; set; }
+        public string ModuleName { get; set; }
+        public bool IsWarDeployment { get; set; }
+        public int DuplicateCountForSameModule { get; set; }
+        public int LoadedClassCount { get; set; }
+        public long TotalInstances { get; set; }
+        public long TotalShallowBytes { get; set; }
+        public long RetainedBytes { get; set; }
+        public double RetainedPercent { get; set; }
+        public string GcRootPath { get; set; }
+        public string Warning { get; set; }
+    }
+
+    public class StaticHolderDiagnostic
+    {
+        public int Rank { get; set; }
+        public string OwnerClassName { get; set; }
+        public string Layer { get; set; }
+        public string ClassLoaderName { get; set; }
+        public string FieldName { get; set; }
+        public string TargetClassName { get; set; }
+        public long TargetObjectId { get; set; }
+        public string TargetObjectIdHex { get; set; }
+        public long TargetShallowBytes { get; set; }
+        public long TargetRetainedBytes { get; set; }
+        public double RetainedPercent { get; set; }
+        public string Detail { get; set; }
+    }
+
+    public class CollectionDiagnostic
+    {
+        public int Rank { get; set; }
+        public long ObjectId { get; set; }
+        public string ObjectIdHex { get; set; }
+        public string CollectionClassName { get; set; }
+        public int ElementCount { get; set; }
+        public int BackingCapacity { get; set; }
+        public double EmptySlotRatio { get; set; }
+        public long ShallowBytes { get; set; }
+        public long RetainedBytes { get; set; }
+        public double RetainedPercent { get; set; }
+        public string OwnerClassName { get; set; }
+        public string OwnerLayer { get; set; }
+        public string OwnerGcRootPath { get; set; }
+        public string SampleContentTypes { get; set; }
+    }
+
+    public class ThreadLocalDiagnostic
+    {
+        public string ThreadName { get; set; }
+        public bool IsUndertowOrWorkerThread { get; set; }
+        public string ThreadTopFrame { get; set; }
+        public string ThreadLocalKeyClass { get; set; }
+        public string ValueClassName { get; set; }
+        public string ValueLayer { get; set; }
+        public long ValueShallowBytes { get; set; }
+        public long ValueRetainedBytes { get; set; }
+        public string RiskLevel { get; set; }
+        public string Note { get; set; }
+    }
+
+    public class JBossResourceDiagnostic
+    {
+        public string Category { get; set; } // "HTTP_SESSION", "WELD_CDI", "HIBERNATE_JPA", "JDBC_POOL", "OFFHEAP_NATIVE", "CLASSLOADER_LEAK"
+        public string ClassName { get; set; }
+        public long InstanceCount { get; set; }
+        public long ShallowBytes { get; set; }
+        public long RetainedBytes { get; set; }
+        public long ExtraMetricBytes { get; set; } // e.g., DirectByteBuffer native capacity
+        public string RiskLevel { get; set; }
+        public string Detail { get; set; }
+        public string Remediation { get; set; }
+    }
+
+    public class LayerSummary
+    {
+        public string Layer { get; set; }
+        public int ClassCount { get; set; }
+        public long InstanceCount { get; set; }
+        public long ShallowBytes { get; set; }
+        public double ShallowPercent { get; set; }
+        public long RetainedBytes { get; set; }
+    }
+
+    public class PackageSummary
+    {
+        public string PackagePrefix { get; set; }
+        public string Layer { get; set; }
+        public int ClassCount { get; set; }
+        public long InstanceCount { get; set; }
+        public long ShallowBytes { get; set; }
+        public double ShallowPercent { get; set; }
+        public long RetainedBytes { get; set; }
+    }
+
+    public class HprofAnalysisResult
+    {
+        public string FilePath { get; set; }
+        public string FileName { get; set; }
+        public string SnapshotId { get; set; }
+        public string Phase { get; set; }
+        public long FileSizeBytes { get; set; }
+        public string FormatHeader { get; set; }
+        public int IdSize { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public string AnalysisModeUsed { get; set; }
+        public double ParseSeconds { get; set; }
+
+        public long TotalObjects { get; set; }
+        public long ReachableObjects { get; set; }
+        public long UnreachableObjects { get; set; }
+        public long TotalShallowBytes { get; set; }
+        public long ReachableShallowBytes { get; set; }
+        public long UnreachableShallowBytes { get; set; }
+        public int LoadedClassCount { get; set; }
+        public int ThreadCount { get; set; }
+        public int GcRootCount { get; set; }
+        public long DirectBufferTotalCapacityBytes { get; set; }
+        public int HttpSessionCount { get; set; }
+        public long HttpSessionTotalRetainedBytes { get; set; }
+
+        public List<string> DetectedWars { get; set; }
+        public List<string> Warnings { get; set; }
+        public List<HprofClassStat> ClassStats { get; set; }
+        public List<DominatorSuspect> TopDominators { get; set; }
+        public List<ClassLoaderDiagnostic> ClassLoaders { get; set; }
+        public List<StaticHolderDiagnostic> StaticHolders { get; set; }
+        public List<CollectionDiagnostic> OversizedCollections { get; set; }
+        public List<ThreadLocalDiagnostic> ThreadLocals { get; set; }
+        public List<JBossResourceDiagnostic> JBossDiagnostics { get; set; }
+        public List<LayerSummary> LayerSummaries { get; set; }
+        public List<PackageSummary> PackageSummaries { get; set; }
+
+        // Map of className -> sample GC root path of heaviest instance (for cross-referencing with time-series histogram!)
+        public Dictionary<string, string> ClassSampleGcRootPaths { get; set; }
+        public Dictionary<string, string> ClassSampleHolders { get; set; }
+
+        public HprofAnalysisResult()
+        {
+            DetectedWars = new List<string>();
+            Warnings = new List<string>();
+            ClassStats = new List<HprofClassStat>();
+            TopDominators = new List<DominatorSuspect>();
+            ClassLoaders = new List<ClassLoaderDiagnostic>();
+            StaticHolders = new List<StaticHolderDiagnostic>();
+            OversizedCollections = new List<CollectionDiagnostic>();
+            ThreadLocals = new List<ThreadLocalDiagnostic>();
+            JBossDiagnostics = new List<JBossResourceDiagnostic>();
+            LayerSummaries = new List<LayerSummary>();
+            PackageSummaries = new List<PackageSummary>();
+            ClassSampleGcRootPaths = new Dictionary<string, string>(StringComparer.Ordinal);
+            ClassSampleHolders = new Dictionary<string, string>(StringComparer.Ordinal);
+        }
+    }
+
+    // =========================================================================
+    // Internal HPROF Metadata Models
+    // =========================================================================
+
+    internal struct FieldDef
+    {
+        public string Name;
+        public byte Type;
+        public int Offset;
+        public int Size;
+    }
+
+    internal struct StaticFieldVal
+    {
+        public string Name;
+        public byte Type;
+        public long RefId;
+    }
+
+    internal sealed class ClassMeta
+    {
+        public int Index;
+        public long ClassObjectId;
+        public long SuperClassId;
+        public long ClassLoaderId;
+        public int InstanceSize;
+        public string RawName;
+        public string FormattedName;
+        public string Layer;
+        public string ClassLoaderName;
+        public FieldDef[] DeclaredFields;
+        public FieldDef[] AllFields; // Subclass fields first, then superclass up to java.lang.Object
+        public string[] RefFieldNames;
+        public int[] RefFieldOffsets;
+        public StaticFieldVal[] StaticRefFields;
+        public long InstanceCount;
+        public long ShallowBytes;
+        public long RetainedBytes;
+        public bool FieldsResolved;
+        public bool IsCollectionClass;
+        public int CollectionKind; // 1=HashMap/LinkedHashMap/WeakHashMap, 2=ConcurrentHashMap, 3=ArrayList/Vector, 4=LinkedList, 5=HashSet, 6=Hashtable, 7=ArrayDeque, 8=CopyOnWriteArrayList
+        public int FieldOffSize;
+        public int FieldOffTableOrElements;
+        public int FieldOffMap; // HashSet.map
+        public int FieldOffFirst; // LinkedList.first
+    }
+
+    internal struct GcRootRecord
+    {
+        public long ObjectId;
+        public byte RootType;
+        public uint ThreadSerial;
+        public uint FrameNumber;
+    }
+
+    internal struct StackFrameInfo
+    {
+        public string MethodName;
+        public string SourceFile;
+        public uint ClassSerial;
+        public int LineNumber;
+    }
+
+    internal struct StackTraceInfo
+    {
+        public uint ThreadSerial;
+        public long[] FrameIds;
+    }
+
+    internal sealed class ThreadRecord
+    {
+        public long ThreadObjId;
+        public uint ThreadSerial;
+        public uint StackTraceSerial;
+        public long NameStrId;
+        public long ThreadLocalsId;
+        public long ContextClassLoaderId;
+        public string ResolvedName;
+        public string TopFrame;
+    }
+
+    internal sealed class CollectionCandidate
+    {
+        public int NodeIdx;
+        public long ObjectId;
+        public int ClassIdx;
+        public int Size;
+        public long BackingArrayId;
+    }
+
+    internal sealed class ModuleObjInfo
+    {
+        public long ModuleObjId;
+        public long NameStrId;
+        public long IdentifierObjId;
+    }
+
+    internal sealed class StringRefInfo
+    {
+        public long ArrayId;
+        public byte Coder; // 0=Latin1, 1=UTF16, 2=char[]
+    }
+
+    // =========================================================================
+    // Main HPROF Analyzer Engine
+    // =========================================================================
+
+    public sealed class HprofAnalyzer
+    {
+        // HPROF top-level record tags
+        private const byte TAG_UTF8 = 0x01;
+        private const byte TAG_LOAD_CLASS = 0x02;
+        private const byte TAG_UNLOAD_CLASS = 0x03;
+        private const byte TAG_STACK_FRAME = 0x04;
+        private const byte TAG_STACK_TRACE = 0x05;
+        private const byte TAG_HEAP_DUMP = 0x0C;
+        private const byte TAG_HEAP_DUMP_SEGMENT = 0x1C;
+        private const byte TAG_HEAP_DUMP_END = 0x2C;
+
+        // HPROF heap dump sub-record tags
+        private const byte SUB_ROOT_UNKNOWN = 0xFF;
+        private const byte SUB_ROOT_JNI_GLOBAL = 0x01;
+        private const byte SUB_ROOT_JNI_LOCAL = 0x02;
+        private const byte SUB_ROOT_JAVA_FRAME = 0x03;
+        private const byte SUB_ROOT_NATIVE_STACK = 0x04;
+        private const byte SUB_ROOT_STICKY_CLASS = 0x05;
+        private const byte SUB_ROOT_THREAD_BLOCK = 0x06;
+        private const byte SUB_ROOT_MONITOR_USED = 0x07;
+        private const byte SUB_ROOT_THREAD_OBJ = 0x08;
+        private const byte SUB_CLASS_DUMP = 0x20;
+        private const byte SUB_INSTANCE_DUMP = 0x21;
+        private const byte SUB_OBJ_ARRAY_DUMP = 0x22;
+        private const byte SUB_PRIM_ARRAY_DUMP = 0x23;
+
+        // HPROF basic types
+        private const byte TYPE_OBJECT = 2;
+        private const byte TYPE_BOOLEAN = 4;
+        private const byte TYPE_CHAR = 5;
+        private const byte TYPE_FLOAT = 6;
+        private const byte TYPE_DOUBLE = 7;
+        private const byte TYPE_BYTE = 8;
+        private const byte TYPE_SHORT = 9;
+        private const byte TYPE_INT = 10;
+        private const byte TYPE_LONG = 11;
+
+        private const ushort FIELD_IDX_ARRAY_ELEMENT_OVERFLOW = 0xFFFE;
+        private const ushort FIELD_IDX_UNKNOWN = 0xFFFF;
+
+        private const byte NODE_KIND_CLASS = 1;
+        private const byte NODE_KIND_INSTANCE = 2;
+        private const byte NODE_KIND_OBJ_ARRAY = 3;
+        private const byte NODE_KIND_PRIM_ARRAY = 4;
+
+        private readonly AnalysisOptions _opts;
+
+        public HprofAnalyzer(AnalysisOptions options)
+        {
+            _opts = options ?? new AnalysisOptions();
+        }
+
+        private static Stream OpenInputStream(string filePath)
+        {
+            FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
+            if (filePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
+            {
+                return new GZipStream(fs, CompressionMode.Decompress, false);
+            }
+            return fs;
+        }
+
+        private static int GetTypeSize(byte basicType, int idSize)
+        {
+            switch (basicType)
+            {
+                case TYPE_OBJECT: return idSize;
+                case TYPE_BOOLEAN:
+                case TYPE_BYTE: return 1;
+                case TYPE_CHAR:
+                case TYPE_SHORT: return 2;
+                case TYPE_FLOAT:
+                case TYPE_INT: return 4;
+                case TYPE_DOUBLE:
+                case TYPE_LONG: return 8;
+                default: return 0;
+            }
+        }
+
+        private static string GetPrimArrayRawName(byte elemType)
+        {
+            switch (elemType)
+            {
+                case TYPE_BOOLEAN: return "[Z";
+                case TYPE_CHAR: return "[C";
+                case TYPE_FLOAT: return "[F";
+                case TYPE_DOUBLE: return "[D";
+                case TYPE_BYTE: return "[B";
+                case TYPE_SHORT: return "[S";
+                case TYPE_INT: return "[I";
+                case TYPE_LONG: return "[J";
+                default: return "[?";
+            }
+        }
+
+        private static int Align8(long size)
+        {
+            if (size <= 16) return 16;
+            long aligned = (size + 7L) & ~7L;
+            return aligned > int.MaxValue ? int.MaxValue : (int)aligned;
+        }
+
+        private static long ReadIdFromBuffer(byte[] buf, int offset, int idSize)
+        {
+            if (idSize == 8)
+            {
+                uint hi = (uint)((buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3]);
+                uint lo = (uint)((buf[offset + 4] << 24) | (buf[offset + 5] << 16) | (buf[offset + 6] << 8) | buf[offset + 7]);
+                return ((long)hi << 32) | (long)lo;
+            }
+            return (long)(uint)((buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3]);
+        }
+
+        private static int ReadInt32FromBuffer(byte[] buf, int offset)
+        {
+            return (buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3];
+        }
+
+        private static long ReadInt64FromBuffer(byte[] buf, int offset)
+        {
+            uint hi = (uint)((buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3]);
+            uint lo = (uint)((buf[offset + 4] << 24) | (buf[offset + 5] << 16) | (buf[offset + 6] << 8) | buf[offset + 7]);
+            return ((long)hi << 32) | (long)lo;
+        }
+
+        private static string GetRootTypeName(byte rootType)
+        {
+            switch (rootType)
+            {
+                case SUB_ROOT_JNI_GLOBAL: return "JNI_GLOBAL";
+                case SUB_ROOT_JNI_LOCAL: return "JNI_LOCAL";
+                case SUB_ROOT_JAVA_FRAME: return "JAVA_STACK_FRAME";
+                case SUB_ROOT_NATIVE_STACK: return "NATIVE_STACK";
+                case SUB_ROOT_STICKY_CLASS: return "SYSTEM_STATIC_CLASS";
+                case SUB_ROOT_THREAD_BLOCK: return "THREAD_BLOCK";
+                case SUB_ROOT_MONITOR_USED: return "MONITOR_USED";
+                case SUB_ROOT_THREAD_OBJ: return "THREAD";
+                default: return "GC_ROOT";
+            }
+        }
+
+        public HprofAnalysisResult Analyze(string filePath, string phase, string snapshotId)
+        {
+            Stopwatch sw = Stopwatch.StartNew();
+            HprofAnalysisResult result = new HprofAnalysisResult();
+            result.FilePath = filePath;
+            result.FileName = Path.GetFileName(filePath);
+            result.Phase = string.IsNullOrEmpty(phase) ? "Unknown" : phase;
+            result.SnapshotId = string.IsNullOrEmpty(snapshotId) ? Path.GetFileNameWithoutExtension(filePath) : snapshotId;
+
+            FileInfo fi = new FileInfo(filePath);
+            if (!fi.Exists) throw new FileNotFoundException("HPROF file not found.", filePath);
+            result.FileSizeBytes = fi.Length;
+
+            // Pass 1 metadata containers
+            Dictionary<long, string> utf8Strings = new Dictionary<long, string>(65536);
+            Dictionary<long, long> classIdToNameStrId = new Dictionary<long, long>(16384);
+            Dictionary<uint, long> classSerialToClassId = new Dictionary<uint, long>(16384);
+            Dictionary<long, StackFrameInfo> stackFrames = new Dictionary<long, StackFrameInfo>(4096);
+            Dictionary<uint, StackTraceInfo> stackTraces = new Dictionary<uint, StackTraceInfo>(1024);
+            Dictionary<long, ClassMeta> classById = new Dictionary<long, ClassMeta>(16384);
+            List<ClassMeta> classList = new List<ClassMeta>(16384);
+            Dictionary<string, ClassMeta> primArrayClasses = new Dictionary<string, ClassMeta>(16);
+            List<GcRootRecord> gcRoots = new List<GcRootRecord>(65536);
+            Dictionary<uint, ThreadRecord> threadsBySerial = new Dictionary<uint, ThreadRecord>(256);
+            Dictionary<long, ThreadRecord> threadsByObjId = new Dictionary<long, ThreadRecord>(256);
+
+            long classDumpCount = 0;
+            long instanceDumpCount = 0;
+            long objArrayDumpCount = 0;
+            long primArrayDumpCount = 0;
+            int idSize = 8;
+
+            // =================================================================
+            // PASS 1: Stream Metadata, Class Definitions, GC Roots, Counts
+            // =================================================================
+            using (Stream rawStream = OpenInputStream(filePath))
+            using (HprofBinaryReader reader = new HprofBinaryReader(rawStream, 1 << 20))
+            {
+                result.FormatHeader = reader.ReadNullTerminatedAscii();
+                idSize = reader.ReadInt32();
+                if (idSize != 4 && idSize != 8)
+                    throw new InvalidDataException("Unsupported HPROF idSize: " + idSize);
+                reader.IdSize = idSize;
+                result.IdSize = idSize;
+
+                uint tsHi = reader.ReadUInt32();
+                uint tsLo = reader.ReadUInt32();
+                long epochMs = ((long)tsHi << 32) | (long)tsLo;
+                result.TimestampUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(epochMs);
+
+                byte tag;
+                while (reader.TryReadByte(out tag))
+                {
+                    reader.ReadUInt32(); // timeMicros
+                    long recLen = (long)reader.ReadUInt32();
+
+                    if (tag == TAG_UTF8)
+                    {
+                        long strId = reader.ReadId();
+                        int byteLen = (int)(recLen - idSize);
+                        if (byteLen > 0)
+                        {
+                            byte[] bytes = reader.ReadBytes(byteLen);
+                            utf8Strings[strId] = Encoding.UTF8.GetString(bytes);
+                        }
+                        else
+                        {
+                            utf8Strings[strId] = "";
+                        }
+                    }
+                    else if (tag == TAG_LOAD_CLASS)
+                    {
+                        uint classSerial = reader.ReadUInt32();
+                        long classObjId = reader.ReadId();
+                        reader.ReadUInt32(); // stackTraceSerial
+                        long classNameStrId = reader.ReadId();
+                        classIdToNameStrId[classObjId] = classNameStrId;
+                        classSerialToClassId[classSerial] = classObjId;
+                    }
+                    else if (tag == TAG_STACK_FRAME)
+                    {
+                        long frameId = reader.ReadId();
+                        long methodNameId = reader.ReadId();
+                        reader.ReadId(); // methodSigId
+                        long sourceFileId = reader.ReadId();
+                        uint classSerial = reader.ReadUInt32();
+                        int lineNo = reader.ReadInt32();
+
+                        StackFrameInfo sf = new StackFrameInfo();
+                        string mn;
+                        sf.MethodName = utf8Strings.TryGetValue(methodNameId, out mn) ? mn : "<method>";
+                        string src;
+                        sf.SourceFile = utf8Strings.TryGetValue(sourceFileId, out src) ? src : "";
+                        sf.ClassSerial = classSerial;
+                        sf.LineNumber = lineNo;
+                        stackFrames[frameId] = sf;
+                    }
+                    else if (tag == TAG_STACK_TRACE)
+                    {
+                        uint traceSerial = reader.ReadUInt32();
+                        uint threadSerial = reader.ReadUInt32();
+                        uint numFrames = reader.ReadUInt32();
+                        long[] fids = new long[numFrames];
+                        for (uint i = 0; i < numFrames; i++) fids[i] = reader.ReadId();
+                        StackTraceInfo st = new StackTraceInfo();
+                        st.ThreadSerial = threadSerial;
+                        st.FrameIds = fids;
+                        stackTraces[traceSerial] = st;
+                    }
+                    else if (tag == TAG_HEAP_DUMP || tag == TAG_HEAP_DUMP_SEGMENT)
+                    {
+                        long endPos = reader.Position + recLen;
+                        while (reader.Position < endPos)
+                        {
+                            byte subTag = reader.ReadByte();
+                            switch (subTag)
+                            {
+                                case SUB_ROOT_UNKNOWN:
+                                    gcRoots.Add(new GcRootRecord { ObjectId = reader.ReadId(), RootType = subTag });
+                                    break;
+                                case SUB_ROOT_JNI_GLOBAL:
+                                    {
+                                        long oid = reader.ReadId();
+                                        reader.ReadId(); // jniRefId
+                                        gcRoots.Add(new GcRootRecord { ObjectId = oid, RootType = subTag });
+                                    }
+                                    break;
+                                case SUB_ROOT_JNI_LOCAL:
+                                case SUB_ROOT_JAVA_FRAME:
+                                    {
+                                        long oid = reader.ReadId();
+                                        uint tSer = reader.ReadUInt32();
+                                        uint frameNo = reader.ReadUInt32();
+                                        gcRoots.Add(new GcRootRecord { ObjectId = oid, RootType = subTag, ThreadSerial = tSer, FrameNumber = frameNo });
+                                    }
+                                    break;
+                                case SUB_ROOT_NATIVE_STACK:
+                                case SUB_ROOT_THREAD_BLOCK:
+                                    {
+                                        long oid = reader.ReadId();
+                                        uint tSer = reader.ReadUInt32();
+                                        gcRoots.Add(new GcRootRecord { ObjectId = oid, RootType = subTag, ThreadSerial = tSer });
+                                    }
+                                    break;
+                                case SUB_ROOT_STICKY_CLASS:
+                                case SUB_ROOT_MONITOR_USED:
+                                    gcRoots.Add(new GcRootRecord { ObjectId = reader.ReadId(), RootType = subTag });
+                                    break;
+                                case SUB_ROOT_THREAD_OBJ:
+                                    {
+                                        long threadObjId = reader.ReadId();
+                                        uint tSer = reader.ReadUInt32();
+                                        uint stSer = reader.ReadUInt32();
+                                        gcRoots.Add(new GcRootRecord { ObjectId = threadObjId, RootType = subTag, ThreadSerial = tSer });
+                                        ThreadRecord tr = new ThreadRecord();
+                                        tr.ThreadObjId = threadObjId;
+                                        tr.ThreadSerial = tSer;
+                                        tr.StackTraceSerial = stSer;
+                                        threadsBySerial[tSer] = tr;
+                                        threadsByObjId[threadObjId] = tr;
+                                    }
+                                    break;
+                                case SUB_CLASS_DUMP:
+                                    {
+                                        classDumpCount++;
+                                        ClassMeta cm = ReadClassDump(reader, idSize, utf8Strings, classIdToNameStrId, classList.Count);
+                                        if (!classById.ContainsKey(cm.ClassObjectId))
+                                        {
+                                            classById[cm.ClassObjectId] = cm;
+                                            classList.Add(cm);
+                                        }
+                                    }
+                                    break;
+                                case SUB_INSTANCE_DUMP:
+                                    {
+                                        instanceDumpCount++;
+                                        reader.ReadId(); // objId
+                                        reader.ReadUInt32(); // stackTraceSerial
+                                        long clsId = reader.ReadId();
+                                        int numBytes = reader.ReadInt32();
+                                        reader.Skip(numBytes);
+
+                                        ClassMeta cm = GetOrCreateClassMeta(clsId, classById, classList, utf8Strings, classIdToNameStrId);
+                                        cm.InstanceCount++;
+                                        cm.ShallowBytes += Align8(12L + numBytes);
+                                    }
+                                    break;
+                                case SUB_OBJ_ARRAY_DUMP:
+                                    {
+                                        objArrayDumpCount++;
+                                        reader.ReadId(); // arrayObjId
+                                        reader.ReadUInt32(); // stackTraceSerial
+                                        int numElems = reader.ReadInt32();
+                                        long arrClsId = reader.ReadId();
+                                        reader.Skip((long)numElems * idSize);
+
+                                        ClassMeta cm = GetOrCreateClassMeta(arrClsId, classById, classList, utf8Strings, classIdToNameStrId);
+                                        cm.InstanceCount++;
+                                        // 64-bit CompressedOops object array: 16B header + 4B per ref
+                                        cm.ShallowBytes += Align8(16L + (long)numElems * 4L);
+                                    }
+                                    break;
+                                case SUB_PRIM_ARRAY_DUMP:
+                                    {
+                                        primArrayDumpCount++;
+                                        reader.ReadId(); // arrayObjId
+                                        reader.ReadUInt32(); // stackTraceSerial
+                                        int numElems = reader.ReadInt32();
+                                        byte elemType = reader.ReadByte();
+                                        int elemSz = GetTypeSize(elemType, idSize);
+                                        long dataBytes = (long)numElems * elemSz;
+                                        reader.Skip(dataBytes);
+
+                                        string rawArr = GetPrimArrayRawName(elemType);
+                                        ClassMeta cm;
+                                        if (!primArrayClasses.TryGetValue(rawArr, out cm))
+                                        {
+                                            cm = new ClassMeta();
+                                            cm.Index = classList.Count;
+                                            cm.ClassObjectId = -(primArrayClasses.Count + 1);
+                                            cm.RawName = rawArr;
+                                            cm.FormattedName = ClassClassifier.FormatJvmClassName(rawArr);
+                                            cm.DeclaredFields = new FieldDef[0];
+                                            cm.StaticRefFields = new StaticFieldVal[0];
+                                            cm.AllFields = new FieldDef[0];
+                                            cm.RefFieldNames = new string[0];
+                                            cm.RefFieldOffsets = new int[0];
+                                            cm.FieldsResolved = true;
+                                            primArrayClasses[rawArr] = cm;
+                                            classList.Add(cm);
+                                        }
+                                        cm.InstanceCount++;
+                                        cm.ShallowBytes += Align8(16L + dataBytes);
+                                    }
+                                    break;
+                                default:
+                                    // Unknown sub-record: skip remainder of this segment with warning
+                                    result.Warnings.Add(string.Format("Unknown heap sub-record 0x{0:X2} at offset {1}; skipped remainder of segment.", subTag, reader.Position));
+                                    if (endPos > reader.Position) reader.Skip(endPos - reader.Position);
+                                    break;
+                            }
+                        }
+                    }
+                    else
+                    {
+                        reader.Skip(recLen);
+                    }
+                }
+            }
+
+            // Resolve class names for any class meta created before/after LOAD_CLASS
+            for (int i = 0; i < classList.Count; i++)
+            {
+                ClassMeta cm = classList[i];
+                if (string.IsNullOrEmpty(cm.RawName) && cm.ClassObjectId > 0)
+                {
+                    long strId;
+                    string rn;
+                    if (classIdToNameStrId.TryGetValue(cm.ClassObjectId, out strId) && utf8Strings.TryGetValue(strId, out rn))
+                    {
+                        cm.RawName = rn;
+                        cm.FormattedName = ClassClassifier.FormatJvmClassName(rn);
+                    }
+                    else
+                    {
+                        cm.RawName = "class@0x" + cm.ClassObjectId.ToString("X");
+                        cm.FormattedName = cm.RawName;
+                    }
+                }
+            }
+
+            // Resolve inherited field layouts & collection metadata for every class
+            for (int i = 0; i < classList.Count; i++)
+            {
+                ResolveInheritedFields(classList[i], classById, idSize);
+                ConfigureCollectionMeta(classList[i]);
+            }
+
+            // Resolve thread stack top frames
+            foreach (KeyValuePair<uint, ThreadRecord> kv in threadsBySerial)
+            {
+                ThreadRecord tr = kv.Value;
+                StackTraceInfo st;
+                if (stackTraces.TryGetValue(tr.StackTraceSerial, out st) && st.FrameIds != null && st.FrameIds.Length > 0)
+                {
+                    StackFrameInfo sf;
+                    if (stackFrames.TryGetValue(st.FrameIds[0], out sf))
+                    {
+                        string clsName = "";
+                        long cid;
+                        ClassMeta cmeta;
+                        if (classSerialToClassId.TryGetValue(sf.ClassSerial, out cid) && classById.TryGetValue(cid, out cmeta))
+                            clsName = cmeta.FormattedName;
+                        tr.TopFrame = string.IsNullOrEmpty(clsName)
+                            ? sf.MethodName
+                            : (clsName + "." + sf.MethodName + (sf.LineNumber > 0 ? (":" + sf.LineNumber) : ""));
+                    }
+                }
+            }
+
+            // Free large UTF8 table now that class names, field names, and stack frames are resolved
+            utf8Strings.Clear();
+            utf8Strings = null;
+
+            long totalObjs = classDumpCount + instanceDumpCount + objArrayDumpCount + primArrayDumpCount;
+            long nonPrimObjs = classDumpCount + instanceDumpCount + objArrayDumpCount;
+            long totalShallow = 0;
+            for (int i = 0; i < classList.Count; i++) totalShallow += classList[i].ShallowBytes;
+
+            result.TotalObjects = totalObjs;
+            result.TotalShallowBytes = totalShallow;
+            result.LoadedClassCount = classById.Count;
+            result.ThreadCount = threadsByObjId.Count;
+            result.GcRootCount = gcRoots.Count;
+
+            // Decide Pass 2 Graph Strategy automatically based on object count & config
+            string effectiveMode = _opts.Mode ?? "Auto";
+            bool includePrimArraysInGraph = true;
+            bool buildDominatorGraph = true;
+
+            if (string.Equals(effectiveMode, "Streaming", StringComparison.OrdinalIgnoreCase))
+            {
+                buildDominatorGraph = false;
+                result.AnalysisModeUsed = "Streaming";
+            }
+            else if (string.Equals(effectiveMode, "Pruned", StringComparison.OrdinalIgnoreCase))
+            {
+                includePrimArraysInGraph = false;
+                buildDominatorGraph = (nonPrimObjs + 16 <= _opts.MaxGraphObjects);
+                result.AnalysisModeUsed = buildDominatorGraph ? "Pruned-Leaf-Graph" : "Streaming(AutoFallback)";
+            }
+            else if (string.Equals(effectiveMode, "Full", StringComparison.OrdinalIgnoreCase))
+            {
+                if (totalObjs + 16 <= _opts.MaxGraphObjects)
+                {
+                    includePrimArraysInGraph = true;
+                    buildDominatorGraph = true;
+                    result.AnalysisModeUsed = "Full-Graph";
+                }
+                else
+                {
+                    includePrimArraysInGraph = false;
+                    buildDominatorGraph = (nonPrimObjs + 16 <= _opts.MaxGraphObjects);
+                    result.AnalysisModeUsed = buildDominatorGraph ? "Pruned-Leaf-Graph(Auto)" : "Streaming(AutoFallback)";
+                    result.Warnings.Add(string.Format("Total objects ({0:N0}) exceeded MaxGraphObjects ({1:N0}); switched to {2}.", totalObjs, _opts.MaxGraphObjects, result.AnalysisModeUsed));
+                }
+            }
+            else // Auto
+            {
+                if (totalObjs + 16 <= _opts.MaxGraphObjects)
+                {
+                    includePrimArraysInGraph = true;
+                    buildDominatorGraph = true;
+                    result.AnalysisModeUsed = "Full-Graph";
+                }
+                else if (nonPrimObjs + 16 <= _opts.MaxGraphObjects)
+                {
+                    includePrimArraysInGraph = false;
+                    buildDominatorGraph = true;
+                    result.AnalysisModeUsed = "Pruned-Leaf-Graph(Auto)";
+                    result.Warnings.Add(string.Format("Large heap ({0:N0} objects, {1:N0} non-primitive): enabled Leaf-Collapsing Graph Mode for memory efficiency.", totalObjs, nonPrimObjs));
+                }
+                else
+                {
+                    buildDominatorGraph = false;
+                    result.AnalysisModeUsed = "Streaming(Auto)";
+                    result.Warnings.Add(string.Format("Very large heap ({0:N0} objects): ran Streaming Diagnostics Mode (increase MaxGraphObjects on high-RAM machines for full Dominator Tree).", totalObjs));
+                }
+            }
+
+            // Identify key well-known class indices for JBoss/WAR/JDK inspection
+            int idxString = FindClassIdx(classList, "java.lang.String");
+            int idxThread = FindClassIdx(classList, "java.lang.Thread");
+            int idxModuleCl = FindClassIdx(classList, "org.jboss.modules.ModuleClassLoader");
+            int idxModule = FindClassIdx(classList, "org.jboss.modules.Module");
+            int idxModuleId = FindClassIdx(classList, "org.jboss.modules.ModuleIdentifier");
+            int idxThreadLocalMap = FindClassIdx(classList, "java.lang.ThreadLocal$ThreadLocalMap");
+            int idxThreadLocalEntry = FindClassIdx(classList, "java.lang.ThreadLocal$ThreadLocalMap$Entry");
+            int idxDirectByteBuffer = FindClassIdx(classList, "java.nio.DirectByteBuffer");
+            int idxUndertowSession = FindClassIdx(classList, "io.undertow.server.session.InMemorySessionManager$SessionImpl");
+            int idxHashMapNode = FindClassIdx(classList, "java.util.HashMap$Node");
+            int idxChmNode = FindClassIdx(classList, "java.util.concurrent.ConcurrentHashMap$Node");
+
+            // =================================================================
+            // PASS 2: Build Compact Graph Nodes & Special Metadata Extraction
+            // =================================================================
+            // Special trackers collected in Pass 2
+            Dictionary<long, long> moduleClToModuleId = new Dictionary<long, long>(256);
+            Dictionary<long, ModuleObjInfo> moduleObjs = new Dictionary<long, ModuleObjInfo>(256);
+            Dictionary<long, long> moduleIdentToNameStrId = new Dictionary<long, long>(256);
+            Dictionary<long, StringRefInfo> stringToArray = new Dictionary<long, StringRefInfo>(65536);
+            Dictionary<long, byte[]> smallByteArrays = new Dictionary<long, byte[]>(65536);
+            Dictionary<long, char[]> smallCharArrays = new Dictionary<long, char[]>(4096);
+            const int MaxCachedSmallArrays = 200000;
+            const int MaxCachedStringLength = 256;
+
+            Dictionary<long, long> threadLocalMapToTableId = new Dictionary<long, long>(512);
+            Dictionary<long, KeyValuePair<long, long>> tlEntryKeyVal = new Dictionary<long, KeyValuePair<long, long>>(4096);
+            Dictionary<long, long[]> tlTableElements = new Dictionary<long, long[]>(512);
+            HashSet<long> interestingTlTableIds = new HashSet<long>();
+
+            Dictionary<long, int> arrayLengths = new Dictionary<long, int>(16384);
+            List<CollectionCandidate> collectionCandidates = new List<CollectionCandidate>(4096);
+            Dictionary<long, long[]> sampledArrayElems = new Dictionary<long, long[]>(4096);
+            Dictionary<long, KeyValuePair<long, long>> sampledMapNodes = new Dictionary<long, KeyValuePair<long, long>>(8192);
+            Dictionary<long, int> primArraySizes = includePrimArraysInGraph ? null : new Dictionary<long, int>(1048576);
+
+            long directBufferTotalCap = 0;
+            int httpSessionCount = 0;
+            List<long> httpSessionIds = new List<long>(1024);
+
+            int graphNodeCapacity = buildDominatorGraph
+                ? (int)((includePrimArraysInGraph ? totalObjs : nonPrimObjs) + 16)
+                : 1;
+
+            PagedLongArray nodeObjIds = buildDominatorGraph ? new PagedLongArray(graphNodeCapacity) : null;
+            PagedIntArray nodeClassIdx = buildDominatorGraph ? new PagedIntArray(graphNodeCapacity) : null;
+            PagedIntArray nodeShallow = buildDominatorGraph ? new PagedIntArray(graphNodeCapacity) : null;
+            PagedByteArray nodeKind = buildDominatorGraph ? new PagedByteArray(graphNodeCapacity) : null;
+            PagedObjectIdMap idMap = buildDominatorGraph ? new PagedObjectIdMap(nodeObjIds, graphNodeCapacity) : null;
+
+            int nextNodeIdx = 1; // 0 is SUPER_ROOT
+
+            // Pass 2A (if building graph): Index all graph nodes first so Pass 2B can resolve ALL forward & backward edges!
+            // Note: Wait - we can also extract special metadata during Pass 2A so Pass 2B ONLY extracts edges (super fast!).
+            byte[] scratchBuf = new byte[65536];
+
+            using (Stream rawStream = OpenInputStream(filePath))
+            using (HprofBinaryReader reader = new HprofBinaryReader(rawStream, 1 << 20))
+            {
+                reader.ReadNullTerminatedAscii();
+                reader.IdSize = reader.ReadInt32();
+                reader.ReadUInt32();
+                reader.ReadUInt32();
+
+                byte tag;
+                while (reader.TryReadByte(out tag))
+                {
+                    reader.ReadUInt32();
+                    long recLen = (long)reader.ReadUInt32();
+                    if (tag != TAG_HEAP_DUMP && tag != TAG_HEAP_DUMP_SEGMENT)
+                    {
+                        reader.Skip(recLen);
+                        continue;
+                    }
+
+                    long endPos = reader.Position + recLen;
+                    while (reader.Position < endPos)
+                    {
+                        byte subTag = reader.ReadByte();
+                        switch (subTag)
+                        {
+                            case SUB_ROOT_UNKNOWN:
+                            case SUB_ROOT_STICKY_CLASS:
+                            case SUB_ROOT_MONITOR_USED:
+                                reader.Skip(idSize);
+                                break;
+                            case SUB_ROOT_JNI_GLOBAL:
+                                reader.Skip(idSize * 2);
+                                break;
+                            case SUB_ROOT_JNI_LOCAL:
+                            case SUB_ROOT_JAVA_FRAME:
+                            case SUB_ROOT_THREAD_OBJ:
+                                reader.Skip(idSize + 8);
+                                break;
+                            case SUB_ROOT_NATIVE_STACK:
+                            case SUB_ROOT_THREAD_BLOCK:
+                                reader.Skip(idSize + 4);
+                                break;
+                            case SUB_CLASS_DUMP:
+                                {
+                                    long clsId = reader.ReadId();
+                                    SkipClassDumpBody(reader, idSize);
+                                    ClassMeta cm;
+                                    if (buildDominatorGraph && classById.TryGetValue(clsId, out cm))
+                                    {
+                                        int ni = nextNodeIdx++;
+                                        if (ni < graphNodeCapacity)
+                                        {
+                                            nodeObjIds[ni] = clsId;
+                                            nodeClassIdx[ni] = cm.Index;
+                                            nodeShallow[ni] = Align8(16L + (long)cm.StaticRefFields.Length * 8L);
+                                            nodeKind[ni] = NODE_KIND_CLASS;
+                                            idMap.Insert(clsId, ni);
+                                        }
+                                    }
+                                }
+                                break;
+                            case SUB_INSTANCE_DUMP:
+                                {
+                                    long objId = reader.ReadId();
+                                    reader.ReadUInt32();
+                                    long clsId = reader.ReadId();
+                                    int numBytes = reader.ReadInt32();
+
+                                    ClassMeta cm;
+                                    classById.TryGetValue(clsId, out cm);
+                                    int shallow = Align8(12L + numBytes);
+                                    int ni = -1;
+                                    if (buildDominatorGraph && cm != null)
+                                    {
+                                        ni = nextNodeIdx++;
+                                        if (ni < graphNodeCapacity)
+                                        {
+                                            nodeObjIds[ni] = objId;
+                                            nodeClassIdx[ni] = cm.Index;
+                                            nodeShallow[ni] = shallow;
+                                            nodeKind[ni] = NODE_KIND_INSTANCE;
+                                            idMap.Insert(objId, ni);
+                                        }
+                                    }
+
+                                    // Inspect special classes directly in Pass 2A
+                                    bool needPayload = false;
+                                    if (cm != null)
+                                    {
+                                        int ci = cm.Index;
+                                        if (ci == idxString || ci == idxThread || ci == idxModuleCl || ci == idxModule ||
+                                            ci == idxModuleId || ci == idxThreadLocalMap || ci == idxThreadLocalEntry ||
+                                            ci == idxDirectByteBuffer || ci == idxUndertowSession ||
+                                            cm.IsCollectionClass ||
+                                            (ci == idxHashMapNode && sampledMapNodes.Count < 60000) ||
+                                            (ci == idxChmNode && sampledMapNodes.Count < 60000) ||
+                                            threadsByObjId.ContainsKey(objId) ||
+                                            IsSubclassOf(cm, idxThread, classById) ||
+                                            IsSubclassOf(cm, idxModuleCl, classById))
+                                        {
+                                            needPayload = true;
+                                        }
+                                    }
+
+                                    if (needPayload && numBytes > 0)
+                                    {
+                                        if (scratchBuf.Length < numBytes) scratchBuf = new byte[Math.Max(numBytes, scratchBuf.Length * 2)];
+                                        reader.ReadBytesInto(scratchBuf, numBytes);
+
+                                        InspectSpecialInstance(
+                                            objId, ni, cm, scratchBuf, numBytes, idSize,
+                                            classById, idxString, idxThread, idxModuleCl, idxModule, idxModuleId,
+                                            idxThreadLocalMap, idxThreadLocalEntry, idxDirectByteBuffer, idxUndertowSession,
+                                            idxHashMapNode, idxChmNode,
+                                            threadsByObjId, moduleClToModuleId, moduleObjs, moduleIdentToNameStrId,
+                                            stringToArray, threadLocalMapToTableId, tlEntryKeyVal,
+                                            collectionCandidates, sampledMapNodes,
+                                            ref directBufferTotalCap, ref httpSessionCount, httpSessionIds);
+                                    }
+                                    else
+                                    {
+                                        reader.Skip(numBytes);
+                                    }
+                                }
+                                break;
+                            case SUB_OBJ_ARRAY_DUMP:
+                                {
+                                    long arrId = reader.ReadId();
+                                    reader.ReadUInt32();
+                                    int numElems = reader.ReadInt32();
+                                    long arrClsId = reader.ReadId();
+
+                                    ClassMeta cm;
+                                    classById.TryGetValue(arrClsId, out cm);
+                                    if (buildDominatorGraph && cm != null)
+                                    {
+                                        int ni = nextNodeIdx++;
+                                        if (ni < graphNodeCapacity)
+                                        {
+                                            nodeObjIds[ni] = arrId;
+                                            nodeClassIdx[ni] = cm.Index;
+                                            nodeShallow[ni] = Align8(16L + (long)numElems * 4L);
+                                            nodeKind[ni] = NODE_KIND_OBJ_ARRAY;
+                                            idMap.Insert(arrId, ni);
+                                        }
+                                    }
+
+                                    bool isTlEntryArray = (cm != null && cm.FormattedName == "java.lang.ThreadLocal$ThreadLocalMap$Entry[]");
+                                    bool isMapOrObjArray = (numElems >= 64 && cm != null &&
+                                        (cm.FormattedName == "java.lang.Object[]" ||
+                                         cm.FormattedName == "java.util.HashMap$Node[]" ||
+                                         cm.FormattedName == "java.util.concurrent.ConcurrentHashMap$Node[]" ||
+                                         cm.FormattedName == "java.util.Hashtable$Entry[]"));
+
+                                    if (isTlEntryArray)
+                                    {
+                                        long[] elems = new long[numElems];
+                                        for (int i = 0; i < numElems; i++) elems[i] = reader.ReadId();
+                                        tlTableElements[arrId] = elems;
+                                    }
+                                    else if (isMapOrObjArray)
+                                    {
+                                        arrayLengths[arrId] = numElems;
+                                        if (sampledArrayElems.Count < 8000)
+                                        {
+                                            int cap = Math.Min(numElems, 64);
+                                            List<long> sample = new List<long>(24);
+                                            for (int i = 0; i < numElems; i++)
+                                            {
+                                                long eid = reader.ReadId();
+                                                if (eid != 0 && sample.Count < 24) sample.Add(eid);
+                                            }
+                                            sampledArrayElems[arrId] = sample.ToArray();
+                                        }
+                                        else
+                                        {
+                                            reader.Skip((long)numElems * idSize);
+                                        }
+                                    }
+                                    else
+                                    {
+                                        if (numElems > 0 && arrayLengths.Count < 200000) arrayLengths[arrId] = numElems;
+                                        reader.Skip((long)numElems * idSize);
+                                    }
+                                }
+                                break;
+                            case SUB_PRIM_ARRAY_DUMP:
+                                {
+                                    long arrId = reader.ReadId();
+                                    reader.ReadUInt32();
+                                    int numElems = reader.ReadInt32();
+                                    byte elemType = reader.ReadByte();
+                                    int elemSz = GetTypeSize(elemType, idSize);
+                                    long dataBytes = (long)numElems * elemSz;
+                                    int shallow = Align8(16L + dataBytes);
+
+                                    if (buildDominatorGraph && includePrimArraysInGraph)
+                                    {
+                                        ClassMeta cm = primArrayClasses[GetPrimArrayRawName(elemType)];
+                                        int ni = nextNodeIdx++;
+                                        if (ni < graphNodeCapacity)
+                                        {
+                                            nodeObjIds[ni] = arrId;
+                                            nodeClassIdx[ni] = cm.Index;
+                                            nodeShallow[ni] = shallow;
+                                            nodeKind[ni] = NODE_KIND_PRIM_ARRAY;
+                                            idMap.Insert(arrId, ni);
+                                        }
+                                    }
+                                    else if (buildDominatorGraph && !includePrimArraysInGraph && primArraySizes != null && primArraySizes.Count < 15000000)
+                                    {
+                                        primArraySizes[arrId] = shallow;
+                                    }
+
+                                    // Cache small byte[] / char[] for decoding Module / Thread / Session names
+                                    if (elemType == TYPE_BYTE && numElems > 0 && numElems <= MaxCachedStringLength && smallByteArrays.Count < MaxCachedSmallArrays)
+                                    {
+                                        smallByteArrays[arrId] = reader.ReadBytes(numElems);
+                                    }
+                                    else if (elemType == TYPE_CHAR && numElems > 0 && numElems <= MaxCachedStringLength && smallCharArrays.Count < 16384)
+                                    {
+                                        byte[] raw = reader.ReadBytes(numElems * 2);
+                                        char[] ch = new char[numElems];
+                                        for (int i = 0; i < numElems; i++)
+                                            ch[i] = (char)((raw[i * 2] << 8) | raw[i * 2 + 1]);
+                                        smallCharArrays[arrId] = ch;
+                                    }
+                                    else
+                                    {
+                                        reader.Skip(dataBytes);
+                                    }
+                                }
+                                break;
+                            default:
+                                if (endPos > reader.Position) reader.Skip(endPos - reader.Position);
+                                break;
+                        }
+                    }
+                }
+            }
+
+            int nodeCount = nextNodeIdx - 1; // Valid nodes are 1..nodeCount
+            result.DirectBufferTotalCapacityBytes = directBufferTotalCap;
+            result.HttpSessionCount = httpSessionCount;
+
+            // Resolve ModuleClassLoader names (e.g. "deployment.order-app.war") & Thread names!
+            Dictionary<long, string> classLoaderNames = new Dictionary<long, string>(256);
+            classLoaderNames[0] = "Bootstrap";
+            HashSet<string> detectedWarSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            foreach (KeyValuePair<long, long> kv in moduleClToModuleId)
+            {
+                long clObjId = kv.Key;
+                long modObjId = kv.Value;
+                ModuleObjInfo mi;
+                if (moduleObjs.TryGetValue(modObjId, out mi))
+                {
+                    string modName = DecodeStringObject(mi.NameStrId, stringToArray, smallByteArrays, smallCharArrays);
+                    if (string.IsNullOrEmpty(modName) && mi.IdentifierObjId != 0)
+                    {
+                        long idStrId;
+                        if (moduleIdentToNameStrId.TryGetValue(mi.IdentifierObjId, out idStrId))
+                            modName = DecodeStringObject(idStrId, stringToArray, smallByteArrays, smallCharArrays);
+                    }
+                    if (!string.IsNullOrEmpty(modName))
+                    {
+                        classLoaderNames[clObjId] = modName;
+                        if (modName.StartsWith("deployment.", StringComparison.OrdinalIgnoreCase))
+                        {
+                            string w = modName.Substring("deployment.".Length);
+                            int colon = w.IndexOf(':');
+                            if (colon > 0) w = w.Substring(0, colon);
+                            detectedWarSet.Add(w);
+                        }
+                    }
+                }
+            }
+
+            foreach (ThreadRecord tr in threadsByObjId.Values)
+            {
+                tr.ResolvedName = DecodeStringObject(tr.NameStrId, stringToArray, smallByteArrays, smallCharArrays);
+                if (string.IsNullOrEmpty(tr.ResolvedName))
+                    tr.ResolvedName = "Thread#0x" + tr.ThreadObjId.ToString("X");
+            }
+
+            // Free string decoding caches before graph construction
+            stringToArray.Clear();
+            smallByteArrays.Clear();
+            smallCharArrays.Clear();
+
+            // Assign ClassLoader names and Layer classifications to all classes
+            Dictionary<long, int> clIdToClassIdx = new Dictionary<long, int>(256);
+            for (int i = 0; i < classList.Count; i++)
+            {
+                ClassMeta cm = classList[i];
+                string clName;
+                if (cm.ClassLoaderId == 0)
+                {
+                    clName = "Bootstrap";
+                }
+                else if (classLoaderNames.TryGetValue(cm.ClassLoaderId, out clName))
+                {
+                    // resolved via ModuleClassLoader
+                }
+                else
+                {
+                    // Check the class of the classLoader object itself if available
+                    if (buildDominatorGraph)
+                    {
+                        int clNode = idMap.Lookup(cm.ClassLoaderId);
+                        if (clNode > 0)
+                        {
+                            string clCls = classList[nodeClassIdx[clNode]].FormattedName;
+                            clName = clCls + "@0x" + cm.ClassLoaderId.ToString("X");
+                            classLoaderNames[cm.ClassLoaderId] = clName;
+                        }
+                        else
+                        {
+                            clName = "ClassLoader@0x" + cm.ClassLoaderId.ToString("X");
+                        }
+                    }
+                    else
+                    {
+                        clName = "ClassLoader@0x" + cm.ClassLoaderId.ToString("X");
+                    }
+                }
+                cm.ClassLoaderName = clName;
+                cm.Layer = ClassClassifier.ClassifyLayer(cm.FormattedName, clName, _opts);
+            }
+
+            result.DetectedWars.AddRange(detectedWarSet);
+            result.DetectedWars.Sort(StringComparer.OrdinalIgnoreCase);
+
+            // =================================================================
+            // PASS 2B: Extract Outgoing Edges -> Dominator Tree -> GC Root Paths
+            // =================================================================
+            PagedLongArray retainedBytes = null;
+            PagedIntArray idom = null;
+            PagedIntArray outOffsets = null;
+            PagedIntArray outTargets = null;
+            PagedUShortArray outFieldIdx = null;
+            PagedIntArray predOffsets = null;
+            PagedIntArray predSources = null;
+            Dictionary<int, GcRootRecord> nodeToRoot = null;
+            int reachableCount = 0;
+
+            if (buildDominatorGraph && nodeCount > 0)
+            {
+                // First collect edges in CSR format:
+                // We stream Pass 2B collecting (fromNode, toNode, fieldIdx) or directly counting out-degrees + building!
+                // Using PagedIntList for (src, dst) + PagedUShortList for fieldIdx avoids a 3rd file pass!
+                PagedIntList edgeSrc = new PagedIntList();
+                PagedIntList edgeDst = new PagedIntList();
+                PagedUShortList edgeFld = new PagedUShortList();
+                PagedIntArray outDeg = new PagedIntArray(nodeCount + 1);
+
+                // Super-root edges to all GC roots
+                nodeToRoot = new Dictionary<int, GcRootRecord>(gcRoots.Count);
+                HashSet<int> rootNodesAdded = new HashSet<int>();
+                for (int i = 0; i < gcRoots.Count; i++)
+                {
+                    GcRootRecord gr = gcRoots[i];
+                    int ni = idMap.Lookup(gr.ObjectId);
+                    if (ni > 0)
+                    {
+                        if (!nodeToRoot.ContainsKey(ni)) nodeToRoot[ni] = gr;
+                        if (rootNodesAdded.Add(ni))
+                        {
+                            edgeSrc.Add(0);
+                            edgeDst.Add(ni);
+                            edgeFld.Add(FIELD_IDX_UNKNOWN);
+                            outDeg[0]++;
+                        }
+                    }
+                }
+
+                // Also add Bootstrap-loaded classes as roots if they were not listed in ROOT_STICKY_CLASS
+                for (int i = 0; i < classList.Count; i++)
+                {
+                    ClassMeta cm = classList[i];
+                    if (cm.ClassObjectId > 0 && cm.ClassLoaderId == 0)
+                    {
+                        int ni = idMap.Lookup(cm.ClassObjectId);
+                        if (ni > 0 && rootNodesAdded.Add(ni))
+                        {
+                            if (!nodeToRoot.ContainsKey(ni))
+                                nodeToRoot[ni] = new GcRootRecord { ObjectId = cm.ClassObjectId, RootType = SUB_ROOT_STICKY_CLASS };
+                            edgeSrc.Add(0);
+                            edgeDst.Add(ni);
+                            edgeFld.Add(FIELD_IDX_UNKNOWN);
+                            outDeg[0]++;
+                        }
+                    }
+                }
+
+                // Add static field edges from CLASS_DUMP metadata we already have in memory
+                for (int i = 0; i < classList.Count; i++)
+                {
+                    ClassMeta cm = classList[i];
+                    if (cm.ClassObjectId <= 0) continue;
+                    int clsNode = idMap.Lookup(cm.ClassObjectId);
+                    if (clsNode <= 0) continue;
+
+                    // Class -> ClassLoader edge
+                    if (cm.ClassLoaderId != 0)
+                    {
+                        int clNode = idMap.Lookup(cm.ClassLoaderId);
+                        if (clNode > 0)
+                        {
+                            edgeSrc.Add(clsNode);
+                            edgeDst.Add(clNode);
+                            edgeFld.Add(FIELD_IDX_UNKNOWN);
+                            outDeg[clsNode]++;
+                        }
+                    }
+                    // ClassLoader -> Class edge (classloader keeps its loaded classes alive!)
+                    if (cm.ClassLoaderId != 0)
+                    {
+                        int clNode = idMap.Lookup(cm.ClassLoaderId);
+                        if (clNode > 0)
+                        {
+                            edgeSrc.Add(clNode);
+                            edgeDst.Add(clsNode);
+                            edgeFld.Add(FIELD_IDX_UNKNOWN);
+                            outDeg[clNode]++;
+                        }
+                    }
+
+                    for (int s = 0; s < cm.StaticRefFields.Length; s++)
+                    {
+                        long targetId = cm.StaticRefFields[s].RefId;
+                        if (targetId == 0) continue;
+                        int targetNode = idMap.Lookup(targetId);
+                        if (targetNode > 0)
+                        {
+                            edgeSrc.Add(clsNode);
+                            edgeDst.Add(targetNode);
+                            edgeFld.Add((ushort)(s < 65000 ? s : FIELD_IDX_UNKNOWN));
+                            outDeg[clsNode]++;
+                        }
+                        else if (!includePrimArraysInGraph && primArraySizes != null)
+                        {
+                            int psz;
+                            if (primArraySizes.TryGetValue(targetId, out psz))
+                            {
+                                nodeShallow[clsNode] += psz;
+                                primArraySizes.Remove(targetId); // attribute once to avoid double-counting
+                            }
+                        }
+                    }
+                }
+
+                // Stream Pass 2B over INSTANCE_DUMP and OBJ_ARRAY_DUMP to collect object references
+                using (Stream rawStream = OpenInputStream(filePath))
+                using (HprofBinaryReader reader = new HprofBinaryReader(rawStream, 1 << 20))
+                {
+                    reader.ReadNullTerminatedAscii();
+                    reader.IdSize = reader.ReadInt32();
+                    reader.ReadUInt32();
+                    reader.ReadUInt32();
+
+                    byte tag;
+                    while (reader.TryReadByte(out tag))
+                    {
+                        reader.ReadUInt32();
+                        long recLen = (long)reader.ReadUInt32();
+                        if (tag != TAG_HEAP_DUMP && tag != TAG_HEAP_DUMP_SEGMENT)
+                        {
+                            reader.Skip(recLen);
+                            continue;
+                        }
+
+                        long endPos = reader.Position + recLen;
+                        while (reader.Position < endPos)
+                        {
+                            byte subTag = reader.ReadByte();
+                            switch (subTag)
+                            {
+                                case SUB_ROOT_UNKNOWN:
+                                case SUB_ROOT_STICKY_CLASS:
+                                case SUB_ROOT_MONITOR_USED:
+                                    reader.Skip(idSize);
+                                    break;
+                                case SUB_ROOT_JNI_GLOBAL:
+                                    reader.Skip(idSize * 2);
+                                    break;
+                                case SUB_ROOT_JNI_LOCAL:
+                                case SUB_ROOT_JAVA_FRAME:
+                                case SUB_ROOT_THREAD_OBJ:
+                                    reader.Skip(idSize + 8);
+                                    break;
+                                case SUB_ROOT_NATIVE_STACK:
+                                case SUB_ROOT_THREAD_BLOCK:
+                                    reader.Skip(idSize + 4);
+                                    break;
+                                case SUB_CLASS_DUMP:
+                                    reader.ReadId();
+                                    SkipClassDumpBody(reader, idSize);
+                                    break;
+                                case SUB_INSTANCE_DUMP:
+                                    {
+                                        long objId = reader.ReadId();
+                                        reader.ReadUInt32();
+                                        long clsId = reader.ReadId();
+                                        int numBytes = reader.ReadInt32();
+
+                                        ClassMeta cm;
+                                        if (classById.TryGetValue(clsId, out cm) && cm.RefFieldOffsets.Length > 0 && numBytes > 0)
+                                        {
+                                            int srcNode = idMap.Lookup(objId);
+                                            if (srcNode > 0)
+                                            {
+                                                if (scratchBuf.Length < numBytes) scratchBuf = new byte[Math.Max(numBytes, scratchBuf.Length * 2)];
+                                                reader.ReadBytesInto(scratchBuf, numBytes);
+
+                                                int[] offsets = cm.RefFieldOffsets;
+                                                for (int f = 0; f < offsets.Length; f++)
+                                                {
+                                                    int off = offsets[f];
+                                                    if (off + idSize > numBytes) continue;
+                                                    long refId = ReadIdFromBuffer(scratchBuf, off, idSize);
+                                                    if (refId == 0) continue;
+
+                                                    int dstNode = idMap.Lookup(refId);
+                                                    if (dstNode > 0 && dstNode != srcNode)
+                                                    {
+                                                        edgeSrc.Add(srcNode);
+                                                        edgeDst.Add(dstNode);
+                                                        edgeFld.Add((ushort)(f < 65000 ? f : FIELD_IDX_UNKNOWN));
+                                                        outDeg[srcNode]++;
+                                                    }
+                                                    else if (!includePrimArraysInGraph && primArraySizes != null)
+                                                    {
+                                                        int psz;
+                                                        if (primArraySizes.TryGetValue(refId, out psz))
+                                                        {
+                                                            nodeShallow[srcNode] += psz;
+                                                            primArraySizes.Remove(refId);
+                                                        }
+                                                    }
+                                                }
+                                            }
+                                            else
+                                            {
+                                                reader.Skip(numBytes);
+                                            }
+                                        }
+                                        else
+                                        {
+                                            reader.Skip(numBytes);
+                                        }
+                                    }
+                                    break;
+                                case SUB_OBJ_ARRAY_DUMP:
+                                    {
+                                        long arrId = reader.ReadId();
+                                        reader.ReadUInt32();
+                                        int numElems = reader.ReadInt32();
+                                        reader.ReadId(); // arrayClsId
+
+                                        int srcNode = idMap.Lookup(arrId);
+                                        if (srcNode > 0 && numElems > 0)
+                                        {
+                                            for (int i = 0; i < numElems; i++)
+                                            {
+                                                long refId = reader.ReadId();
+                                                if (refId == 0) continue;
+                                                int dstNode = idMap.Lookup(refId);
+                                                if (dstNode > 0 && dstNode != srcNode)
+                                                {
+                                                    edgeSrc.Add(srcNode);
+                                                    edgeDst.Add(dstNode);
+                                                    edgeFld.Add((ushort)(i < 65000 ? i : FIELD_IDX_ARRAY_ELEMENT_OVERFLOW));
+                                                    outDeg[srcNode]++;
+                                                }
+                                                else if (!includePrimArraysInGraph && primArraySizes != null)
+                                                {
+                                                    int psz;
+                                                    if (primArraySizes.TryGetValue(refId, out psz))
+                                                    {
+                                                        nodeShallow[srcNode] += psz;
+                                                        primArraySizes.Remove(refId);
+                                                    }
+                                                }
+                                            }
+                                        }
+                                        else
+                                        {
+                                            reader.Skip((long)numElems * idSize);
+                                        }
+                                    }
+                                    break;
+                                case SUB_PRIM_ARRAY_DUMP:
+                                    {
+                                        reader.ReadId();
+                                        reader.ReadUInt32();
+                                        int numElems = reader.ReadInt32();
+                                        byte elemType = reader.ReadByte();
+                                        reader.Skip((long)numElems * GetTypeSize(elemType, idSize));
+                                    }
+                                    break;
+                                default:
+                                    if (endPos > reader.Position) reader.Skip(endPos - reader.Position);
+                                    break;
+                            }
+                        }
+                    }
+                }
+
+                if (primArraySizes != null)
+                {
+                    primArraySizes.Clear();
+                    primArraySizes = null;
+                }
+
+                // Pack CSR outgoing adjacency lists
+                int totalEdges = edgeSrc.Count;
+                outOffsets = new PagedIntArray(nodeCount + 2);
+                int runOff = 0;
+                for (int i = 0; i <= nodeCount; i++)
+                {
+                    outOffsets[i] = runOff;
+                    runOff += outDeg[i];
+                }
+                outOffsets[nodeCount + 1] = runOff;
+
+                outTargets = new PagedIntArray(Math.Max(1, totalEdges));
+                outFieldIdx = new PagedUShortArray(Math.Max(1, totalEdges));
+                PagedIntArray writeCursor = new PagedIntArray(nodeCount + 1);
+                for (int i = 0; i <= nodeCount; i++) writeCursor[i] = outOffsets[i];
+
+                for (int e = 0; e < totalEdges; e++)
+                {
+                    int s = edgeSrc[e];
+                    int pos = writeCursor[s];
+                    outTargets[pos] = edgeDst[e];
+                    outFieldIdx[pos] = edgeFld[e];
+                    writeCursor[s] = pos + 1;
+                }
+
+                // Release temporary edge lists immediately
+                edgeSrc = null;
+                edgeDst = null;
+                edgeFld = null;
+                outDeg = null;
+                writeCursor = null;
+
+                // =============================================================
+                // Compute Iterative Lengauer-Tarjan Dominator Tree
+                // =============================================================
+                ComputeDominatorTree(
+                    nodeCount, outOffsets, outTargets, nodeShallow,
+                    out idom, out retainedBytes, out predOffsets, out predSources, out reachableCount);
+
+                // Compute reachable/unreachable totals
+                long reachBytes = 0;
+                long unreachObjs = 0;
+                long unreachBytes = 0;
+                for (int i = 1; i <= nodeCount; i++)
+                {
+                    if (idom[i] >= 0)
+                        reachBytes += nodeShallow[i];
+                    else
+                    {
+                        unreachObjs++;
+                        unreachBytes += nodeShallow[i];
+                    }
+                }
+                result.ReachableObjects = reachableCount;
+                result.ReachableShallowBytes = reachBytes;
+                result.UnreachableObjects = unreachObjs;
+                result.UnreachableShallowBytes = unreachBytes;
+
+                // Compute exact (non-double-counted) Class Retained Sizes & ClassLoader Retained Sizes!
+                Dictionary<long, long> clRetainedMap;
+                Dictionary<int, List<int>> domChildrenSample;
+                ComputeExactClassAndLoaderRetainedSizes(
+                    nodeCount, idom, retainedBytes, nodeClassIdx, classList,
+                    out clRetainedMap,
+                    out domChildrenSample);
+
+                // =============================================================
+                // Extract Top Dominator Suspects + Accumulation Points + GC Root Paths
+                // =============================================================
+                BuildTopDominatorSuspects(
+                    result, nodeCount, idom, retainedBytes, nodeObjIds, nodeClassIdx, nodeShallow,
+                    outOffsets, outTargets, outFieldIdx, predOffsets, predSources,
+                    classList, nodeToRoot, threadsBySerial, reachBytes > 0 ? reachBytes : totalShallow);
+
+                // Build ClassLoader Diagnostics (WAR attribution + Duplicate ClassLoader Leak detection)
+                BuildClassLoaderDiagnostics(
+                    result, classList, classLoaderNames, clRetainedMap, idMap, idom,
+                    outOffsets, outTargets, outFieldIdx, predOffsets, predSources,
+                    nodeObjIds, nodeClassIdx, nodeKind, nodeToRoot, threadsBySerial, reachBytes > 0 ? reachBytes : totalShallow);
+
+                // Build Static Field Holders
+                BuildStaticHolderDiagnostics(
+                    result, classList, idMap, idom, retainedBytes, nodeShallow, nodeClassIdx,
+                    reachBytes > 0 ? reachBytes : totalShallow);
+
+                // Build Oversized Collections
+                BuildCollectionDiagnostics(
+                    result, collectionCandidates, arrayLengths, sampledArrayElems, sampledMapNodes,
+                    idMap, idom, retainedBytes, nodeObjIds, nodeClassIdx, nodeKind,
+                    outOffsets, outTargets, outFieldIdx, predOffsets, predSources,
+                    classList, nodeToRoot, threadsBySerial, reachBytes > 0 ? reachBytes : totalShallow);
+
+                // Build ThreadLocal Diagnostics
+                BuildThreadLocalDiagnostics(
+                    result, threadsByObjId, threadLocalMapToTableId, tlTableElements, tlEntryKeyVal,
+                    idMap, retainedBytes, nodeShallow, nodeClassIdx, classList);
+
+                // Populate sample GC root paths for top classes (for cross-referencing with time-series histogram!)
+                PopulateClassSampleGcRoots(
+                    result, nodeCount, idom, retainedBytes, nodeObjIds, nodeClassIdx, nodeKind,
+                    outOffsets, outTargets, outFieldIdx, predOffsets, predSources,
+                    classList, nodeToRoot, threadsBySerial);
+
+                // HTTP Session total retained bytes
+                long sessRet = 0;
+                for (int i = 0; i < httpSessionIds.Count; i++)
+                {
+                    int sn = idMap.Lookup(httpSessionIds[i]);
+                    if (sn > 0 && idom[sn] >= 0) sessRet += retainedBytes[sn];
+                }
+                result.HttpSessionTotalRetainedBytes = sessRet;
+            }
+            else
+            {
+                // Streaming fallback mode: still produce Static Holders, Collections, ThreadLocals, ClassLoaders!
+                result.ReachableObjects = totalObjs;
+                result.ReachableShallowBytes = totalShallow;
+                BuildStreamingDiagnostics(
+                    result, classList, classLoaderNames, collectionCandidates, arrayLengths,
+                    threadsByObjId, threadLocalMapToTableId, tlTableElements, tlEntryKeyVal);
+            }
+
+            // Build Class Stats, Layer Summaries, Package Summaries, and JBoss EAP 8.1 Resource Diagnostics
+            BuildClassAndLayerSummaries(result, classList, totalShallow);
+            BuildJBossResourceDiagnostics(result, classList, directBufferTotalCap);
+
+            sw.Stop();
+            result.ParseSeconds = Math.Round(sw.Elapsed.TotalSeconds, 2);
+            return result;
+        }
+
+        // =====================================================================
+        // HPROF Parsing Helpers
+        // =====================================================================
+
+        private static ClassMeta GetOrCreateClassMeta(
+            long classObjId,
+            Dictionary<long, ClassMeta> classById,
+            List<ClassMeta> classList,
+            Dictionary<long, string> utf8Strings,
+            Dictionary<long, long> classIdToNameStrId)
+        {
+            ClassMeta cm;
+            if (classById.TryGetValue(classObjId, out cm)) return cm;
+
+            cm = new ClassMeta();
+            cm.Index = classList.Count;
+            cm.ClassObjectId = classObjId;
+            cm.DeclaredFields = new FieldDef[0];
+            cm.StaticRefFields = new StaticFieldVal[0];
+
+            long strId;
+            string rn;
+            if (classIdToNameStrId.TryGetValue(classObjId, out strId) && utf8Strings.TryGetValue(strId, out rn))
+            {
+                cm.RawName = rn;
+                cm.FormattedName = ClassClassifier.FormatJvmClassName(rn);
+            }
+            classById[classObjId] = cm;
+            classList.Add(cm);
+            return cm;
+        }
+
+        private static ClassMeta ReadClassDump(
+            HprofBinaryReader reader,
+            int idSize,
+            Dictionary<long, string> utf8Strings,
+            Dictionary<long, long> classIdToNameStrId,
+            int nextIndex)
+        {
+            ClassMeta cm = new ClassMeta();
+            cm.Index = nextIndex;
+            cm.ClassObjectId = reader.ReadId();
+            reader.ReadUInt32(); // stackTraceSerial
+            cm.SuperClassId = reader.ReadId();
+            cm.ClassLoaderId = reader.ReadId();
+            reader.ReadId(); // signers
+            reader.ReadId(); // protectionDomain
+            reader.ReadId(); // reserved1
+            reader.ReadId(); // reserved2
+            cm.InstanceSize = reader.ReadInt32();
+
+            long strId;
+            string rn;
+            if (classIdToNameStrId.TryGetValue(cm.ClassObjectId, out strId) && utf8Strings.TryGetValue(strId, out rn))
+            {
+                cm.RawName = rn;
+                cm.FormattedName = ClassClassifier.FormatJvmClassName(rn);
+            }
+
+            // Constant pool
+            ushort cpCount = reader.ReadUInt16();
+            for (int i = 0; i < cpCount; i++)
+            {
+                reader.ReadUInt16(); // cpIndex
+                byte t = reader.ReadByte();
+                reader.Skip(GetTypeSize(t, idSize));
+            }
+
+            // Static fields
+            ushort sfCount = reader.ReadUInt16();
+            List<StaticFieldVal> staticRefs = new List<StaticFieldVal>();
+            for (int i = 0; i < sfCount; i++)
+            {
+                long nameId = reader.ReadId();
+                byte t = reader.ReadByte();
+                if (t == TYPE_OBJECT)
+                {
+                    long refId = reader.ReadId();
+                    if (refId != 0)
+                    {
+                        string fname;
+                        if (!utf8Strings.TryGetValue(nameId, out fname)) fname = "static_" + i;
+                        staticRefs.Add(new StaticFieldVal { Name = fname, Type = t, RefId = refId });
+                    }
+                }
+                else
+                {
+                    reader.Skip(GetTypeSize(t, idSize));
+                }
+            }
+            cm.StaticRefFields = staticRefs.ToArray();
+
+            // Instance field descriptors
+            ushort ifCount = reader.ReadUInt16();
+            FieldDef[] fields = new FieldDef[ifCount];
+            for (int i = 0; i < ifCount; i++)
+            {
+                long nameId = reader.ReadId();
+                byte t = reader.ReadByte();
+                string fname;
+                if (!utf8Strings.TryGetValue(nameId, out fname)) fname = "field_" + i;
+                fields[i] = new FieldDef { Name = fname, Type = t, Size = GetTypeSize(t, idSize) };
+            }
+            cm.DeclaredFields = fields;
+            return cm;
+        }
+
+        private static void SkipClassDumpBody(HprofBinaryReader reader, int idSize)
+        {
+            // stackTrace(4) + 6 IDs + instanceSize(4)
+            reader.Skip(4 + idSize * 6 + 4);
+            ushort cpCount = reader.ReadUInt16();
+            for (int i = 0; i < cpCount; i++)
+            {
+                reader.ReadUInt16();
+                byte t = reader.ReadByte();
+                reader.Skip(GetTypeSize(t, idSize));
+            }
+            ushort sfCount = reader.ReadUInt16();
+            for (int i = 0; i < sfCount; i++)
+            {
+                reader.Skip(idSize);
+                byte t = reader.ReadByte();
+                reader.Skip(GetTypeSize(t, idSize));
+            }
+            ushort ifCount = reader.ReadUInt16();
+            reader.Skip((long)ifCount * (idSize + 1));
+        }
+
+        private static void ResolveInheritedFields(ClassMeta cm, Dictionary<long, ClassMeta> classById, int idSize)
+        {
+            if (cm.FieldsResolved) return;
+            List<FieldDef> all = new List<FieldDef>();
+            List<string> refNames = new List<string>();
+            List<int> refOffsets = new List<int>();
+
+            int offset = 0;
+            ClassMeta cur = cm;
+            int guard = 0;
+            while (cur != null && guard < 64)
+            {
+                guard++;
+                if (cur.DeclaredFields != null)
+                {
+                    for (int i = 0; i < cur.DeclaredFields.Length; i++)
+                    {
+                        FieldDef fd = cur.DeclaredFields[i];
+                        fd.Offset = offset;
+                        all.Add(fd);
+                        if (fd.Type == TYPE_OBJECT)
+                        {
+                            refNames.Add(fd.Name);
+                            refOffsets.Add(offset);
+                        }
+                        offset += fd.Size;
+                    }
+                }
+                if (cur.SuperClassId == 0) break;
+                ClassMeta sup;
+                if (!classById.TryGetValue(cur.SuperClassId, out sup)) break;
+                cur = sup;
+            }
+
+            cm.AllFields = all.ToArray();
+            cm.RefFieldNames = refNames.ToArray();
+            cm.RefFieldOffsets = refOffsets.ToArray();
+            cm.FieldsResolved = true;
+        }
+
+        private static void ConfigureCollectionMeta(ClassMeta cm)
+        {
+            cm.FieldOffSize = -1;
+            cm.FieldOffTableOrElements = -1;
+            cm.FieldOffMap = -1;
+            cm.FieldOffFirst = -1;
+
+            string n = cm.FormattedName;
+            if (n == "java.util.HashMap" || n == "java.util.LinkedHashMap" || n == "java.util.WeakHashMap")
+            {
+                cm.IsCollectionClass = true;
+                cm.CollectionKind = 1;
+                cm.FieldOffSize = FindFieldOffset(cm, "size", TYPE_INT);
+                cm.FieldOffTableOrElements = FindFieldOffset(cm, "table", TYPE_OBJECT);
+            }
+            else if (n == "java.util.concurrent.ConcurrentHashMap")
+            {
+                cm.IsCollectionClass = true;
+                cm.CollectionKind = 2;
+                cm.FieldOffSize = FindFieldOffset(cm, "baseCount", TYPE_LONG);
+                cm.FieldOffTableOrElements = FindFieldOffset(cm, "table", TYPE_OBJECT);
+            }
+            else if (n == "java.util.ArrayList" || n == "java.util.Vector")
+            {
+                cm.IsCollectionClass = true;
+                cm.CollectionKind = 3;
+                cm.FieldOffSize = FindFieldOffset(cm, n == "java.util.Vector" ? "elementCount" : "size", TYPE_INT);
+                cm.FieldOffTableOrElements = FindFieldOffset(cm, "elementData", TYPE_OBJECT);
+            }
+            else if (n == "java.util.LinkedList")
+            {
+                cm.IsCollectionClass = true;
+                cm.CollectionKind = 4;
+                cm.FieldOffSize = FindFieldOffset(cm, "size", TYPE_INT);
+                cm.FieldOffFirst = FindFieldOffset(cm, "first", TYPE_OBJECT);
+            }
+            else if (n == "java.util.HashSet" || n == "java.util.LinkedHashSet")
+            {
+                cm.IsCollectionClass = true;
+                cm.CollectionKind = 5;
+                cm.FieldOffMap = FindFieldOffset(cm, "map", TYPE_OBJECT);
+            }
+            else if (n == "java.util.Hashtable")
+            {
+                cm.IsCollectionClass = true;
+                cm.CollectionKind = 6;
+                cm.FieldOffSize = FindFieldOffset(cm, "count", TYPE_INT);
+                cm.FieldOffTableOrElements = FindFieldOffset(cm, "table", TYPE_OBJECT);
+            }
+            else if (n == "java.util.ArrayDeque")
+            {
+                cm.IsCollectionClass = true;
+                cm.CollectionKind = 7;
+                cm.FieldOffTableOrElements = FindFieldOffset(cm, "elements", TYPE_OBJECT);
+            }
+            else if (n == "java.util.concurrent.CopyOnWriteArrayList")
+            {
+                cm.IsCollectionClass = true;
+                cm.CollectionKind = 8;
+                cm.FieldOffTableOrElements = FindFieldOffset(cm, "array", TYPE_OBJECT);
+            }
+        }
+
+        private static int FindFieldOffset(ClassMeta cm, string fieldName, byte expectedType)
+        {
+            if (cm == null || cm.AllFields == null) return -1;
+            for (int i = 0; i < cm.AllFields.Length; i++)
+            {
+                if (cm.AllFields[i].Name == fieldName && (expectedType == 0 || cm.AllFields[i].Type == expectedType))
+                    return cm.AllFields[i].Offset;
+            }
+            return -1;
+        }
+
+        private static int FindClassIdx(List<ClassMeta> classList, string formattedName)
+        {
+            for (int i = 0; i < classList.Count; i++)
+            {
+                if (classList[i].FormattedName == formattedName) return i;
+            }
+            return -1;
+        }
+
+        private static bool IsSubclassOf(ClassMeta cm, int targetIdx, Dictionary<long, ClassMeta> classById)
+        {
+            if (targetIdx < 0 || cm == null) return false;
+            ClassMeta cur = cm;
+            int guard = 0;
+            while (cur != null && guard < 32)
+            {
+                guard++;
+                if (cur.Index == targetIdx) return true;
+                if (cur.SuperClassId == 0) return false;
+                ClassMeta sup;
+                if (!classById.TryGetValue(cur.SuperClassId, out sup)) return false;
+                cur = sup;
+            }
+            return false;
+        }
+
+        private static void InspectSpecialInstance(
+            long objId, int nodeIdx, ClassMeta cm, byte[] buf, int numBytes, int idSize,
+            Dictionary<long, ClassMeta> classById,
+            int idxString, int idxThread, int idxModuleCl, int idxModule, int idxModuleId,
+            int idxThreadLocalMap, int idxThreadLocalEntry, int idxDirectByteBuffer, int idxUndertowSession,
+            int idxHashMapNode, int idxChmNode,
+            Dictionary<long, ThreadRecord> threadsByObjId,
+            Dictionary<long, long> moduleClToModuleId,
+            Dictionary<long, ModuleObjInfo> moduleObjs,
+            Dictionary<long, long> moduleIdentToNameStrId,
+            Dictionary<long, StringRefInfo> stringToArray,
+            Dictionary<long, long> threadLocalMapToTableId,
+            Dictionary<long, KeyValuePair<long, long>> tlEntryKeyVal,
+            List<CollectionCandidate> collectionCandidates,
+            Dictionary<long, KeyValuePair<long, long>> sampledMapNodes,
+            ref long directBufferTotalCap,
+            ref int httpSessionCount,
+            List<long> httpSessionIds)
+        {
+            int ci = cm.Index;
+
+            if (ci == idxString)
+            {
+                if (stringToArray.Count < 300000)
+                {
+                    int offVal = FindFieldOffset(cm, "value", TYPE_OBJECT);
+                    int offCoder = FindFieldOffset(cm, "coder", TYPE_BYTE);
+                    if (offVal >= 0 && offVal + idSize <= numBytes)
+                    {
+                        long arrId = ReadIdFromBuffer(buf, offVal, idSize);
+                        byte coder = (offCoder >= 0 && offCoder < numBytes) ? buf[offCoder] : (byte)2; // 2 = char[] fallback
+                        if (arrId != 0)
+                            stringToArray[objId] = new StringRefInfo { ArrayId = arrId, Coder = coder };
+                    }
+                }
+                return;
+            }
+
+            if (ci == idxModuleCl || IsSubclassOf(cm, idxModuleCl, classById))
+            {
+                int offMod = FindFieldOffset(cm, "module", TYPE_OBJECT);
+                if (offMod >= 0 && offMod + idSize <= numBytes)
+                {
+                    long modId = ReadIdFromBuffer(buf, offMod, idSize);
+                    if (modId != 0) moduleClToModuleId[objId] = modId;
+                }
+                return;
+            }
+
+            if (ci == idxModule)
+            {
+                ModuleObjInfo mi = new ModuleObjInfo { ModuleObjId = objId };
+                int offName = FindFieldOffset(cm, "name", TYPE_OBJECT);
+                if (offName >= 0 && offName + idSize <= numBytes)
+                    mi.NameStrId = ReadIdFromBuffer(buf, offName, idSize);
+                int offIdent = FindFieldOffset(cm, "identifier", TYPE_OBJECT);
+                if (offIdent >= 0 && offIdent + idSize <= numBytes)
+                    mi.IdentifierObjId = ReadIdFromBuffer(buf, offIdent, idSize);
+                moduleObjs[objId] = mi;
+                return;
+            }
+
+            if (ci == idxModuleId)
+            {
+                int offName = FindFieldOffset(cm, "name", TYPE_OBJECT);
+                if (offName >= 0 && offName + idSize <= numBytes)
+                    moduleIdentToNameStrId[objId] = ReadIdFromBuffer(buf, offName, idSize);
+                return;
+            }
+
+            if (ci == idxThread || threadsByObjId.ContainsKey(objId) || IsSubclassOf(cm, idxThread, classById))
+            {
+                ThreadRecord tr;
+                if (!threadsByObjId.TryGetValue(objId, out tr))
+                {
+                    tr = new ThreadRecord { ThreadObjId = objId };
+                    threadsByObjId[objId] = tr;
+                }
+                int offName = FindFieldOffset(cm, "name", TYPE_OBJECT);
+                if (offName >= 0 && offName + idSize <= numBytes)
+                    tr.NameStrId = ReadIdFromBuffer(buf, offName, idSize);
+                int offTl = FindFieldOffset(cm, "threadLocals", TYPE_OBJECT);
+                if (offTl >= 0 && offTl + idSize <= numBytes)
+                    tr.ThreadLocalsId = ReadIdFromBuffer(buf, offTl, idSize);
+                int offCcl = FindFieldOffset(cm, "contextClassLoader", TYPE_OBJECT);
+                if (offCcl >= 0 && offCcl + idSize <= numBytes)
+                    tr.ContextClassLoaderId = ReadIdFromBuffer(buf, offCcl, idSize);
+                return;
+            }
+
+            if (ci == idxThreadLocalMap)
+            {
+                int offTbl = FindFieldOffset(cm, "table", TYPE_OBJECT);
+                if (offTbl >= 0 && offTbl + idSize <= numBytes)
+                    threadLocalMapToTableId[objId] = ReadIdFromBuffer(buf, offTbl, idSize);
+                return;
+            }
+
+            if (ci == idxThreadLocalEntry)
+            {
+                int offRef = FindFieldOffset(cm, "referent", TYPE_OBJECT);
+                int offVal = FindFieldOffset(cm, "value", TYPE_OBJECT);
+                long k = (offRef >= 0 && offRef + idSize <= numBytes) ? ReadIdFromBuffer(buf, offRef, idSize) : 0;
+                long v = (offVal >= 0 && offVal + idSize <= numBytes) ? ReadIdFromBuffer(buf, offVal, idSize) : 0;
+                if (v != 0) tlEntryKeyVal[objId] = new KeyValuePair<long, long>(k, v);
+                return;
+            }
+
+            if (ci == idxDirectByteBuffer)
+            {
+                // Skip sliced/duplicate views (att != null) so native memory is not double-counted
+                int offAtt = FindFieldOffset(cm, "att", TYPE_OBJECT);
+                if (offAtt >= 0 && offAtt + idSize <= numBytes && ReadIdFromBuffer(buf, offAtt, idSize) != 0)
+                    return;
+
+                int offCap = FindFieldOffset(cm, "capacity", TYPE_INT);
+                if (offCap >= 0 && offCap + 4 <= numBytes)
+                {
+                    int cap = ReadInt32FromBuffer(buf, offCap);
+                    if (cap > 0) directBufferTotalCap += cap;
+                }
+                else
+                {
+                    int offCapL = FindFieldOffset(cm, "capacity", TYPE_LONG);
+                    if (offCapL >= 0 && offCapL + 8 <= numBytes)
+                    {
+                        long cap = ReadInt64FromBuffer(buf, offCapL);
+                        if (cap > 0) directBufferTotalCap += cap;
+                    }
+                }
+                return;
+            }
+
+            if (ci == idxUndertowSession)
+            {
+                httpSessionCount++;
+                if (httpSessionIds.Count < 100000) httpSessionIds.Add(objId);
+                return;
+            }
+
+            if (ci == idxHashMapNode || ci == idxChmNode)
+            {
+                int offK = FindFieldOffset(cm, "key", TYPE_OBJECT);
+                int offV = FindFieldOffset(cm, ci == idxChmNode ? "val" : "value", TYPE_OBJECT);
+                if (offK >= 0 && offK + idSize <= numBytes && offV >= 0 && offV + idSize <= numBytes)
+                {
+                    long k = ReadIdFromBuffer(buf, offK, idSize);
+                    long v = ReadIdFromBuffer(buf, offV, idSize);
+                    sampledMapNodes[objId] = new KeyValuePair<long, long>(k, v);
+                }
+                return;
+            }
+
+            if (cm.IsCollectionClass)
+            {
+                int elemCount = -1;
+                long backingId = 0;
+
+                if (cm.CollectionKind == 2) // ConcurrentHashMap: baseCount is long
+                {
+                    if (cm.FieldOffSize >= 0 && cm.FieldOffSize + 8 <= numBytes)
+                    {
+                        long bc = ReadInt64FromBuffer(buf, cm.FieldOffSize);
+                        elemCount = bc > int.MaxValue ? int.MaxValue : (bc < 0 ? 0 : (int)bc);
+                    }
+                    if (cm.FieldOffTableOrElements >= 0 && cm.FieldOffTableOrElements + idSize <= numBytes)
+                        backingId = ReadIdFromBuffer(buf, cm.FieldOffTableOrElements, idSize);
+                }
+                else if (cm.CollectionKind == 5) // HashSet: delegates to map
+                {
+                    if (cm.FieldOffMap >= 0 && cm.FieldOffMap + idSize <= numBytes)
+                        backingId = ReadIdFromBuffer(buf, cm.FieldOffMap, idSize);
+                }
+                else
+                {
+                    if (cm.FieldOffSize >= 0 && cm.FieldOffSize + 4 <= numBytes)
+                        elemCount = ReadInt32FromBuffer(buf, cm.FieldOffSize);
+                    if (cm.FieldOffTableOrElements >= 0 && cm.FieldOffTableOrElements + idSize <= numBytes)
+                        backingId = ReadIdFromBuffer(buf, cm.FieldOffTableOrElements, idSize);
+                }
+
+                // Keep candidates that have significant size or backing array
+                if (elemCount >= 100 || (cm.CollectionKind == 2 && backingId != 0) || cm.CollectionKind == 7 || cm.CollectionKind == 8)
+                {
+                    if (collectionCandidates.Count < 50000)
+                    {
+                        collectionCandidates.Add(new CollectionCandidate
+                        {
+                            NodeIdx = nodeIdx,
+                            ObjectId = objId,
+                            ClassIdx = ci,
+                            Size = elemCount,
+                            BackingArrayId = backingId
+                        });
+                    }
+                }
+            }
+        }
+
+        private static string DecodeStringObject(
+            long strObjId,
+            Dictionary<long, StringRefInfo> stringToArray,
+            Dictionary<long, byte[]> smallByteArrays,
+            Dictionary<long, char[]> smallCharArrays)
+        {
+            if (strObjId == 0) return null;
+            StringRefInfo sri;
+            if (!stringToArray.TryGetValue(strObjId, out sri)) return null;
+
+            byte[] bytes;
+            if (smallByteArrays.TryGetValue(sri.ArrayId, out bytes))
+            {
+                if (sri.Coder == 0)
+                {
+                    // OpenJDK 21 Latin-1 compact string
+                    char[] chars = new char[bytes.Length];
+                    for (int i = 0; i < bytes.Length; i++) chars[i] = (char)bytes[i];
+                    return new string(chars);
+                }
+                else
+                {
+                    // OpenJDK 21 UTF-16LE (on x86_64/arm64 little-endian HotSpot, byte[] in UTF-16 coder is platform-endian LE)
+                    return Encoding.Unicode.GetString(bytes);
+                }
+            }
+            char[] chArr;
+            if (smallCharArrays.TryGetValue(sri.ArrayId, out chArr))
+            {
+                return new string(chArr);
+            }
+            return null;
+        }
+
+        // =====================================================================
+        // Iterative Lengauer-Tarjan Dominator Tree (Zero Recursion!)
+        // =====================================================================
+
+        private static void ComputeDominatorTree(
+            int nodeCount,
+            PagedIntArray outOffsets,
+            PagedIntArray outTargets,
+            PagedIntArray nodeShallow,
+            out PagedIntArray idomNodeOut,
+            out PagedLongArray retainedOut,
+            out PagedIntArray predOffsetsOut,
+            out PagedIntArray predSourcesOut,
+            out int reachableCountOut)
+        {
+            // Step 1: Iterative DFS from node 0 (SUPER_ROOT)
+            PagedIntArray dfsNum = new PagedIntArray(nodeCount + 1); // 0 = unvisited; 1 = SUPER_ROOT; 2..M = reachable objects
+            PagedIntArray vertex = new PagedIntArray(nodeCount + 2); // dfsIdx -> nodeIdx
+            PagedIntArray parent = new PagedIntArray(nodeCount + 2); // dfsIdx -> parent dfsIdx
+
+            int[] stackNode = new int[Math.Min(nodeCount + 2, 1024 * 64)];
+            int[] stackEdge = new int[stackNode.Length];
+            int sp = 0;
+
+            int timer = 1;
+            dfsNum[0] = 1;
+            vertex[1] = 0;
+            parent[1] = 0;
+
+            stackNode[sp] = 0;
+            stackEdge[sp] = outOffsets[0];
+            sp++;
+
+            while (sp > 0)
+            {
+                int u = stackNode[sp - 1];
+                int edgeIdx = stackEdge[sp - 1];
+                int edgeEnd = outOffsets[u + 1];
+
+                if (edgeIdx < edgeEnd)
+                {
+                    stackEdge[sp - 1] = edgeIdx + 1;
+                    int v = outTargets[edgeIdx];
+                    if (dfsNum[v] == 0)
+                    {
+                        timer++;
+                        dfsNum[v] = timer;
+                        vertex[timer] = v;
+                        parent[timer] = dfsNum[u];
+
+                        if (sp >= stackNode.Length)
+                        {
+                            int newCap = Math.Min(nodeCount + 2, stackNode.Length * 2);
+                            if (newCap <= sp) newCap = sp + 65536;
+                            Array.Resize(ref stackNode, newCap);
+                            Array.Resize(ref stackEdge, newCap);
+                        }
+                        stackNode[sp] = v;
+                        stackEdge[sp] = outOffsets[v];
+                        sp++;
+                    }
+                }
+                else
+                {
+                    sp--;
+                }
+            }
+
+            stackNode = null;
+            stackEdge = null;
+
+            int M = timer; // Total reachable including SUPER_ROOT (1..M)
+            reachableCountOut = M - 1;
+
+            // Step 2: Build reverse adjacency (predecessors) in BOTH node-space (for BFS) and DFS-space (for LT)
+            PagedIntArray predCountNode = new PagedIntArray(nodeCount + 1);
+            PagedIntArray predCountDfs = new PagedIntArray(M + 1);
+            int reachableEdgeCount = 0;
+
+            for (int d = 1; d <= M; d++)
+            {
+                int u = vertex[d];
+                int start = outOffsets[u];
+                int end = outOffsets[u + 1];
+                for (int e = start; e < end; e++)
+                {
+                    int v = outTargets[e];
+                    int dv = dfsNum[v];
+                    if (dv > 0)
+                    {
+                        predCountNode[v]++;
+                        predCountDfs[dv]++;
+                        reachableEdgeCount++;
+                    }
+                }
+            }
+
+            predOffsetsOut = new PagedIntArray(nodeCount + 2);
+            int pOff = 0;
+            for (int i = 0; i <= nodeCount; i++)
+            {
+                predOffsetsOut[i] = pOff;
+                pOff += predCountNode[i];
+            }
+            predOffsetsOut[nodeCount + 1] = pOff;
+            predSourcesOut = new PagedIntArray(Math.Max(1, reachableEdgeCount));
+
+            PagedIntArray predDfsOff = new PagedIntArray(M + 2);
+            int dOff = 0;
+            for (int i = 0; i <= M; i++)
+            {
+                predDfsOff[i] = dOff;
+                dOff += predCountDfs[i];
+            }
+            predDfsOff[M + 1] = dOff;
+            PagedIntArray predDfsSrc = new PagedIntArray(Math.Max(1, reachableEdgeCount));
+
+            PagedIntArray nodeCur = new PagedIntArray(nodeCount + 1);
+            for (int i = 0; i <= nodeCount; i++) nodeCur[i] = predOffsetsOut[i];
+            PagedIntArray dfsCur = new PagedIntArray(M + 1);
+            for (int i = 0; i <= M; i++) dfsCur[i] = predDfsOff[i];
+
+            for (int d = 1; d <= M; d++)
+            {
+                int u = vertex[d];
+                int start = outOffsets[u];
+                int end = outOffsets[u + 1];
+                for (int e = start; e < end; e++)
+                {
+                    int v = outTargets[e];
+                    int dv = dfsNum[v];
+                    if (dv > 0)
+                    {
+                        int np = nodeCur[v];
+                        predSourcesOut[np] = u;
+                        nodeCur[v] = np + 1;
+
+                        int dp = dfsCur[dv];
+                        predDfsSrc[dp] = d;
+                        dfsCur[dv] = dp + 1;
+                    }
+                }
+            }
+
+            predCountNode = null;
+            predCountDfs = null;
+            nodeCur = null;
+            dfsCur = null;
+
+            // Step 3: Lengauer-Tarjan Semidominators & Immediate Dominators (DFS index space 1..M)
+            PagedIntArray semi = new PagedIntArray(M + 1);
+            PagedIntArray ancestor = new PagedIntArray(M + 1);
+            PagedIntArray label = new PagedIntArray(M + 1);
+            PagedIntArray idomDfs = new PagedIntArray(M + 1);
+            // Linked-list bucket per semidominator (zero List<int> object overhead!)
+            PagedIntArray bucketHead = new PagedIntArray(M + 1);
+            PagedIntArray bucketNext = new PagedIntArray(M + 1);
+
+            for (int i = 1; i <= M; i++)
+            {
+                semi[i] = i;
+                label[i] = i;
+            }
+
+            int[] compressStack = new int[4096];
+
+            for (int w = M; w >= 2; w--)
+            {
+                int pStart = predDfsOff[w];
+                int pEnd = predDfsOff[w + 1];
+                for (int pe = pStart; pe < pEnd; pe++)
+                {
+                    int v = predDfsSrc[pe];
+                    int u = Eval(v, ancestor, label, semi, ref compressStack);
+                    if (semi[u] < semi[w]) semi[w] = semi[u];
+                }
+
+                // Add w to bucket[semi[w]]
+                int s = semi[w];
+                bucketNext[w] = bucketHead[s];
+                bucketHead[s] = w;
+
+                int pw = parent[w];
+                ancestor[w] = pw;
+
+                // Process bucket[pw]
+                int vNode = bucketHead[pw];
+                bucketHead[pw] = 0;
+                while (vNode != 0)
+                {
+                    int nextV = bucketNext[vNode];
+                    int u = Eval(vNode, ancestor, label, semi, ref compressStack);
+                    idomDfs[vNode] = (semi[u] < semi[vNode]) ? u : pw;
+                    vNode = nextV;
+                }
+            }
+
+            for (int w = 2; w <= M; w++)
+            {
+                if (idomDfs[w] != semi[w])
+                    idomDfs[w] = idomDfs[idomDfs[w]];
+            }
+            idomDfs[1] = 0;
+
+            // Step 4: Bottom-up Retained Size accumulation in reverse DFS order
+            PagedLongArray retainedDfs = new PagedLongArray(M + 1);
+            for (int w = 2; w <= M; w++)
+                retainedDfs[w] = nodeShallow[vertex[w]];
+
+            for (int w = M; w >= 2; w--)
+            {
+                int domW = idomDfs[w];
+                if (domW >= 1) retainedDfs[domW] += retainedDfs[w];
+            }
+
+            // Convert back to node index space
+            idomNodeOut = new PagedIntArray(nodeCount + 1);
+            idomNodeOut.Fill(-1); // -1 means unreachable
+            idomNodeOut[0] = 0;
+            retainedOut = new PagedLongArray(nodeCount + 1);
+            retainedOut[0] = retainedDfs[1];
+
+            for (int w = 2; w <= M; w++)
+            {
+                int v = vertex[w];
+                int domDfs = idomDfs[w];
+                idomNodeOut[v] = (domDfs >= 1) ? vertex[domDfs] : 0;
+                retainedOut[v] = retainedDfs[w];
+            }
+        }
+
+        private static int Eval(
+            int v,
+            PagedIntArray ancestor,
+            PagedIntArray label,
+            PagedIntArray semi,
+            ref int[] stack)
+        {
+            if (ancestor[v] == 0) return v;
+
+            // Iterative path compression
+            int top = 0;
+            int cur = v;
+            while (ancestor[ancestor[cur]] != 0)
+            {
+                if (top >= stack.Length) Array.Resize(ref stack, stack.Length * 2);
+                stack[top++] = cur;
+                cur = ancestor[cur];
+            }
+            while (top > 0)
+            {
+                int x = stack[--top];
+                int ax = ancestor[x];
+                if (semi[label[ax]] < semi[label[x]])
+                    label[x] = label[ax];
+                ancestor[x] = ancestor[ax];
+            }
+            return label[v];
+        }
+
+        private static void ComputeExactClassAndLoaderRetainedSizes(
+            int nodeCount,
+            PagedIntArray idom,
+            PagedLongArray retainedBytes,
+            PagedIntArray nodeClassIdx,
+            List<ClassMeta> classList,
+            out Dictionary<long, long> clRetainedMap,
+            out Dictionary<int, List<int>> unused)
+        {
+            unused = null;
+            clRetainedMap = new Dictionary<long, long>(256);
+
+            // Build dominator-tree child linked lists: domHead[parent] -> first child, domNext[child] -> sibling
+            PagedIntArray domHead = new PagedIntArray(nodeCount + 1);
+            PagedIntArray domNext = new PagedIntArray(nodeCount + 1);
+            for (int v = 1; v <= nodeCount; v++)
+            {
+                int p = idom[v];
+                if (p >= 0)
+                {
+                    domNext[v] = domHead[p];
+                    domHead[p] = v;
+                }
+            }
+
+            // Map unique classLoaderIds to dense indices for O(1) ancestor tracking
+            Dictionary<long, int> clToDense = new Dictionary<long, int>(256);
+            List<long> denseToCl = new List<long>(256);
+            int[] classToClDense = new int[classList.Count];
+            for (int i = 0; i < classList.Count; i++)
+            {
+                long clId = classList[i].ClassLoaderId;
+                int d;
+                if (!clToDense.TryGetValue(clId, out d))
+                {
+                    d = denseToCl.Count;
+                    clToDense[clId] = d;
+                    denseToCl.Add(clId);
+                }
+                classToClDense[i] = d;
+            }
+
+            int[] classDepthCount = new int[classList.Count];
+            int[] clDepthCount = new int[denseToCl.Count];
+            long[] clRetained = new long[denseToCl.Count];
+
+            // Iterative DFS on dominator tree rooted at 0 (SUPER_ROOT)
+            int[] stackNode = new int[4096];
+            int[] stackChild = new int[4096];
+            int sp = 0;
+            stackNode[0] = 0;
+            stackChild[0] = domHead[0];
+            sp = 1;
+
+            while (sp > 0)
+            {
+                int child = stackChild[sp - 1];
+                if (child != 0)
+                {
+                    stackChild[sp - 1] = domNext[child];
+
+                    // Enter 'child'
+                    int cIdx = nodeClassIdx[child];
+                    if (cIdx >= 0 && cIdx < classList.Count)
+                    {
+                        if (classDepthCount[cIdx] == 0)
+                            classList[cIdx].RetainedBytes += retainedBytes[child];
+                        classDepthCount[cIdx]++;
+
+                        int clD = classToClDense[cIdx];
+                        if (clDepthCount[clD] == 0)
+                            clRetained[clD] += retainedBytes[child];
+                        clDepthCount[clD]++;
+                    }
+
+                    if (sp >= stackNode.Length)
+                    {
+                        int newCap = stackNode.Length * 2;
+                        Array.Resize(ref stackNode, newCap);
+                        Array.Resize(ref stackChild, newCap);
+                    }
+                    stackNode[sp] = child;
+                    stackChild[sp] = domHead[child];
+                    sp++;
+                }
+                else
+                {
+                    int leaving = stackNode[--sp];
+                    if (leaving > 0)
+                    {
+                        int cIdx = nodeClassIdx[leaving];
+                        if (cIdx >= 0 && cIdx < classList.Count)
+                        {
+                            classDepthCount[cIdx]--;
+                            clDepthCount[classToClDense[cIdx]]--;
+                        }
+                    }
+                }
+            }
+
+            for (int i = 0; i < denseToCl.Count; i++)
+                clRetainedMap[denseToCl[i]] = clRetained[i];
+        }
+
+        // =====================================================================
+        // Shortest Path to GC Root (BFS with Exact Field Names)
+        // =====================================================================
+
+        private string FindShortestPathToGcRoot(
+            int targetNode,
+            PagedIntArray predOffsets,
+            PagedIntArray predSources,
+            PagedIntArray outOffsets,
+            PagedIntArray outTargets,
+            PagedUShortArray outFieldIdx,
+            PagedLongArray nodeObjIds,
+            PagedIntArray nodeClassIdx,
+            PagedByteArray nodeKind,
+            List<ClassMeta> classList,
+            Dictionary<int, GcRootRecord> nodeToRoot,
+            Dictionary<uint, ThreadRecord> threadsBySerial,
+            out string rootTypeOut,
+            out string rootDetailOut,
+            out string immediateHolderOut)
+        {
+            rootTypeOut = "UNKNOWN";
+            rootDetailOut = "";
+            immediateHolderOut = "";
+
+            if (targetNode <= 0) return "";
+
+            if (nodeToRoot.ContainsKey(targetNode))
+            {
+                GcRootRecord gr = nodeToRoot[targetNode];
+                rootTypeOut = GetRootTypeName(gr.RootType);
+                rootDetailOut = FormatRootDetail(gr, targetNode, nodeClassIdx, classList, threadsBySerial);
+                immediateHolderOut = rootDetailOut;
+                return "[" + rootTypeOut + "] " + rootDetailOut;
+            }
+
+            int maxDepth = _opts.MaxGcRootPathDepth > 0 ? _opts.MaxGcRootPathDepth : 25;
+            const int MaxVisited = 250000;
+
+            Queue<int> queue = new Queue<int>(256);
+            Dictionary<int, int> childOf = new Dictionary<int, int>(256); // predNode -> nextNode toward target
+            Dictionary<int, int> depthMap = new Dictionary<int, int>(256);
+
+            queue.Enqueue(targetNode);
+            childOf[targetNode] = -1;
+            depthMap[targetNode] = 0;
+
+            int foundRoot = -1;
+            while (queue.Count > 0 && childOf.Count < MaxVisited)
+            {
+                int cur = queue.Dequeue();
+                int d = depthMap[cur];
+                if (d >= maxDepth) continue;
+
+                int pStart = predOffsets[cur];
+                int pEnd = predOffsets[cur + 1];
+                for (int pe = pStart; pe < pEnd; pe++)
+                {
+                    int pred = predSources[pe];
+                    if (pred <= 0) continue; // skip SUPER_ROOT
+                    if (childOf.ContainsKey(pred)) continue;
+
+                    childOf[pred] = cur;
+                    depthMap[pred] = d + 1;
+
+                    if (nodeToRoot.ContainsKey(pred))
+                    {
+                        foundRoot = pred;
+                        break;
+                    }
+                    queue.Enqueue(pred);
+                }
+                if (foundRoot > 0) break;
+            }
+
+            if (foundRoot < 0)
+            {
+                // Fallback: return immediate referrer if root exceeded depth/limit
+                int ps = predOffsets[targetNode];
+                int pe = predOffsets[targetNode + 1];
+                if (ps < pe && predSources[ps] > 0)
+                {
+                    int p = predSources[ps];
+                    string pCls = classList[nodeClassIdx[p]].FormattedName;
+                    string edgeLbl = LookupEdgeLabel(p, targetNode, outOffsets, outTargets, outFieldIdx, nodeClassIdx, nodeKind, classList);
+                    immediateHolderOut = pCls + "." + edgeLbl;
+                    return "(depth>" + maxDepth + ") ... -> " + pCls + " --[" + edgeLbl + "]--> " + classList[nodeClassIdx[targetNode]].FormattedName;
+                }
+                return "(GC Root path > max depth)";
+            }
+
+            GcRootRecord rootRec = nodeToRoot[foundRoot];
+            rootTypeOut = GetRootTypeName(rootRec.RootType);
+            rootDetailOut = FormatRootDetail(rootRec, foundRoot, nodeClassIdx, classList, threadsBySerial);
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("[").Append(rootTypeOut).Append("] ").Append(rootDetailOut);
+
+            int walker = foundRoot;
+            int prev = -1;
+            string lastHolder = rootDetailOut;
+            int hops = 0;
+            while (walker != targetNode && hops < maxDepth + 2)
+            {
+                int next = childOf[walker];
+                string edgeLabel = LookupEdgeLabel(walker, next, outOffsets, outTargets, outFieldIdx, nodeClassIdx, nodeKind, classList);
+                ClassMeta nextCls = classList[nodeClassIdx[next]];
+                sb.Append(" -> .").Append(edgeLabel).Append(" (").Append(nextCls.FormattedName).Append(")");
+
+                // Track the most actionable WAR/APP holder or immediate non-array holder
+                ClassMeta wCls = classList[nodeClassIdx[walker]];
+                if (ClassClassifier.IsActionableAppLayer(wCls.Layer) ||
+                    (prev == -1 && !wCls.FormattedName.EndsWith("[]")))
+                {
+                    lastHolder = wCls.FormattedName + "." + edgeLabel;
+                }
+                else if (next == targetNode && string.IsNullOrEmpty(immediateHolderOut))
+                {
+                    lastHolder = wCls.FormattedName + "." + edgeLabel;
+                }
+
+                prev = walker;
+                walker = next;
+                hops++;
+            }
+            immediateHolderOut = lastHolder;
+            return sb.ToString();
+        }
+
+        private static string FormatRootDetail(
+            GcRootRecord gr, int nodeIdx, PagedIntArray nodeClassIdx, List<ClassMeta> classList,
+            Dictionary<uint, ThreadRecord> threadsBySerial)
+        {
+            string cls = classList[nodeClassIdx[nodeIdx]].FormattedName;
+            if (gr.RootType == SUB_ROOT_JAVA_FRAME || gr.RootType == SUB_ROOT_JNI_LOCAL || gr.RootType == SUB_ROOT_THREAD_OBJ || gr.RootType == SUB_ROOT_THREAD_BLOCK)
+            {
+                ThreadRecord tr;
+                if (threadsBySerial.TryGetValue(gr.ThreadSerial, out tr))
+                {
+                    string extra = string.IsNullOrEmpty(tr.TopFrame) ? "" : (" @ " + tr.TopFrame);
+                    return string.Format("Thread \"{0}\" ({1}){2}", tr.ResolvedName, cls, extra);
+                }
+            }
+            return cls;
+        }
+
+        private static string LookupEdgeLabel(
+            int srcNode, int dstNode,
+            PagedIntArray outOffsets, PagedIntArray outTargets, PagedUShortArray outFieldIdx,
+            PagedIntArray nodeClassIdx, PagedByteArray nodeKind, List<ClassMeta> classList)
+        {
+            int start = outOffsets[srcNode];
+            int end = outOffsets[srcNode + 1];
+            for (int e = start; e < end; e++)
+            {
+                if (outTargets[e] == dstNode)
+                {
+                    ushort fidx = outFieldIdx[e];
+                    byte kind = nodeKind[srcNode];
+                    ClassMeta cm = classList[nodeClassIdx[srcNode]];
+                    if (kind == NODE_KIND_CLASS)
+                    {
+                        if (fidx < cm.StaticRefFields.Length) return "static " + cm.StaticRefFields[fidx].Name;
+                        return "<class-ref>";
+                    }
+                    if (kind == NODE_KIND_INSTANCE)
+                    {
+                        if (fidx < cm.RefFieldNames.Length) return cm.RefFieldNames[fidx];
+                        return "<ref>";
+                    }
+                    if (kind == NODE_KIND_OBJ_ARRAY)
+                    {
+                        if (fidx == FIELD_IDX_ARRAY_ELEMENT_OVERFLOW || fidx == FIELD_IDX_UNKNOWN) return "[element]";
+                        return "[" + fidx + "]";
+                    }
+                    return "<ref>";
+                }
+            }
+            return "<ref>";
+        }
+
+        // =====================================================================
+        // Diagnostic Builders
+        // =====================================================================
+
+        private void BuildTopDominatorSuspects(
+            HprofAnalysisResult result,
+            int nodeCount,
+            PagedIntArray idom,
+            PagedLongArray retainedBytes,
+            PagedLongArray nodeObjIds,
+            PagedIntArray nodeClassIdx,
+            PagedIntArray nodeShallow,
+            PagedIntArray outOffsets,
+            PagedIntArray outTargets,
+            PagedUShortArray outFieldIdx,
+            PagedIntArray predOffsets,
+            PagedIntArray predSources,
+            List<ClassMeta> classList,
+            Dictionary<int, GcRootRecord> nodeToRoot,
+            Dictionary<uint, ThreadRecord> threadsBySerial,
+            long heapDenominator)
+        {
+            // Build dominator children index for walking accumulation points
+            PagedIntArray domHead = new PagedIntArray(nodeCount + 1);
+            PagedIntArray domNext = new PagedIntArray(nodeCount + 1);
+            for (int v = 1; v <= nodeCount; v++)
+            {
+                int p = idom[v];
+                if (p >= 0)
+                {
+                    domNext[v] = domHead[p];
+                    domHead[p] = v;
+                }
+            }
+
+            // Collect top retained nodes (both top-level dominated by SUPER_ROOT and significant sub-dominators)
+            int limit = Math.Max(20, _opts.TopDominators);
+            List<KeyValuePair<int, long>> topCandidates = new List<KeyValuePair<int, long>>(limit * 4);
+            long minThreshold = Math.Max(64 * 1024L, heapDenominator / 2000L); // >= 64KB or >= 0.05% heap
+
+            for (int v = 1; v <= nodeCount; v++)
+            {
+                if (idom[v] < 0) continue;
+                long ret = retainedBytes[v];
+                if (ret < minThreshold) continue;
+
+                // Prioritize root-level dominators, WAR/APP objects, and objects holding a big jump over parent or >1% heap
+                int p = idom[v];
+                ClassMeta cm = classList[nodeClassIdx[v]];
+                bool isTopLevel = (p == 0);
+                bool isInteresting = isTopLevel || ClassClassifier.IsActionableAppLayer(cm.Layer) ||
+                    (p > 0 && ret >= heapDenominator / 100L && ret < retainedBytes[p] * 95L / 100L);
+
+                if (isInteresting)
+                    topCandidates.Add(new KeyValuePair<int, long>(v, ret));
+            }
+
+            topCandidates.Sort(delegate(KeyValuePair<int, long> a, KeyValuePair<int, long> b)
+            {
+                return b.Value.CompareTo(a.Value);
+            });
+
+            // Deduplicate chains where child has virtually same retained size as already selected parent
+            HashSet<int> selectedSet = new HashSet<int>();
+            int rank = 0;
+            for (int i = 0; i < topCandidates.Count && rank < limit; i++)
+            {
+                int v = topCandidates[i].Key;
+                long ret = topCandidates[i].Value;
+
+                // Skip trivial wrapper whose immediate dominator is already selected with nearly identical retained size
+                int p = idom[v];
+                if (p > 0 && selectedSet.Contains(p) && retainedBytes[p] > 0 &&
+                    (double)ret / (double)retainedBytes[p] > 0.96 &&
+                    !ClassClassifier.IsActionableAppLayer(classList[nodeClassIdx[v]].Layer))
+                {
+                    continue;
+                }
+                selectedSet.Add(v);
+                rank++;
+
+                ClassMeta cm = classList[nodeClassIdx[v]];
+
+                // Walk down dominator tree to find Accumulation Point (where retained size fans out across many children!)
+                int accNode = v;
+                int walkGuard = 0;
+                while (walkGuard < 20)
+                {
+                    walkGuard++;
+                    int heaviestChild = 0;
+                    long heaviestRet = 0;
+                    int childCount = 0;
+                    int c = domHead[accNode];
+                    while (c != 0)
+                    {
+                        childCount++;
+                        if (retainedBytes[c] > heaviestRet)
+                        {
+                            heaviestRet = retainedBytes[c];
+                            heaviestChild = c;
+                        }
+                        c = domNext[c];
+                    }
+                    // If one child holds >75% of current node's retained size, continue walking toward the actual collection/buffer
+                    if (heaviestChild > 0 && retainedBytes[accNode] > 0 &&
+                        (double)heaviestRet / (double)retainedBytes[accNode] >= 0.75 &&
+                        childCount <= 10)
+                    {
+                        accNode = heaviestChild;
+                    }
+                    else
+                    {
+                        break;
+                    }
+                }
+
+                // Summarize dominated children of the accumulation point
+                Dictionary<string, int> childClsCounts = new Dictionary<string, int>();
+                int accChildTotal = 0;
+                int dc = domHead[accNode];
+                while (dc != 0)
+                {
+                    accChildTotal++;
+                    if (accChildTotal <= 5000)
+                    {
+                        string cn = classList[nodeClassIdx[dc]].FormattedName;
+                        int cnt;
+                        childClsCounts[cn] = childClsCounts.TryGetValue(cn, out cnt) ? (cnt + 1) : 1;
+                    }
+                    dc = domNext[dc];
+                }
+                string childSummary = FormatTopCounts(childClsCounts, 3);
+
+                string rType, rDetail, holder;
+                string gcPath = FindShortestPathToGcRootWithKind(
+                    v, predOffsets, predSources, outOffsets, outTargets, outFieldIdx,
+                    nodeObjIds, nodeClassIdx, idom, classList, nodeToRoot, threadsBySerial,
+                    out rType, out rDetail, out holder);
+
+                DominatorSuspect ds = new DominatorSuspect();
+                ds.Rank = rank;
+                ds.ObjectId = nodeObjIds[v];
+                ds.ObjectIdHex = "0x" + ds.ObjectId.ToString("X");
+                ds.ClassName = cm.FormattedName;
+                ds.Layer = cm.Layer;
+                ds.ClassLoaderName = cm.ClassLoaderName;
+                ds.ShallowBytes = nodeShallow[v];
+                ds.RetainedBytes = ret;
+                ds.RetainedPercent = heapDenominator > 0 ? Math.Round(100.0 * ret / heapDenominator, 2) : 0.0;
+                ds.AccumulationPointClass = classList[nodeClassIdx[accNode]].FormattedName;
+                ds.AccumulationPointObjectId = nodeObjIds[accNode];
+                ds.AccumulationPointRetainedBytes = retainedBytes[accNode];
+                ds.DominatedChildCount = accChildTotal;
+                ds.TopDominatedSummary = childSummary;
+                ds.GcRootType = rType;
+                ds.GcRootDetail = rDetail;
+                ds.ShortestPathToGcRoot = gcPath;
+                ds.DiagnosisHint = GenerateDominatorDiagnosis(ds);
+                result.TopDominators.Add(ds);
+            }
+        }
+
+        // Helper that determines node kind from ClassMeta / array name without needing extra arg
+        private string FindShortestPathToGcRootWithKind(
+            int targetNode,
+            PagedIntArray predOffsets, PagedIntArray predSources,
+            PagedIntArray outOffsets, PagedIntArray outTargets, PagedUShortArray outFieldIdx,
+            PagedLongArray nodeObjIds, PagedIntArray nodeClassIdx, PagedIntArray idom,
+            List<ClassMeta> classList,
+            Dictionary<int, GcRootRecord> nodeToRoot,
+            Dictionary<uint, ThreadRecord> threadsBySerial,
+            out string rootTypeOut, out string rootDetailOut, out string immediateHolderOut)
+        {
+            rootTypeOut = "UNKNOWN";
+            rootDetailOut = "";
+            immediateHolderOut = "";
+            if (targetNode <= 0) return "";
+
+            if (nodeToRoot.ContainsKey(targetNode))
+            {
+                GcRootRecord gr = nodeToRoot[targetNode];
+                rootTypeOut = GetRootTypeName(gr.RootType);
+                rootDetailOut = FormatRootDetail(gr, targetNode, nodeClassIdx, classList, threadsBySerial);
+                immediateHolderOut = rootDetailOut;
+                return "[" + rootTypeOut + "] " + rootDetailOut;
+            }
+
+            int maxDepth = _opts.MaxGcRootPathDepth > 0 ? _opts.MaxGcRootPathDepth : 25;
+            const int MaxVisited = 200000;
+            Queue<int> queue = new Queue<int>(256);
+            Dictionary<int, int> childOf = new Dictionary<int, int>(256);
+            Dictionary<int, int> depthMap = new Dictionary<int, int>(256);
+
+            queue.Enqueue(targetNode);
+            childOf[targetNode] = -1;
+            depthMap[targetNode] = 0;
+
+            int foundRoot = -1;
+            while (queue.Count > 0 && childOf.Count < MaxVisited)
+            {
+                int cur = queue.Dequeue();
+                int d = depthMap[cur];
+                if (d >= maxDepth) continue;
+
+                int pStart = predOffsets[cur];
+                int pEnd = predOffsets[cur + 1];
+                for (int pe = pStart; pe < pEnd; pe++)
+                {
+                    int pred = predSources[pe];
+                    if (pred <= 0) continue;
+                    if (childOf.ContainsKey(pred)) continue;
+
+                    childOf[pred] = cur;
+                    depthMap[pred] = d + 1;
+
+                    if (nodeToRoot.ContainsKey(pred))
+                    {
+                        foundRoot = pred;
+                        break;
+                    }
+                    queue.Enqueue(pred);
+                }
+                if (foundRoot > 0) break;
+            }
+
+            if (foundRoot < 0)
+            {
+                int ps = predOffsets[targetNode];
+                int pe = predOffsets[targetNode + 1];
+                if (ps < pe && predSources[ps] > 0)
+                {
+                    int p = predSources[ps];
+                    string pCls = classList[nodeClassIdx[p]].FormattedName;
+                    string lbl = LookupEdgeLabelInferred(p, targetNode, outOffsets, outTargets, outFieldIdx, nodeObjIds, nodeClassIdx, classList);
+                    immediateHolderOut = pCls + "." + lbl;
+                    return "(depth>" + maxDepth + ") ... -> " + pCls + "." + lbl + " -> " + classList[nodeClassIdx[targetNode]].FormattedName;
+                }
+                return "(GC Root path not found within depth " + maxDepth + ")";
+            }
+
+            GcRootRecord rootRec = nodeToRoot[foundRoot];
+            rootTypeOut = GetRootTypeName(rootRec.RootType);
+            rootDetailOut = FormatRootDetail(rootRec, foundRoot, nodeClassIdx, classList, threadsBySerial);
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("[").Append(rootTypeOut).Append("] ").Append(rootDetailOut);
+
+            int walker = foundRoot;
+            string bestHolder = rootDetailOut;
+            bool foundAppHolder = false;
+            int hops = 0;
+            while (walker != targetNode && hops < maxDepth + 2)
+            {
+                int next = childOf[walker];
+                string edgeLabel = LookupEdgeLabelInferred(walker, next, outOffsets, outTargets, outFieldIdx, nodeObjIds, nodeClassIdx, classList);
+                ClassMeta wCls = classList[nodeClassIdx[walker]];
+                ClassMeta nextCls = classList[nodeClassIdx[next]];
+
+                sb.Append(" -> ");
+                if (edgeLabel.StartsWith("[")) sb.Append(edgeLabel);
+                else sb.Append(".").Append(edgeLabel);
+                sb.Append(" (").Append(nextCls.FormattedName).Append(")");
+
+                if (ClassClassifier.IsActionableAppLayer(wCls.Layer))
+                {
+                    bestHolder = wCls.FormattedName + (edgeLabel.StartsWith("[") ? edgeLabel : ("." + edgeLabel));
+                    foundAppHolder = true;
+                }
+                else if (!foundAppHolder && !wCls.FormattedName.EndsWith("[]"))
+                {
+                    bestHolder = wCls.FormattedName + (edgeLabel.StartsWith("[") ? edgeLabel : ("." + edgeLabel));
+                }
+
+                walker = next;
+                hops++;
+            }
+            immediateHolderOut = bestHolder;
+            return sb.ToString();
+        }
+
+        private static string LookupEdgeLabelInferred(
+            int srcNode, int dstNode,
+            PagedIntArray outOffsets, PagedIntArray outTargets, PagedUShortArray outFieldIdx,
+            PagedLongArray nodeObjIds, PagedIntArray nodeClassIdx, List<ClassMeta> classList)
+        {
+            int start = outOffsets[srcNode];
+            int end = outOffsets[srcNode + 1];
+            for (int e = start; e < end; e++)
+            {
+                if (outTargets[e] == dstNode)
+                {
+                    ushort fidx = outFieldIdx[e];
+                    ClassMeta cm = classList[nodeClassIdx[srcNode]];
+                    if (cm.FormattedName.EndsWith("[]"))
+                    {
+                        if (fidx == FIELD_IDX_ARRAY_ELEMENT_OVERFLOW || fidx == FIELD_IDX_UNKNOWN) return "[element]";
+                        return "[" + fidx + "]";
+                    }
+                    if (cm.ClassObjectId == nodeObjIds[srcNode])
+                    {
+                        if (fidx < cm.StaticRefFields.Length) return "static " + cm.StaticRefFields[fidx].Name;
+                        return "<class-ref>";
+                    }
+                    if (fidx < cm.RefFieldNames.Length) return cm.RefFieldNames[fidx];
+                    return "<ref>";
+                }
+            }
+            return "<ref>";
+        }
+
+        private static string GenerateDominatorDiagnosis(DominatorSuspect ds)
+        {
+            if (ds.GcRootType == "SYSTEM_STATIC_CLASS" || (ds.ShortestPathToGcRoot != null && ds.ShortestPathToGcRoot.Contains("static ")))
+                return "Staticフィールド経由で大規模オブジェクトを保持しています。キャッシュ上限/TTLまたは解放処理漏れを確認してください。";
+            if (ds.ClassName.Contains("ModuleClassLoader") || ds.ClassName.Contains("ClassLoader"))
+                return "ClassLoaderが大量のヒープを保持しています。再デプロイ後のClassLoaderリーク有無を確認してください。";
+            if (ds.GcRootType == "THREAD" || ds.GcRootType == "JAVA_STACK_FRAME" || (ds.ShortestPathToGcRoot != null && ds.ShortestPathToGcRoot.Contains("ThreadLocal")))
+                return "スレッド(ThreadLocalまたはスタックフレーム)から参照されています。UndertowワーカースレッドでのThreadLocal.remove()漏れを確認してください。";
+            if (ds.ClassName.Contains("SessionImpl") || ds.AccumulationPointClass.Contains("Session"))
+                return "HTTPセッションが大量のメモリを保持しています。セッション格納オブジェクトサイズとタイムアウト設定を確認してください。";
+            if (ds.AccumulationPointClass.Contains("Map") || ds.AccumulationPointClass.Contains("List") || ds.AccumulationPointClass.Contains("Object[]"))
+                return string.Format("蓄積点 [{0}] に大量の要素({1:N0}件)が滞留しています。要素の削除漏れ・無制限キャッシュを確認してください。", ds.AccumulationPointClass, ds.DominatedChildCount);
+            if (ClassClassifier.IsActionableAppLayer(ds.Layer))
+                return "WARアプリ固有クラスがヒープの大部分を占有しています。GC Root経路の保持元フィールドを確認してください。";
+            return "GC Root経路を辿り、保持元のWARクラス・フレームワーク設定を確認してください。";
+        }
+
+        private void BuildClassLoaderDiagnostics(
+            HprofAnalysisResult result,
+            List<ClassMeta> classList,
+            Dictionary<long, string> classLoaderNames,
+            Dictionary<long, long> clRetainedMap,
+            PagedObjectIdMap idMap,
+            PagedIntArray idom,
+            PagedIntArray outOffsets, PagedIntArray outTargets, PagedUShortArray outFieldIdx,
+            PagedIntArray predOffsets, PagedIntArray predSources,
+            PagedLongArray nodeObjIds, PagedIntArray nodeClassIdx, PagedByteArray nodeKind,
+            Dictionary<int, GcRootRecord> nodeToRoot,
+            Dictionary<uint, ThreadRecord> threadsBySerial,
+            long heapDenominator)
+        {
+            Dictionary<long, ClassLoaderDiagnostic> map = new Dictionary<long, ClassLoaderDiagnostic>();
+            for (int i = 0; i < classList.Count; i++)
+            {
+                ClassMeta cm = classList[i];
+                long clId = cm.ClassLoaderId;
+                ClassLoaderDiagnostic cld;
+                if (!map.TryGetValue(clId, out cld))
+                {
+                    cld = new ClassLoaderDiagnostic();
+                    cld.ClassLoaderObjectId = clId;
+                    cld.ClassLoaderObjectIdHex = clId == 0 ? "0x0" : ("0x" + clId.ToString("X"));
+                    cld.ModuleName = cm.ClassLoaderName;
+                    cld.IsWarDeployment = cld.ModuleName != null && cld.ModuleName.StartsWith("deployment.", StringComparison.OrdinalIgnoreCase);
+
+                    if (clId == 0)
+                    {
+                        cld.ClassLoaderClassName = "<Bootstrap ClassLoader>";
+                    }
+                    else if (idMap != null)
+                    {
+                        int ni = idMap.Lookup(clId);
+                        cld.ClassLoaderClassName = ni > 0 ? classList[nodeClassIdx[ni]].FormattedName : "ClassLoader";
+                    }
+                    else
+                    {
+                        cld.ClassLoaderClassName = "ClassLoader";
+                    }
+                    map[clId] = cld;
+                }
+                cld.LoadedClassCount++;
+                cld.TotalInstances += cm.InstanceCount;
+                cld.TotalShallowBytes += cm.ShallowBytes;
+            }
+
+            // Count duplicates per module name (detects duplicate deployment.<app>.war ModuleClassLoaders!)
+            Dictionary<string, int> modCounts = new Dictionary<string, int>(StringComparer.OrdinalIgnoreCase);
+            foreach (ClassLoaderDiagnostic cld in map.Values)
+            {
+                if (!string.IsNullOrEmpty(cld.ModuleName) && cld.ModuleName != "Bootstrap")
+                {
+                    int c;
+                    modCounts[cld.ModuleName] = modCounts.TryGetValue(cld.ModuleName, out c) ? (c + 1) : 1;
+                }
+            }
+
+            foreach (ClassLoaderDiagnostic cld in map.Values)
+            {
+                long ret;
+                if (clRetainedMap != null && clRetainedMap.TryGetValue(cld.ClassLoaderObjectId, out ret))
+                    cld.RetainedBytes = ret;
+                else if (idMap != null && cld.ClassLoaderObjectId != 0)
+                {
+                    int ni = idMap.Lookup(cld.ClassLoaderObjectId);
+                    if (ni > 0 && idom != null && idom[ni] >= 0) cld.RetainedBytes = cld.TotalShallowBytes;
+                }
+                cld.RetainedPercent = heapDenominator > 0 ? Math.Round(100.0 * cld.RetainedBytes / heapDenominator, 2) : 0.0;
+
+                int dup;
+                if (modCounts.TryGetValue(cld.ModuleName ?? "", out dup))
+                    cld.DuplicateCountForSameModule = dup;
+                else
+                    cld.DuplicateCountForSameModule = 1;
+
+                if (cld.IsWarDeployment && cld.DuplicateCountForSameModule > 1)
+                {
+                    cld.Warning = string.Format("CRITICAL: 同一WAR [{0}] のModuleClassLoaderが {1} 個重複存在します！再デプロイ時のClassLoaderリークです。", cld.ModuleName, cld.DuplicateCountForSameModule);
+                    if (idMap != null)
+                    {
+                        int clNode = idMap.Lookup(cld.ClassLoaderObjectId);
+                        if (clNode > 0)
+                        {
+                            string rt, rd, h;
+                            cld.GcRootPath = FindShortestPathToGcRootWithKind(
+                                clNode, predOffsets, predSources, outOffsets, outTargets, outFieldIdx,
+                                nodeObjIds, nodeClassIdx, idom, classList, nodeToRoot, threadsBySerial,
+                                out rt, out rd, out h);
+                        }
+                    }
+                }
+                else if (cld.IsWarDeployment)
+                {
+                    cld.Warning = "WARデプロイメント検出 (正常に1インスタンス)";
+                }
+                else
+                {
+                    cld.Warning = "";
+                }
+
+                result.ClassLoaders.Add(cld);
+            }
+
+            result.ClassLoaders.Sort(delegate(ClassLoaderDiagnostic a, ClassLoaderDiagnostic b)
+            {
+                int cmp = b.IsWarDeployment.CompareTo(a.IsWarDeployment);
+                if (cmp != 0) return cmp;
+                cmp = b.RetainedBytes.CompareTo(a.RetainedBytes);
+                if (cmp != 0) return cmp;
+                return b.TotalShallowBytes.CompareTo(a.TotalShallowBytes);
+            });
+        }
+
+        private void BuildStaticHolderDiagnostics(
+            HprofAnalysisResult result,
+            List<ClassMeta> classList,
+            PagedObjectIdMap idMap,
+            PagedIntArray idom,
+            PagedLongArray retainedBytes,
+            PagedIntArray nodeShallow,
+            PagedIntArray nodeClassIdx,
+            long heapDenominator)
+        {
+            List<StaticHolderDiagnostic> list = new List<StaticHolderDiagnostic>(512);
+            long minRetained = Math.Max(16 * 1024L, heapDenominator / 5000L);
+
+            for (int i = 0; i < classList.Count; i++)
+            {
+                ClassMeta cm = classList[i];
+                if (cm.StaticRefFields == null || cm.StaticRefFields.Length == 0) continue;
+
+                for (int s = 0; s < cm.StaticRefFields.Length; s++)
+                {
+                    StaticFieldVal sf = cm.StaticRefFields[s];
+                    if (sf.RefId == 0) continue;
+                    int targetNode = idMap.Lookup(sf.RefId);
+                    if (targetNode <= 0 || idom[targetNode] < 0) continue;
+
+                    long ret = retainedBytes[targetNode];
+                    bool isApp = ClassClassifier.IsActionableAppLayer(cm.Layer);
+                    if (!isApp && ret < minRetained) continue;
+                    if (isApp && ret < 1024) continue;
+
+                    ClassMeta targetCls = classList[nodeClassIdx[targetNode]];
+                    StaticHolderDiagnostic sh = new StaticHolderDiagnostic();
+                    sh.OwnerClassName = cm.FormattedName;
+                    sh.Layer = cm.Layer;
+                    sh.ClassLoaderName = cm.ClassLoaderName;
+                    sh.FieldName = sf.Name;
+                    sh.TargetClassName = targetCls.FormattedName;
+                    sh.TargetObjectId = sf.RefId;
+                    sh.TargetObjectIdHex = "0x" + sf.RefId.ToString("X");
+                    sh.TargetShallowBytes = nodeShallow[targetNode];
+                    sh.TargetRetainedBytes = ret;
+                    sh.RetainedPercent = heapDenominator > 0 ? Math.Round(100.0 * ret / heapDenominator, 2) : 0.0;
+                    sh.Detail = isApp
+                        ? "WAR/APPクラスのStaticフィールド。解放条件・上限設定・キャッシュTTLを要確認。"
+                        : "フレームワーク/JDKのStatic保持。アプリからの登録解除漏れ(Listener/MBean/Cache等)を確認。";
+                    list.Add(sh);
+                }
+            }
+
+            list.Sort(delegate(StaticHolderDiagnostic a, StaticHolderDiagnostic b)
+            {
+                return b.TargetRetainedBytes.CompareTo(a.TargetRetainedBytes);
+            });
+
+            int max = Math.Max(20, _opts.TopStaticHolders);
+            for (int i = 0; i < list.Count && i < max; i++)
+            {
+                list[i].Rank = i + 1;
+                result.StaticHolders.Add(list[i]);
+            }
+        }
+
+        private void BuildCollectionDiagnostics(
+            HprofAnalysisResult result,
+            List<CollectionCandidate> candidates,
+            Dictionary<long, int> arrayLengths,
+            Dictionary<long, long[]> sampledArrayElems,
+            Dictionary<long, KeyValuePair<long, long>> sampledMapNodes,
+            PagedObjectIdMap idMap,
+            PagedIntArray idom,
+            PagedLongArray retainedBytes,
+            PagedLongArray nodeObjIds,
+            PagedIntArray nodeClassIdx,
+            PagedByteArray nodeKind,
+            PagedIntArray outOffsets, PagedIntArray outTargets, PagedUShortArray outFieldIdx,
+            PagedIntArray predOffsets, PagedIntArray predSources,
+            List<ClassMeta> classList,
+            Dictionary<int, GcRootRecord> nodeToRoot,
+            Dictionary<uint, ThreadRecord> threadsBySerial,
+            long heapDenominator)
+        {
+            List<CollectionDiagnostic> diags = new List<CollectionDiagnostic>(256);
+
+            for (int i = 0; i < candidates.Count; i++)
+            {
+                CollectionCandidate cc = candidates[i];
+                if (cc.NodeIdx <= 0 || idom[cc.NodeIdx] < 0) continue;
+
+                int cap = 0;
+                if (cc.BackingArrayId != 0) arrayLengths.TryGetValue(cc.BackingArrayId, out cap);
+                int elemCnt = cc.Size;
+                if (elemCnt < 0 && cap > 0) elemCnt = cap;
+
+                long ret = retainedBytes[cc.NodeIdx];
+                if (elemCnt < _opts.MinCollectionElements && ret < Math.Max(256 * 1024L, heapDenominator / 200L))
+                    continue;
+
+                CollectionDiagnostic cd = new CollectionDiagnostic();
+                cd.ObjectId = cc.ObjectId;
+                cd.ObjectIdHex = "0x" + cc.ObjectId.ToString("X");
+                cd.CollectionClassName = classList[cc.ClassIdx].FormattedName;
+                cd.ElementCount = elemCnt;
+                cd.BackingCapacity = cap;
+                cd.EmptySlotRatio = (cap > 0 && elemCnt >= 0 && cap >= elemCnt)
+                    ? Math.Round(100.0 * (cap - elemCnt) / cap, 1) : 0.0;
+                cd.ShallowBytes = 0;
+                cd.RetainedBytes = ret;
+                cd.RetainedPercent = heapDenominator > 0 ? Math.Round(100.0 * ret / heapDenominator, 2) : 0.0;
+
+                // Sample entry content types
+                long[] sampleIds;
+                if (cc.BackingArrayId != 0 && sampledArrayElems.TryGetValue(cc.BackingArrayId, out sampleIds) && sampleIds.Length > 0)
+                {
+                    Dictionary<string, int> contentTypes = new Dictionary<string, int>();
+                    for (int s = 0; s < sampleIds.Length; s++)
+                    {
+                        KeyValuePair<long, long> kv;
+                        if (sampledMapNodes.TryGetValue(sampleIds[s], out kv))
+                        {
+                            string kType = ResolveObjClassName(kv.Key, idMap, nodeClassIdx, classList);
+                            string vType = ResolveObjClassName(kv.Value, idMap, nodeClassIdx, classList);
+                            string pair = kType + " => " + vType;
+                            int cnt;
+                            contentTypes[pair] = contentTypes.TryGetValue(pair, out cnt) ? (cnt + 1) : 1;
+                        }
+                        else
+                        {
+                            string eType = ResolveObjClassName(sampleIds[s], idMap, nodeClassIdx, classList);
+                            int cnt;
+                            contentTypes[eType] = contentTypes.TryGetValue(eType, out cnt) ? (cnt + 1) : 1;
+                        }
+                    }
+                    cd.SampleContentTypes = FormatTopCounts(contentTypes, 2);
+                }
+                else
+                {
+                    cd.SampleContentTypes = "-";
+                }
+
+                diags.Add(cd);
+            }
+
+            diags.Sort(delegate(CollectionDiagnostic a, CollectionDiagnostic b)
+            {
+                return b.RetainedBytes.CompareTo(a.RetainedBytes);
+            });
+
+            int max = Math.Max(20, _opts.TopCollections);
+            for (int i = 0; i < diags.Count && i < max; i++)
+            {
+                CollectionDiagnostic cd = diags[i];
+                cd.Rank = i + 1;
+                int ni = idMap.Lookup(cd.ObjectId);
+                if (ni > 0)
+                {
+                    string rt, rd, holder;
+                    cd.OwnerGcRootPath = FindShortestPathToGcRootWithKind(
+                        ni, predOffsets, predSources, outOffsets, outTargets, outFieldIdx,
+                        nodeObjIds, nodeClassIdx, idom, classList, nodeToRoot, threadsBySerial,
+                        out rt, out rd, out holder);
+                    cd.OwnerClassName = holder;
+                    // Infer owner layer from holder class name
+                    int dotIdx = holder != null ? holder.LastIndexOf('.') : -1;
+                    string hCls = dotIdx > 0 ? holder.Substring(0, dotIdx) : (holder ?? "");
+                    cd.OwnerLayer = ClassClassifier.ClassifyLayer(hCls, "", _opts);
+                }
+                result.OversizedCollections.Add(cd);
+            }
+        }
+
+        private static string ResolveObjClassName(long objId, PagedObjectIdMap idMap, PagedIntArray nodeClassIdx, List<ClassMeta> classList)
+        {
+            if (objId == 0) return "null";
+            int ni = idMap.Lookup(objId);
+            if (ni <= 0) return "Object";
+            return ShortClassName(classList[nodeClassIdx[ni]].FormattedName);
+        }
+
+        private static string ShortClassName(string fullName)
+        {
+            if (string.IsNullOrEmpty(fullName)) return "?";
+            int idx = fullName.LastIndexOf('.');
+            return (idx >= 0 && idx < fullName.Length - 1) ? fullName.Substring(idx + 1) : fullName;
+        }
+
+        private void BuildThreadLocalDiagnostics(
+            HprofAnalysisResult result,
+            Dictionary<long, ThreadRecord> threadsByObjId,
+            Dictionary<long, long> threadLocalMapToTableId,
+            Dictionary<long, long[]> tlTableElements,
+            Dictionary<long, KeyValuePair<long, long>> tlEntryKeyVal,
+            PagedObjectIdMap idMap,
+            PagedLongArray retainedBytes,
+            PagedIntArray nodeShallow,
+            PagedIntArray nodeClassIdx,
+            List<ClassMeta> classList)
+        {
+            List<ThreadLocalDiagnostic> list = new List<ThreadLocalDiagnostic>();
+
+            foreach (ThreadRecord tr in threadsByObjId.Values)
+            {
+                if (tr.ThreadLocalsId == 0) continue;
+                long tblId;
+                if (!threadLocalMapToTableId.TryGetValue(tr.ThreadLocalsId, out tblId)) continue;
+                long[] entryIds;
+                if (!tlTableElements.TryGetValue(tblId, out entryIds) || entryIds == null) continue;
+
+                string tName = tr.ResolvedName ?? "";
+                bool isWorker = tName.StartsWith("default task-", StringComparison.OrdinalIgnoreCase) ||
+                                tName.StartsWith("XNIO-", StringComparison.OrdinalIgnoreCase) ||
+                                tName.Contains("ManagedExecutor") ||
+                                tName.Contains("EJB default") ||
+                                tName.Contains("Worker") ||
+                                tName.Contains("pool-");
+
+                for (int i = 0; i < entryIds.Length; i++)
+                {
+                    long eid = entryIds[i];
+                    if (eid == 0) continue;
+                    KeyValuePair<long, long> kv;
+                    if (!tlEntryKeyVal.TryGetValue(eid, out kv)) continue;
+
+                    long keyId = kv.Key;
+                    long valId = kv.Value;
+                    if (valId == 0) continue;
+
+                    string keyCls = "<GC'd ThreadLocal (Stale Entry!)>";
+                    string keyLayer = "JDK";
+                    if (keyId != 0 && idMap != null)
+                    {
+                        int kn = idMap.Lookup(keyId);
+                        if (kn > 0)
+                        {
+                            keyCls = classList[nodeClassIdx[kn]].FormattedName;
+                            keyLayer = classList[nodeClassIdx[kn]].Layer;
+                        }
+                    }
+
+                    string valCls = "Object";
+                    string valLayer = "JDK";
+                    long valShallow = 0;
+                    long valRetained = 0;
+                    if (idMap != null)
+                    {
+                        int vn = idMap.Lookup(valId);
+                        if (vn > 0)
+                        {
+                            ClassMeta vcm = classList[nodeClassIdx[vn]];
+                            valCls = vcm.FormattedName;
+                            valLayer = vcm.Layer;
+                            valShallow = nodeShallow[vn];
+                            valRetained = retainedBytes != null ? retainedBytes[vn] : valShallow;
+                        }
+                    }
+
+                    bool isStale = (keyId == 0);
+                    bool isAppRelated = ClassClassifier.IsActionableAppLayer(valLayer) || ClassClassifier.IsActionableAppLayer(keyLayer);
+                    bool isHeavy = valRetained >= 64 * 1024L;
+
+                    // Report all WAR/APP ThreadLocals, stale entries with non-trivial values, or heavy entries
+                    if (!isAppRelated && !isHeavy && !(isStale && valRetained >= 4096)) continue;
+
+                    ThreadLocalDiagnostic tld = new ThreadLocalDiagnostic();
+                    tld.ThreadName = tName;
+                    tld.IsUndertowOrWorkerThread = isWorker;
+                    tld.ThreadTopFrame = tr.TopFrame ?? "";
+                    tld.ThreadLocalKeyClass = keyCls;
+                    tld.ValueClassName = valCls;
+                    tld.ValueLayer = valLayer;
+                    tld.ValueShallowBytes = valShallow;
+                    tld.ValueRetainedBytes = valRetained;
+
+                    if (isWorker && (isAppRelated || isStale || valRetained >= 1024 * 1024L))
+                    {
+                        tld.RiskLevel = "CRITICAL";
+                        tld.Note = isStale
+                            ? "プールスレッド上にキーがGC済みのStale ThreadLocalエントリが残存。remove()漏れによるメモリ/ClassLoaderリーク。"
+                            : "JBoss Undertow/ワーカースレッド上にWAR関連ThreadLocal値が残存。リクエスト終了時のfinallyでThreadLocal.remove()を徹底してください。";
+                    }
+                    else if (isAppRelated || valRetained >= 256 * 1024L)
+                    {
+                        tld.RiskLevel = "HIGH";
+                        tld.Note = "ThreadLocalにアプリオブジェクトまたは大容量データが保持されています。ライフサイクルとremove()呼び出しを確認してください。";
+                    }
+                    else
+                    {
+                        tld.RiskLevel = "MEDIUM";
+                        tld.Note = "ThreadLocalエントリを検出。スレッド再利用時に肥大化しないか確認してください。";
+                    }
+                    list.Add(tld);
+                }
+            }
+
+            list.Sort(delegate(ThreadLocalDiagnostic a, ThreadLocalDiagnostic b)
+            {
+                int cmp = b.ValueRetainedBytes.CompareTo(a.ValueRetainedBytes);
+                if (cmp != 0) return cmp;
+                return b.IsUndertowOrWorkerThread.CompareTo(a.IsUndertowOrWorkerThread);
+            });
+
+            int max = Math.Min(list.Count, 200);
+            for (int i = 0; i < max; i++) result.ThreadLocals.Add(list[i]);
+        }
+
+        private void PopulateClassSampleGcRoots(
+            HprofAnalysisResult result,
+            int nodeCount,
+            PagedIntArray idom,
+            PagedLongArray retainedBytes,
+            PagedLongArray nodeObjIds,
+            PagedIntArray nodeClassIdx,
+            PagedByteArray nodeKind,
+            PagedIntArray outOffsets, PagedIntArray outTargets, PagedUShortArray outFieldIdx,
+            PagedIntArray predOffsets, PagedIntArray predSources,
+            List<ClassMeta> classList,
+            Dictionary<int, GcRootRecord> nodeToRoot,
+            Dictionary<uint, ThreadRecord> threadsBySerial)
+        {
+            // Find the single heaviest reachable instance for the top 150 classes by Retained or Shallow size
+            List<ClassMeta> sorted = new List<ClassMeta>(classList);
+            sorted.Sort(delegate(ClassMeta a, ClassMeta b)
+            {
+                long va = Math.Max(a.RetainedBytes, a.ShallowBytes);
+                long vb = Math.Max(b.RetainedBytes, b.ShallowBytes);
+                return vb.CompareTo(va);
+            });
+
+            HashSet<int> targetClassSet = new HashSet<int>();
+            int maxClasses = Math.Min(sorted.Count, 150);
+            for (int i = 0; i < maxClasses; i++) targetClassSet.Add(sorted[i].Index);
+            // Also include all WAR/APP classes with >10KB shallow
+            for (int i = 0; i < classList.Count; i++)
+            {
+                if (ClassClassifier.IsActionableAppLayer(classList[i].Layer) && classList[i].ShallowBytes >= 10240)
+                    targetClassSet.Add(i);
+            }
+
+            Dictionary<int, int> bestNodePerClass = new Dictionary<int, int>(targetClassSet.Count);
+            Dictionary<int, long> bestSizePerClass = new Dictionary<int, long>(targetClassSet.Count);
+
+            for (int v = 1; v <= nodeCount; v++)
+            {
+                if (idom[v] < 0) continue;
+                int ci = nodeClassIdx[v];
+                if (!targetClassSet.Contains(ci)) continue;
+                if (nodeKind[v] == NODE_KIND_CLASS) continue;
+
+                long sz = retainedBytes[v];
+                long curBest;
+                if (!bestSizePerClass.TryGetValue(ci, out curBest) || sz > curBest)
+                {
+                    bestSizePerClass[ci] = sz;
+                    bestNodePerClass[ci] = v;
+                }
+            }
+
+            foreach (KeyValuePair<int, int> kv in bestNodePerClass)
+            {
+                string clsName = classList[kv.Key].FormattedName;
+                string rt, rd, holder;
+                string path = FindShortestPathToGcRootWithKind(
+                    kv.Value, predOffsets, predSources, outOffsets, outTargets, outFieldIdx,
+                    nodeObjIds, nodeClassIdx, idom, classList, nodeToRoot, threadsBySerial,
+                    out rt, out rd, out holder);
+                result.ClassSampleGcRootPaths[clsName] = path;
+                result.ClassSampleHolders[clsName] = holder;
+            }
+        }
+
+        private void BuildStreamingDiagnostics(
+            HprofAnalysisResult result,
+            List<ClassMeta> classList,
+            Dictionary<long, string> classLoaderNames,
+            List<CollectionCandidate> candidates,
+            Dictionary<long, int> arrayLengths,
+            Dictionary<long, ThreadRecord> threadsByObjId,
+            Dictionary<long, long> threadLocalMapToTableId,
+            Dictionary<long, long[]> tlTableElements,
+            Dictionary<long, KeyValuePair<long, long>> tlEntryKeyVal)
+        {
+            BuildClassLoaderDiagnostics(result, classList, classLoaderNames, null, null, null, null, null, null, null, null, null, null, null, null, null, result.TotalShallowBytes);
+
+            // Top collections by element count
+            candidates.Sort(delegate(CollectionCandidate a, CollectionCandidate b) { return b.Size.CompareTo(a.Size); });
+            int maxC = Math.Min(candidates.Count, _opts.TopCollections);
+            for (int i = 0; i < maxC; i++)
+            {
+                CollectionCandidate cc = candidates[i];
+                int cap = 0;
+                if (cc.BackingArrayId != 0) arrayLengths.TryGetValue(cc.BackingArrayId, out cap);
+                result.OversizedCollections.Add(new CollectionDiagnostic
+                {
+                    Rank = i + 1,
+                    ObjectId = cc.ObjectId,
+                    ObjectIdHex = "0x" + cc.ObjectId.ToString("X"),
+                    CollectionClassName = classList[cc.ClassIdx].FormattedName,
+                    ElementCount = cc.Size,
+                    BackingCapacity = cap,
+                    EmptySlotRatio = (cap > 0 && cc.Size >= 0 && cap >= cc.Size) ? Math.Round(100.0 * (cap - cc.Size) / cap, 1) : 0.0,
+                    OwnerClassName = "(Streaming Mode)",
+                    OwnerLayer = "N/A",
+                    OwnerGcRootPath = "(Full graph skipped in Streaming Mode)",
+                    SampleContentTypes = "-"
+                });
+            }
+
+            // Static fields on WAR/APP classes
+            int rank = 0;
+            for (int i = 0; i < classList.Count && rank < _opts.TopStaticHolders; i++)
+            {
+                ClassMeta cm = classList[i];
+                if (!ClassClassifier.IsActionableAppLayer(cm.Layer)) continue;
+                for (int s = 0; s < cm.StaticRefFields.Length && rank < _opts.TopStaticHolders; s++)
+                {
+                    rank++;
+                    result.StaticHolders.Add(new StaticHolderDiagnostic
+                    {
+                        Rank = rank,
+                        OwnerClassName = cm.FormattedName,
+                        Layer = cm.Layer,
+                        ClassLoaderName = cm.ClassLoaderName,
+                        FieldName = cm.StaticRefFields[s].Name,
+                        TargetClassName = "(Streaming Mode)",
+                        TargetObjectId = cm.StaticRefFields[s].RefId,
+                        TargetObjectIdHex = "0x" + cm.StaticRefFields[s].RefId.ToString("X"),
+                        Detail = "WAR/APPクラスの非null Static参照フィールド"
+                    });
+                }
+            }
+        }
+
+        private void BuildClassAndLayerSummaries(HprofAnalysisResult result, List<ClassMeta> classList, long totalShallow)
+        {
+            Dictionary<string, LayerSummary> layerMap = new Dictionary<string, LayerSummary>(StringComparer.Ordinal);
+            Dictionary<string, PackageSummary> pkgMap = new Dictionary<string, PackageSummary>(StringComparer.Ordinal);
+
+            for (int i = 0; i < classList.Count; i++)
+            {
+                ClassMeta cm = classList[i];
+                if (cm.InstanceCount == 0 && cm.ShallowBytes == 0 && cm.RetainedBytes == 0) continue;
+
+                string pkg = ClassClassifier.ExtractPackagePrefix(cm.FormattedName, 3);
+                HprofClassStat st = new HprofClassStat
+                {
+                    ClassObjectId = cm.ClassObjectId,
+                    RawName = cm.RawName,
+                    ClassName = cm.FormattedName,
+                    PackagePrefix = pkg,
+                    Layer = cm.Layer,
+                    ClassLoaderId = cm.ClassLoaderId,
+                    ClassLoaderName = cm.ClassLoaderName,
+                    InstanceCount = cm.InstanceCount,
+                    ShallowBytes = cm.ShallowBytes,
+                    RetainedBytes = cm.RetainedBytes
+                };
+                result.ClassStats.Add(st);
+
+                LayerSummary ls;
+                if (!layerMap.TryGetValue(cm.Layer, out ls))
+                {
+                    ls = new LayerSummary { Layer = cm.Layer };
+                    layerMap[cm.Layer] = ls;
+                }
+                ls.ClassCount++;
+                ls.InstanceCount += cm.InstanceCount;
+                ls.ShallowBytes += cm.ShallowBytes;
+                ls.RetainedBytes += cm.RetainedBytes;
+
+                string pkgKey = cm.Layer + "|" + pkg;
+                PackageSummary ps;
+                if (!pkgMap.TryGetValue(pkgKey, out ps))
+                {
+                    ps = new PackageSummary { PackagePrefix = pkg, Layer = cm.Layer };
+                    pkgMap[pkgKey] = ps;
+                }
+                ps.ClassCount++;
+                ps.InstanceCount += cm.InstanceCount;
+                ps.ShallowBytes += cm.ShallowBytes;
+                ps.RetainedBytes += cm.RetainedBytes;
+            }
+
+            result.ClassStats.Sort(delegate(HprofClassStat a, HprofClassStat b)
+            {
+                int c = b.ShallowBytes.CompareTo(a.ShallowBytes);
+                return c != 0 ? c : b.RetainedBytes.CompareTo(a.RetainedBytes);
+            });
+
+            foreach (LayerSummary ls in layerMap.Values)
+            {
+                ls.ShallowPercent = totalShallow > 0 ? Math.Round(100.0 * ls.ShallowBytes / totalShallow, 2) : 0.0;
+                result.LayerSummaries.Add(ls);
+            }
+            result.LayerSummaries.Sort(delegate(LayerSummary a, LayerSummary b) { return b.ShallowBytes.CompareTo(a.ShallowBytes); });
+
+            List<PackageSummary> pkgs = new List<PackageSummary>(pkgMap.Values);
+            foreach (PackageSummary ps in pkgs)
+                ps.ShallowPercent = totalShallow > 0 ? Math.Round(100.0 * ps.ShallowBytes / totalShallow, 2) : 0.0;
+            pkgs.Sort(delegate(PackageSummary a, PackageSummary b)
+            {
+                int c = b.ShallowBytes.CompareTo(a.ShallowBytes);
+                return c != 0 ? c : b.RetainedBytes.CompareTo(a.RetainedBytes);
+            });
+            int maxPkg = Math.Min(pkgs.Count, 150);
+            for (int i = 0; i < maxPkg; i++) result.PackageSummaries.Add(pkgs[i]);
+        }
+
+        private void BuildJBossResourceDiagnostics(HprofAnalysisResult result, List<ClassMeta> classList, long directBufferCap)
+        {
+            // Duplicate WAR ClassLoader check
+            for (int i = 0; i < result.ClassLoaders.Count; i++)
+            {
+                ClassLoaderDiagnostic cld = result.ClassLoaders[i];
+                if (cld.IsWarDeployment && cld.DuplicateCountForSameModule > 1)
+                {
+                    result.JBossDiagnostics.Add(new JBossResourceDiagnostic
+                    {
+                        Category = "CLASSLOADER_LEAK",
+                        ClassName = cld.ModuleName,
+                        InstanceCount = cld.DuplicateCountForSameModule,
+                        ShallowBytes = cld.TotalShallowBytes,
+                        RetainedBytes = cld.RetainedBytes,
+                        RiskLevel = "CRITICAL",
+                        Detail = string.Format("同一WAR ({0}) の ModuleClassLoader が {1} 個存在します。", cld.ModuleName, cld.DuplicateCountForSameModule),
+                        Remediation = "再デプロイ時のJDBCドライバ登録・ThreadLocal・Logger・MBean・Timerスレッド未停止を確認してください。"
+                    });
+                    break;
+                }
+            }
+
+            // Scan classes for JBoss EAP 8.1 / Undertow / Weld CDI / Hibernate / JDBC / Native Off-Heap risk patterns
+            for (int i = 0; i < classList.Count; i++)
+            {
+                ClassMeta cm = classList[i];
+                if (cm.InstanceCount == 0) continue;
+                string n = cm.FormattedName;
+
+                // 1. Undertow HTTP Sessions
+                if (n.Contains("InMemorySessionManager$SessionImpl") || n.Contains("HttpSessionImpl") || n.Contains("org.wildfly.clustering.web.infinispan.session"))
+                {
+                    string risk = (cm.RetainedBytes >= 50L * 1024 * 1024 || cm.InstanceCount >= 5000) ? "HIGH"
+                                : (cm.RetainedBytes >= 10L * 1024 * 1024 || cm.InstanceCount >= 1000) ? "MEDIUM" : "INFO";
+                    result.JBossDiagnostics.Add(new JBossResourceDiagnostic
+                    {
+                        Category = "HTTP_SESSION",
+                        ClassName = n,
+                        InstanceCount = cm.InstanceCount,
+                        ShallowBytes = cm.ShallowBytes,
+                        RetainedBytes = cm.RetainedBytes,
+                        RiskLevel = risk,
+                        Detail = string.Format("Undertow HTTPセッション {0:N0} 件（Retained {1:N2} MB）", cm.InstanceCount, cm.RetainedBytes / (1024.0 * 1024.0)),
+                        Remediation = "session-timeout設定、不要なセッション属性削除、session.invalidate()漏れ、ステートレス化を確認してください。"
+                    });
+                }
+                // 2. Weld CDI contexts / beans
+                else if (n.StartsWith("org.jboss.weld.contexts.") && (n.Contains("ContextualInstance") || n.Contains("ApplicationContext") || n.Contains("SessionContext") || n.Contains("ConversationContext")))
+                {
+                    if (cm.RetainedBytes >= 5L * 1024 * 1024 || cm.InstanceCount >= 5000)
+                    {
+                        result.JBossDiagnostics.Add(new JBossResourceDiagnostic
+                        {
+                            Category = "WELD_CDI",
+                            ClassName = n,
+                            InstanceCount = cm.InstanceCount,
+                            ShallowBytes = cm.ShallowBytes,
+                            RetainedBytes = cm.RetainedBytes,
+                            RiskLevel = cm.RetainedBytes >= 50L * 1024 * 1024 ? "HIGH" : "MEDIUM",
+                            Detail = string.Format("Weld CDIスコープ管理オブジェクト {0:N0} 件（Retained {1:N2} MB）", cm.InstanceCount, cm.RetainedBytes / (1024.0 * 1024.0)),
+                            Remediation = "@ApplicationScoped/@SessionScoped/@ConversationScoped Bean内のコレクション蓄積や@Dependentリークを確認してください。"
+                        });
+                    }
+                }
+                // 3. Hibernate / JPA PersistenceContext / Session
+                else if (n == "org.hibernate.internal.SessionImpl" || n == "org.hibernate.engine.internal.StatefulPersistenceContext" || n.Contains("EntityManagerImpl") || n.Contains("TransactionScopedEntityManager"))
+                {
+                    if (cm.InstanceCount >= 50 || cm.RetainedBytes >= 10L * 1024 * 1024)
+                    {
+                        result.JBossDiagnostics.Add(new JBossResourceDiagnostic
+                        {
+                            Category = "HIBERNATE_JPA",
+                            ClassName = n,
+                            InstanceCount = cm.InstanceCount,
+                            ShallowBytes = cm.ShallowBytes,
+                            RetainedBytes = cm.RetainedBytes,
+                            RiskLevel = (cm.RetainedBytes >= 50L * 1024 * 1024 || cm.InstanceCount >= 500) ? "HIGH" : "MEDIUM",
+                            Detail = string.Format("JPA/Hibernate永続化コンテキスト {0:N0} 件（Retained {1:N2} MB）", cm.InstanceCount, cm.RetainedBytes / (1024.0 * 1024.0)),
+                            Remediation = "バッチ処理中のEntityManager.flush()/clear()不足、未クローズのEntityManager、長時間トランザクションを確認してください。"
+                        });
+                    }
+                }
+                // 4. JDBC / IronJacamar Connection & Statement Pools
+                else if (n.StartsWith("org.jboss.jca.adapters.jdbc.Wrapped") || n.Contains("PreparedStatement") || n.Contains("ResultSet"))
+                {
+                    if (cm.InstanceCount >= 200 || cm.RetainedBytes >= 10L * 1024 * 1024)
+                    {
+                        result.JBossDiagnostics.Add(new JBossResourceDiagnostic
+                        {
+                            Category = "JDBC_POOL",
+                            ClassName = n,
+                            InstanceCount = cm.InstanceCount,
+                            ShallowBytes = cm.ShallowBytes,
+                            RetainedBytes = cm.RetainedBytes,
+                            RiskLevel = cm.InstanceCount >= 1000 ? "HIGH" : "MEDIUM",
+                            Detail = string.Format("JDBC/JCAリソース {0:N0} 件残存（Retained {1:N2} MB）", cm.InstanceCount, cm.RetainedBytes / (1024.0 * 1024.0)),
+                            Remediation = "try-with-resourcesによるConnection/PreparedStatement/ResultSetのクローズ漏れ、IronJacamarプール設定を確認してください。"
+                        });
+                    }
+                }
+                // 5. Off-Heap / Native / ECS Container OOMKill Risk
+                else if (n == "java.nio.DirectByteBuffer" || n == "java.util.zip.Inflater" || n == "java.util.zip.Deflater" || n == "java.util.zip.ZipFile" || n == "java.io.FileInputStream" || n == "java.net.Socket")
+                {
+                    long extra = (n == "java.nio.DirectByteBuffer") ? directBufferCap : 0;
+                    bool flag = (n == "java.nio.DirectByteBuffer" && (extra >= 32L * 1024 * 1024 || cm.InstanceCount >= 500)) ||
+                                (cm.InstanceCount >= 500);
+                    if (flag)
+                    {
+                        result.JBossDiagnostics.Add(new JBossResourceDiagnostic
+                        {
+                            Category = "OFFHEAP_NATIVE",
+                            ClassName = n,
+                            InstanceCount = cm.InstanceCount,
+                            ShallowBytes = cm.ShallowBytes,
+                            RetainedBytes = cm.RetainedBytes,
+                            ExtraMetricBytes = extra,
+                            RiskLevel = (extra >= 128L * 1024 * 1024 || cm.InstanceCount >= 2000) ? "HIGH" : "MEDIUM",
+                            Detail = extra > 0
+                                ? string.Format("DirectByteBuffer {0:N0} 件 / オフヒープ確保量 {1:N2} MB（ECSコンテナOOMKillリスク）", cm.InstanceCount, extra / (1024.0 * 1024.0))
+                                : string.Format("ネイティブリソース保持クラス {0:N0} 件（ECSコンテナOOMKill/FD枯渇リスク）", cm.InstanceCount),
+                            Remediation = "Stream/Zip/Inflater/Deflaterのclose()漏れ、-XX:MaxDirectMemorySize設定、ECSタスクメモリ上限余裕度を確認してください。"
+                        });
+                    }
+                }
+            }
+
+            result.JBossDiagnostics.Sort(delegate(JBossResourceDiagnostic a, JBossResourceDiagnostic b)
+            {
+                int ra = RiskOrder(a.RiskLevel);
+                int rb = RiskOrder(b.RiskLevel);
+                if (ra != rb) return ra.CompareTo(rb);
+                return b.RetainedBytes.CompareTo(a.RetainedBytes);
+            });
+        }
+
+        private static int RiskOrder(string risk)
+        {
+            if (risk == "CRITICAL") return 0;
+            if (risk == "HIGH") return 1;
+            if (risk == "MEDIUM") return 2;
+            return 3;
+        }
+
+        private static string FormatTopCounts(Dictionary<string, int> counts, int maxItems)
+        {
+            if (counts == null || counts.Count == 0) return "-";
+            List<KeyValuePair<string, int>> list = new List<KeyValuePair<string, int>>(counts);
+            list.Sort(delegate(KeyValuePair<string, int> a, KeyValuePair<string, int> b) { return b.Value.CompareTo(a.Value); });
+            StringBuilder sb = new StringBuilder();
+            int n = Math.Min(list.Count, maxItems);
+            for (int i = 0; i < n; i++)
+            {
+                if (i > 0) sb.Append(", ");
+                sb.Append(ShortClassName(list[i].Key)).Append(" x").Append(list[i].Value);
+            }
+            return sb.ToString();
+        }
+    }
+}

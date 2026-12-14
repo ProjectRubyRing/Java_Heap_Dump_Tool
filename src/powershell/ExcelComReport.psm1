@@ -1,0 +1,1224 @@
+﻿#Requires -Version 5.1
+Set-StrictMode -Version Latest
+
+<#
+.SYNOPSIS
+    Windows 11 / PowerShell 5.1 向け Microsoft Excel COM オートメーションによる
+    9シート構成ヒープダンプ分析レポート出力モジュール。
+
+.NOTES
+    - 2次元配列 (object[,]) 一括書き込みによる高速出力
+    - Excel COM カラーは BGR (R + G*256 + B*65536) へ自動変換
+    - 関数名・書式はロケール非依存の英語指定 (Formula / NumberFormat) を使用
+    - try / finally で全 COM 参照を FinalReleaseComObject + GC 解放し EXCEL.EXE 残留を防止
+#>
+
+# Excel COM 定数 (PIA 未ロード環境でも PowerShell 5.1 で確実に動作させるため明示定義)
+$script:XL_OPENXML_WORKBOOK      = 51
+$script:XL_CALC_MANUAL           = -4135
+$script:XL_CALC_AUTOMATIC        = -4105
+$script:XL_HALIGN_LEFT           = -4131
+$script:XL_HALIGN_CENTER         = -4108
+$script:XL_HALIGN_RIGHT          = -4152
+$script:XL_VALIGN_CENTER         = -4108
+$script:XL_CONTINUOUS            = 1
+$script:XL_THIN                  = 2
+$script:XL_MEDIUM                = -4138
+$script:XL_LANDSCAPE             = 2
+$script:XL_LINE_MARKERS          = 65
+$script:XL_BAR_CLUSTERED         = 57
+$script:XL_LEGEND_BOTTOM         = -4107
+$script:XL_CELL_VALUE            = 1
+$script:XL_EQUAL                 = 3
+$script:XL_MB                    = 1048576.0
+
+function ConvertTo-ExcelBgrColor {
+    param([Parameter(Mandatory = $true)][string]$Hex)
+    $clean = $Hex.TrimStart('#')
+    if ($clean.Length -eq 8) { $clean = $clean.Substring(2) }
+    $r = [Convert]::ToInt32($clean.Substring(0, 2), 16)
+    $g = [Convert]::ToInt32($clean.Substring(2, 2), 16)
+    $b = [Convert]::ToInt32($clean.Substring(4, 2), 16)
+    return ($r + ($g * 256) + ($b * 65536))
+}
+
+function ConvertTo-MbValue {
+    param([long]$Bytes)
+    return [Math]::Round(([double]$Bytes / $script:XL_MB), 2)
+}
+
+function Protect-ExcelCellText {
+    param([object]$Value)
+    if ($null -eq $Value) { return "" }
+    $s = [string]$Value
+    if ($s.Length -gt 32000) {
+        $s = $s.Substring(0, 32000) + "..."
+    }
+    # 先頭が数式記号の文字列が意図せず数式評価されるのを防ぐ (明示的Formula以外)
+    if ($s.StartsWith("=") -or $s.StartsWith("@")) {
+        $s = "'" + $s
+    }
+    return $s
+}
+
+function Release-ComObjectSafe {
+    param([object]$ComObj)
+    if ($null -ne $ComObj) {
+        try {
+            if ([System.Runtime.InteropServices.Marshal]::IsComObject($ComObj)) {
+                [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($ComObj)
+            }
+        }
+        catch {
+            # Ignore cleanup errors
+        }
+    }
+}
+
+function Set-ExcelBanner {
+    param(
+        [object]$Sheet,
+        [string]$Title,
+        [string]$Subtitle,
+        [int]$SpanCols,
+        [string]$FontName
+    )
+    $navyBg  = ConvertTo-ExcelBgrColor '#1F4E79'
+    $whiteFg = ConvertTo-ExcelBgrColor '#FFFFFF'
+    $subFg   = ConvertTo-ExcelBgrColor '#D9E1F2'
+
+    $r1 = $Sheet.Range($Sheet.Cells.Item(1, 1), $Sheet.Cells.Item(1, $SpanCols))
+    $r1.Merge()
+    $r1.Value2 = $Title
+    $r1.Interior.Color = $navyBg
+    $r1.Font.Name = $FontName
+    $r1.Font.Size = 15
+    $r1.Font.Bold = $true
+    $r1.Font.Color = $whiteFg
+    $r1.HorizontalAlignment = $script:XL_HALIGN_LEFT
+    $r1.VerticalAlignment = $script:XL_VALIGN_CENTER
+    $Sheet.Rows.Item(1).RowHeight = 28
+
+    $r2 = $Sheet.Range($Sheet.Cells.Item(2, 1), $Sheet.Cells.Item(2, $SpanCols))
+    $r2.Merge()
+    $r2.Value2 = $Subtitle
+    $r2.Interior.Color = $navyBg
+    $r2.Font.Name = $FontName
+    $r2.Font.Size = 9.5
+    $r2.Font.Color = $subFg
+    $r2.HorizontalAlignment = $script:XL_HALIGN_LEFT
+    $r2.VerticalAlignment = $script:XL_VALIGN_CENTER
+    $Sheet.Rows.Item(2).RowHeight = 19
+
+    Release-ComObjectSafe $r1
+    Release-ComObjectSafe $r2
+}
+
+function Set-ExcelSectionBar {
+    param(
+        [object]$Sheet,
+        [int]$Row,
+        [string]$Title,
+        [int]$SpanCols,
+        [string]$FontName
+    )
+    $rng = $Sheet.Range($Sheet.Cells.Item($Row, 1), $Sheet.Cells.Item($Row, $SpanCols))
+    $rng.Merge()
+    $rng.Value2 = $Title
+    $rng.Interior.Color = ConvertTo-ExcelBgrColor '#D9E1F2'
+    $rng.Font.Name = $FontName
+    $rng.Font.Size = 11
+    $rng.Font.Bold = $true
+    $rng.Font.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+    $rng.HorizontalAlignment = $script:XL_HALIGN_LEFT
+    $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
+    $rng.Borders.LineStyle = $script:XL_CONTINUOUS
+    $rng.Borders.Weight = $script:XL_THIN
+    $rng.Borders.Color = ConvertTo-ExcelBgrColor '#B4C6E7'
+    $Sheet.Rows.Item($Row).RowHeight = 22
+    Release-ComObjectSafe $rng
+}
+
+function Set-ExcelTableHeader {
+    param(
+        [object]$Sheet,
+        [int]$Row,
+        [string[]]$Headers,
+        [string]$FontName,
+        [double]$RowHeight = 26
+    )
+    $cols = $Headers.Length
+    $matrix = New-Object 'object[,]' 1, $cols
+    for ($c = 0; $c -lt $cols; $c++) {
+        $matrix[0, $c] = $Headers[$c]
+    }
+    $rng = $Sheet.Range($Sheet.Cells.Item($Row, 1), $Sheet.Cells.Item($Row, $cols))
+    $rng.Value2 = $matrix
+    $rng.Interior.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+    $rng.Font.Name = $FontName
+    $rng.Font.Size = 9.5
+    $rng.Font.Bold = $true
+    $rng.Font.Color = ConvertTo-ExcelBgrColor '#FFFFFF'
+    $rng.HorizontalAlignment = $script:XL_HALIGN_CENTER
+    $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
+    $rng.WrapText = $true
+    $rng.Borders.LineStyle = $script:XL_CONTINUOUS
+    $rng.Borders.Weight = $script:XL_THIN
+    $rng.Borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+    $Sheet.Rows.Item($Row).RowHeight = $RowHeight
+    Release-ComObjectSafe $rng
+}
+
+function Write-ExcelBulkMatrix {
+    param(
+        [object]$Sheet,
+        [int]$StartRow,
+        [int]$StartCol,
+        [object[,]]$Matrix,
+        [string]$FontName
+    )
+    $rows = $Matrix.GetLength(0)
+    $cols = $Matrix.GetLength(1)
+    if ($rows -le 0 -or $cols -le 0) { return $null }
+
+    $rng = $Sheet.Range(
+        $Sheet.Cells.Item($StartRow, $StartCol),
+        $Sheet.Cells.Item($StartRow + $rows - 1, $StartCol + $cols - 1)
+    )
+    $rng.Value2 = $Matrix
+    $rng.Font.Name = $FontName
+    $rng.Font.Size = 9.5
+    $rng.Font.Color = ConvertTo-ExcelBgrColor '#1F2937'
+    $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
+    $rng.Borders.LineStyle = $script:XL_CONTINUOUS
+    $rng.Borders.Weight = $script:XL_THIN
+    $rng.Borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+    return $rng
+}
+
+function Add-ExcelRiskConditionalFormatting {
+    param(
+        [object]$Sheet,
+        [int]$Col,
+        [int]$StartRow,
+        [int]$EndRow
+    )
+    if ($EndRow -lt $StartRow) { return }
+    $rng = $Sheet.Range($Sheet.Cells.Item($StartRow, $Col), $Sheet.Cells.Item($EndRow, $Col))
+    $rng.HorizontalAlignment = $script:XL_HALIGN_CENTER
+
+    $rules = @(
+        @{ Text = '="CRITICAL"'; Bg = '#FFC7CE'; Fg = '#9C0006' },
+        @{ Text = '="HIGH"';     Bg = '#FFEB9C'; Fg = '#9C6500' },
+        @{ Text = '="MEDIUM"';   Bg = '#FFF2CC'; Fg = '#7F6000' },
+        @{ Text = '="LOW"';      Bg = '#C6EFCE'; Fg = '#006100' }
+    )
+    foreach ($rule in $rules) {
+        $fc = $rng.FormatConditions.Add($script:XL_CELL_VALUE, $script:XL_EQUAL, $rule.Text)
+        $fc.Interior.Color = ConvertTo-ExcelBgrColor $rule.Bg
+        $fc.Font.Color = ConvertTo-ExcelBgrColor $rule.Fg
+        $fc.Font.Bold = $true
+        Release-ComObjectSafe $fc
+    }
+    Release-ComObjectSafe $rng
+}
+
+function Add-ExcelDataBarSafe {
+    param(
+        [object]$Sheet,
+        [int]$Col,
+        [int]$StartRow,
+        [int]$EndRow,
+        [string]$BarHexColor
+    )
+    if ($EndRow -le $StartRow) { return }
+    $rng = $null
+    $db = $null
+    try {
+        $rng = $Sheet.Range($Sheet.Cells.Item($StartRow, $Col), $Sheet.Cells.Item($EndRow, $Col))
+        $db = $rng.FormatConditions.AddDatabar()
+        $db.BarColor.Color = ConvertTo-ExcelBgrColor $BarHexColor
+    }
+    catch {
+        # Some older Office configurations restrict AddDatabar; ignore gracefully
+    }
+    finally {
+        Release-ComObjectSafe $db
+        Release-ComObjectSafe $rng
+    }
+}
+
+function Set-ExcelColumnWidths {
+    param([object]$Sheet, [double[]]$Widths)
+    for ($c = 0; $c -lt $Widths.Length; $c++) {
+        $Sheet.Columns.Item($c + 1).ColumnWidth = $Widths[$c]
+    }
+}
+
+function Set-ExcelZebraShading {
+    param([object]$Sheet, [int]$StartRow, [int]$EndRow, [int]$LastCol)
+    if ($EndRow -lt $StartRow) { return }
+    $zebraColor = ConvertTo-ExcelBgrColor '#F5F7FA'
+    # 行数が多い場合は条件付き書式 (=MOD(ROW(),2)=0) で一括ストライプ適用 (高速!)
+    $rng = $Sheet.Range($Sheet.Cells.Item($StartRow, 1), $Sheet.Cells.Item($EndRow, $LastCol))
+    $fc = $null
+    try {
+        $fc = $rng.FormatConditions.Add(2, [System.Reflection.Missing]::Value, '=MOD(ROW(),2)=0') # xlExpression = 2
+        $fc.Interior.Color = $zebraColor
+    }
+    catch {
+        # Fallback: direct row fill for small tables
+        if (($EndRow - $StartRow) -le 200) {
+            for ($r = $StartRow + 1; $r -le $EndRow; $r += 2) {
+                $rr = $Sheet.Range($Sheet.Cells.Item($r, 1), $Sheet.Cells.Item($r, $LastCol))
+                $rr.Interior.Color = $zebraColor
+                Release-ComObjectSafe $rr
+            }
+        }
+    }
+    finally {
+        Release-ComObjectSafe $fc
+        Release-ComObjectSafe $rng
+    }
+}
+
+function Set-ExcelSheetPrintAndView {
+    param(
+        [object]$Excel,
+        [object]$Sheet,
+        [string]$TabColorHex,
+        [int]$FreezeRow = 0,
+        [int]$FreezeCol = 0,
+        [int]$FilterHeaderRow = 0,
+        [int]$FilterLastCol = 0,
+        [int]$FilterLastRow = 0
+    )
+    if (-not [string]::IsNullOrEmpty($TabColorHex)) {
+        try { $Sheet.Tab.Color = ConvertTo-ExcelBgrColor $TabColorHex } catch {}
+    }
+
+    if ($FilterHeaderRow -gt 0 -and $FilterLastRow -ge $FilterHeaderRow -and $FilterLastCol -gt 0) {
+        $fr = $Sheet.Range(
+            $Sheet.Cells.Item($FilterHeaderRow, 1),
+            $Sheet.Cells.Item($FilterLastRow, $FilterLastCol)
+        )
+        try { [void]$fr.AutoFilter() } catch {}
+        Release-ComObjectSafe $fr
+    }
+
+    if ($FreezeRow -gt 0 -or $FreezeCol -gt 0) {
+        try {
+            $Sheet.Activate()
+            $Excel.ActiveWindow.SplitRow = $FreezeRow
+            $Excel.ActiveWindow.SplitColumn = $FreezeCol
+            $Excel.ActiveWindow.FreezePanes = $true
+        }
+        catch {}
+    }
+
+    try {
+        $Sheet.PageSetup.Orientation = $script:XL_LANDSCAPE
+        $Sheet.PageSetup.Zoom = $false
+        $Sheet.PageSetup.FitToPagesWide = 1
+        $Sheet.PageSetup.FitToPagesTall = $false
+    }
+    catch {}
+}
+
+function Export-HeapAnalysisExcelCom {
+    <#
+    .SYNOPSIS
+        CombinedAnalysisReport オブジェクトから Excel COM 経由で 9シート .xlsx レポートを出力する。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [JavaHeapDumpTool.CombinedAnalysisReport]$Report,
+
+        [Parameter(Mandatory = $true)]
+        [string]$OutputPath,
+
+        [string]$FontName = 'Meiryo UI',
+
+        [bool]$IncludeCharts = $true
+    )
+
+    $fullOutPath = [System.IO.Path]::GetFullPath($OutputPath)
+    $outDir = [System.IO.Path]::GetDirectoryName($fullOutPath)
+    if (-not [string]::IsNullOrEmpty($outDir) -and -not (Test-Path -LiteralPath $outDir)) {
+        New-Item -ItemType Directory -Path $outDir -Force | Out-Null
+    }
+    if (Test-Path -LiteralPath $fullOutPath) {
+        Remove-Item -LiteralPath $fullOutPath -Force
+    }
+
+    $excel = $null
+    $wb = $null
+    $sheetsToRelease = New-Object System.Collections.ArrayList
+    $prevCulture = [System.Threading.Thread]::CurrentThread.CurrentCulture
+
+    try {
+        try {
+            $excel = New-Object -ComObject Excel.Application
+        }
+        catch {
+            throw "Microsoft Excel COM (Excel.Application) の起動に失敗しました。Excelがインストールされているか確認するか、-ExcelEngine OpenXml を使用してください。詳細: $($_.Exception.Message)"
+        }
+
+        $excel.Visible = $false
+        $excel.DisplayAlerts = $false
+        $excel.ScreenUpdating = $false
+        $excel.EnableEvents = $false
+
+        # ロケール不一致 (0x80028018) 対策
+        try {
+            $wb = $excel.Workbooks.Add()
+        }
+        catch {
+            [System.Threading.Thread]::CurrentThread.CurrentCulture = [System.Globalization.CultureInfo]::GetCultureInfo('en-US')
+            $wb = $excel.Workbooks.Add()
+        }
+
+        try { $excel.Calculation = $script:XL_CALC_MANUAL } catch {}
+
+        # 初期シート1枚目を再利用し、残り8シートを追加
+        $ws01 = $wb.Worksheets.Item(1)
+        $ws01.Name = '01_エグゼクティブサマリー'
+        [void]$sheetsToRelease.Add($ws01)
+
+        # デフォルトの余分なシートがあれば削除
+        while ($wb.Worksheets.Count -gt 1) {
+            $extra = $wb.Worksheets.Item($wb.Worksheets.Count)
+            $extra.Delete()
+            Release-ComObjectSafe $extra
+        }
+
+        $addSheet = {
+            param([string]$Name)
+            $last = $wb.Worksheets.Item($wb.Worksheets.Count)
+            $s = $wb.Worksheets.Add([System.Reflection.Missing]::Value, $last)
+            $s.Name = $Name
+            [void]$sheetsToRelease.Add($s)
+            Release-ComObjectSafe $last
+            return $s
+        }
+
+        $ws02 = & $addSheet '02_リーク容疑ランキング'
+        $ws03 = & $addSheet '03_ヒストグラム時系列推移'
+        $ws04 = & $addSheet '04_HPROF_Dominator分析'
+        $ws05 = & $addSheet '05_WAR_ClassLoader分析'
+        $ws06 = & $addSheet '06_Static保持_コレクション分析'
+        $ws07 = & $addSheet '07_JBoss_WAR特化診断'
+        $ws08 = & $addSheet '08_スナップショット比較一覧'
+        $ws09 = & $addSheet '09_分析ガイド・凡例'
+
+        # =====================================================================
+        # Sheet 01: エグゼクティブサマリー
+        # =====================================================================
+        $warListStr = if ($Report.DetectedWars.Count -gt 0) { [string]::Join(', ', $Report.DetectedWars.ToArray()) } else { '(自動検出なし / パッケージ指定判定)' }
+        Set-ExcelBanner -Sheet $ws01 `
+            -Title 'Java ヒープダンプ / メモリリーク分析レポート (エグゼクティブサマリー)' `
+            -Subtitle ("対象環境: {0} | 出力日時: {1} | 検出WAR: {2}" -f $Report.EnvironmentName, $Report.GeneratedAtLocal.ToString('yyyy-MM-dd HH:mm:ss'), $warListStr) `
+            -SpanCols 10 -FontName $FontName
+
+        # KPI カード (Rows 4-5)
+        $kpiDefs = @(
+            @{ C1 = 1; C2 = 2; Label = '総合判定'; Value = $Report.OverallVerdictJa; Verdict = $Report.OverallVerdict },
+            @{ C1 = 3; C2 = 4; Label = '総ヒープ純増 (Before→After)'; Value = ("{0:+0.00;-0.00;0.00} MB ({1:0.0}→{2:0.0} MB)" -f (ConvertTo-MbValue $Report.NetTotalHeapGrowthBytes), (ConvertTo-MbValue $Report.BaselineTotalBytes), (ConvertTo-MbValue $Report.FinalTotalBytes)); Verdict = '' },
+            @{ C1 = 5; C2 = 6; Label = '試験後 残存率 (Unreclaimed)'; Value = $(if ($Report.HasDuringPhase) { "{0:0.0}%" -f ($Report.TotalUnreclaimedRatio * 100.0) } else { 'N/A (2時点/単一)' }); Verdict = $(if ($Report.HasDuringPhase -and $Report.TotalUnreclaimedRatio -ge 0.70) { 'CRITICAL' } else { '' }) },
+            @{ C1 = 7; C2 = 8; Label = 'WAR/APP領域 純増'; Value = ("{0:+0.00;-0.00;0.00} MB (最終 {1:0.00} MB)" -f (ConvertTo-MbValue $Report.NetWarGrowthBytes), (ConvertTo-MbValue $Report.FinalWarBytes)); Verdict = '' },
+            @{ C1 = 9; C2 = 10; Label = '検出された主要リスク件数'; Value = ("{0} 件 (分析スナップショット: {1})" -f $Report.Findings.Count, $Report.Snapshots.Count); Verdict = '' }
+        )
+        $ws01.Rows.Item(4).RowHeight = 20
+        $ws01.Rows.Item(5).RowHeight = 36
+
+        foreach ($kpi in $kpiDefs) {
+            $lbl = $ws01.Range($ws01.Cells.Item(4, $kpi.C1), $ws01.Cells.Item(4, $kpi.C2))
+            $lbl.Merge()
+            $lbl.Value2 = $kpi.Label
+            $lbl.Interior.Color = ConvertTo-ExcelBgrColor '#D9E1F2'
+            $lbl.Font.Name = $FontName
+            $lbl.Font.Size = 9.5
+            $lbl.Font.Bold = $true
+            $lbl.HorizontalAlignment = $script:XL_HALIGN_CENTER
+            $lbl.VerticalAlignment = $script:XL_VALIGN_CENTER
+            $lbl.Borders.LineStyle = $script:XL_CONTINUOUS
+            $lbl.Borders.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+
+            $val = $ws01.Range($ws01.Cells.Item(5, $kpi.C1), $ws01.Cells.Item(5, $kpi.C2))
+            $val.Merge()
+            $val.Value2 = $kpi.Value
+            $val.Font.Name = $FontName
+            $val.Font.Size = 11.5
+            $val.Font.Bold = $true
+            $val.WrapText = $true
+            $val.HorizontalAlignment = $script:XL_HALIGN_CENTER
+            $val.VerticalAlignment = $script:XL_VALIGN_CENTER
+            $val.Borders.LineStyle = $script:XL_CONTINUOUS
+            $val.Borders.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+
+            if ($kpi.Verdict -eq 'CRITICAL') {
+                $val.Interior.Color = ConvertTo-ExcelBgrColor '#FFC7CE'
+                $val.Font.Color = ConvertTo-ExcelBgrColor '#9C0006'
+            }
+            elseif ($kpi.Verdict -eq 'HIGH') {
+                $val.Interior.Color = ConvertTo-ExcelBgrColor '#FFEB9C'
+                $val.Font.Color = ConvertTo-ExcelBgrColor '#9C6500'
+            }
+            elseif ($kpi.Verdict -eq 'LOW') {
+                $val.Interior.Color = ConvertTo-ExcelBgrColor '#C6EFCE'
+                $val.Font.Color = ConvertTo-ExcelBgrColor '#006100'
+            }
+            else {
+                $val.Interior.Color = ConvertTo-ExcelBgrColor '#EDF2F8'
+                $val.Font.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+            }
+            Release-ComObjectSafe $lbl
+            Release-ComObjectSafe $val
+        }
+
+        # Section 1: Priority Findings
+        Set-ExcelSectionBar -Sheet $ws01 -Row 7 -Title '1. リーク原因候補サマリー＆推奨アクション (優先度順)' -SpanCols 10 -FontName $FontName
+        $fHeaders = @('優先度', '重要度', '分類', '原因候補プログラム / クラス', 'エビデンス概要', '', '保持経路 / GC Root (抜粋)', '', '推奨対策アクション', '')
+        Set-ExcelTableHeader -Sheet $ws01 -Row 8 -Headers $fHeaders -FontName $FontName -RowHeight 24
+        $ws01.Range('E8:F8').Merge()
+        $ws01.Range('G8:H8').Merge()
+        $ws01.Range('I8:J8').Merge()
+
+        $r01 = 9
+        if ($Report.Findings.Count -eq 0) {
+            $m = $ws01.Range("A${r01}:J${r01}")
+            $m.Merge()
+            $m.Value2 = '顕著なメモリリーク所見は検出されませんでした。詳細は各シートを確認してください。'
+            $m.Font.Name = $FontName
+            $m.Font.Size = 9.5
+            $m.Borders.LineStyle = $script:XL_CONTINUOUS
+            Release-ComObjectSafe $m
+            $r01++
+        }
+        else {
+            $fStart = $r01
+            foreach ($f in $Report.Findings) {
+                $ws01.Cells.Item($r01, 1).Value2 = $f.Priority
+                $ws01.Cells.Item($r01, 2).Value2 = $f.Severity
+                $ws01.Cells.Item($r01, 3).Value2 = Protect-ExcelCellText $f.Category
+                $ws01.Cells.Item($r01, 4).Value2 = Protect-ExcelCellText $f.TargetProgram
+                $ws01.Cells.Item($r01, 5).Value2 = Protect-ExcelCellText $f.EvidenceSummary
+                $ws01.Cells.Item($r01, 7).Value2 = Protect-ExcelCellText $f.RootCausePath
+                $ws01.Cells.Item($r01, 9).Value2 = Protect-ExcelCellText $f.RecommendedAction
+                $ws01.Range("E${r01}:F${r01}").Merge()
+                $ws01.Range("G${r01}:H${r01}").Merge()
+                $ws01.Range("I${r01}:J${r01}").Merge()
+                $ws01.Rows.Item($r01).RowHeight = 40
+                $r01++
+            }
+            $fRng = $ws01.Range("A${fStart}:J$($r01 - 1)")
+            $fRng.Font.Name = $FontName
+            $fRng.Font.Size = 9.5
+            $fRng.WrapText = $true
+            $fRng.VerticalAlignment = $script:XL_VALIGN_CENTER
+            $fRng.Borders.LineStyle = $script:XL_CONTINUOUS
+            $fRng.Borders.Weight = $script:XL_THIN
+            $fRng.Borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+            Release-ComObjectSafe $fRng
+            Add-ExcelRiskConditionalFormatting -Sheet $ws01 -Col 2 -StartRow $fStart -EndRow ($r01 - 1)
+        }
+
+        # Section 2: Snapshot Heap Trend Table (Chart 1 source)
+        $r01++
+        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title '2. スナップショット別 ヒープ推移サマリー (グラフ元データ)' -SpanCols 10 -FontName $FontName
+        $r01++
+        Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('スナップショット', 'フェーズ', '種別', '総ヒープ(MB)', 'WAR/APP(MB)', 'JBoss EAP(MB)', '3rdParty(MB)', 'JDK(MB)', 'インスタンス数', '取得日時(UTC)') -FontName $FontName -RowHeight 24
+        $r01++
+        $trendStart = $r01
+        $sCount = $Report.Snapshots.Count
+        if ($sCount -gt 0) {
+            $mat = New-Object 'object[,]' $sCount, 10
+            for ($i = 0; $i -lt $sCount; $i++) {
+                $s = $Report.Snapshots[$i]
+                $mat[$i, 0] = Protect-ExcelCellText $s.SnapshotId
+                $mat[$i, 1] = $s.Phase
+                $mat[$i, 2] = $s.SourceType
+                $mat[$i, 3] = ConvertTo-MbValue $s.TotalBytes
+                $mat[$i, 4] = ConvertTo-MbValue $s.WarAppBytes
+                $mat[$i, 5] = ConvertTo-MbValue $s.JBossBytes
+                $mat[$i, 6] = ConvertTo-MbValue $s.ThirdPartyBytes
+                $mat[$i, 7] = ConvertTo-MbValue $s.JdkBytes
+                $mat[$i, 8] = [double]$s.TotalInstances
+                $mat[$i, 9] = $s.TimestampUtc.ToString('yyyy-MM-dd HH:mm:ss')
+            }
+            $tr = Write-ExcelBulkMatrix -Sheet $ws01 -StartRow $trendStart -StartCol 1 -Matrix $mat -FontName $FontName
+            Release-ComObjectSafe $tr
+            $trendEnd = $trendStart + $sCount - 1
+            $ws01.Range("D${trendStart}:H${trendEnd}").NumberFormat = '#,##0.00'
+            $ws01.Range("I${trendStart}:I${trendEnd}").NumberFormat = '#,##0'
+            Set-ExcelZebraShading -Sheet $ws01 -StartRow $trendStart -EndRow $trendEnd -LastCol 10
+            $r01 = $trendEnd + 1
+        }
+        else { $trendEnd = $trendStart - 1 }
+
+        # Section 3: Top 10 Suspects (Chart 2 source)
+        $r01++
+        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title '3. リーク容疑クラス TOP10 (グラフ元データ)' -SpanCols 10 -FontName $FontName
+        $r01++
+        Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('クラス名(短縮)', 'レイヤー', 'スコア', 'リスク', '純増(MB)', 'Retained(MB)', 'Before(MB)', 'During Peak(MB)', 'After(MB)', '残存率') -FontName $FontName -RowHeight 24
+        $r01++
+        $topStart = $r01
+        $topN = [Math]::Min(10, $Report.LeakSuspects.Count)
+        if ($topN -gt 0) {
+            $mat2 = New-Object 'object[,]' $topN, 10
+            for ($i = 0; $i -lt $topN; $i++) {
+                $x = $Report.LeakSuspects[$i]
+                $sn = if ($x.ClassName.Length -gt 42) { '...' + $x.ClassName.Substring($x.ClassName.Length - 39) } else { $x.ClassName }
+                $mat2[$i, 0] = Protect-ExcelCellText $sn
+                $mat2[$i, 1] = $x.Layer
+                $mat2[$i, 2] = $x.LeakScore
+                $mat2[$i, 3] = $x.RiskLevel
+                $mat2[$i, 4] = ConvertTo-MbValue $x.NetGrowthBytes
+                $mat2[$i, 5] = ConvertTo-MbValue $x.LatestRetainedBytes
+                $mat2[$i, 6] = ConvertTo-MbValue $x.BeforeBytes
+                $mat2[$i, 7] = ConvertTo-MbValue $x.PeakDuringBytes
+                $mat2[$i, 8] = ConvertTo-MbValue $x.AfterBytes
+                $mat2[$i, 9] = $x.UnreclaimedRatio
+            }
+            $tr2 = Write-ExcelBulkMatrix -Sheet $ws01 -StartRow $topStart -StartCol 1 -Matrix $mat2 -FontName $FontName
+            Release-ComObjectSafe $tr2
+            $topEnd = $topStart + $topN - 1
+            $ws01.Range("C${topStart}:C${topEnd}").NumberFormat = '#,##0'
+            $ws01.Range("E${topStart}:E${topEnd}").NumberFormat = '+#,##0.00;-#,##0.00;0.00'
+            $ws01.Range("F${topStart}:I${topEnd}").NumberFormat = '#,##0.00'
+            $ws01.Range("J${topStart}:J${topEnd}").NumberFormat = '0.0%'
+            Add-ExcelRiskConditionalFormatting -Sheet $ws01 -Col 4 -StartRow $topStart -EndRow $topEnd
+            Set-ExcelZebraShading -Sheet $ws01 -StartRow $topStart -EndRow $topEnd -LastCol 10
+            $r01 = $topEnd + 1
+        }
+        else { $topEnd = $topStart - 1 }
+
+        # Native Excel Charts on Summary Sheet
+        if ($IncludeCharts) {
+            $chartTopPt = $ws01.Rows.Item($r01 + 1).Top
+            if ($trendEnd -ge $trendStart) {
+                $chObj1 = $null
+                try {
+                    $chObj1 = $ws01.ChartObjects().Add(10, $chartTopPt, 460, 270)
+                    $ch1 = $chObj1.Chart
+                    $ch1.ChartType = $script:XL_LINE_MARKERS
+                    $ch1.HasTitle = $true
+                    $ch1.ChartTitle.Text = 'スナップショット別 ヒープ使用量推移 (MB)'
+                    $ch1.HasLegend = $true
+                    $ch1.Legend.Position = $script:XL_LEGEND_BOTTOM
+
+                    $s1 = $ch1.SeriesCollection().NewSeries()
+                    $s1.Name = '総ヒープ(MB)'
+                    $s1.XValues = $ws01.Range("A${trendStart}:A${trendEnd}")
+                    $s1.Values  = $ws01.Range("D${trendStart}:D${trendEnd}")
+                    $s1.Format.Line.ForeColor.RGB = ConvertTo-ExcelBgrColor '#1F4E79'
+
+                    $s2 = $ch1.SeriesCollection().NewSeries()
+                    $s2.Name = 'WAR/APP(MB)'
+                    $s2.XValues = $ws01.Range("A${trendStart}:A${trendEnd}")
+                    $s2.Values  = $ws01.Range("E${trendStart}:E${trendEnd}")
+                    $s2.Format.Line.ForeColor.RGB = ConvertTo-ExcelBgrColor '#C00000'
+
+                    $s3 = $ch1.SeriesCollection().NewSeries()
+                    $s3.Name = 'JDK(MB)'
+                    $s3.XValues = $ws01.Range("A${trendStart}:A${trendEnd}")
+                    $s3.Values  = $ws01.Range("H${trendStart}:H${trendEnd}")
+                    $s3.Format.Line.ForeColor.RGB = ConvertTo-ExcelBgrColor '#70AD47'
+                }
+                catch {}
+                finally { Release-ComObjectSafe $chObj1 }
+            }
+
+            if ($topEnd -ge $topStart) {
+                $chObj2 = $null
+                try {
+                    $chObj2 = $ws01.ChartObjects().Add(485, $chartTopPt, 470, 270)
+                    $ch2 = $chObj2.Chart
+                    $ch2.ChartType = $script:XL_BAR_CLUSTERED
+                    $ch2.HasTitle = $true
+                    $ch2.ChartTitle.Text = 'リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)'
+                    $ch2.HasLegend = $true
+                    $ch2.Legend.Position = $script:XL_LEGEND_BOTTOM
+
+                    $b1 = $ch2.SeriesCollection().NewSeries()
+                    $b1.Name = '純増(MB)'
+                    $b1.XValues = $ws01.Range("A${topStart}:A${topEnd}")
+                    $b1.Values  = $ws01.Range("E${topStart}:E${topEnd}")
+                    $b1.Format.Fill.ForeColor.RGB = ConvertTo-ExcelBgrColor '#C00000'
+
+                    $b2 = $ch2.SeriesCollection().NewSeries()
+                    $b2.Name = 'Retained(MB)'
+                    $b2.XValues = $ws01.Range("A${topStart}:A${topEnd}")
+                    $b2.Values  = $ws01.Range("F${topStart}:F${topEnd}")
+                    $b2.Format.Fill.ForeColor.RGB = ConvertTo-ExcelBgrColor '#2E75B6'
+                }
+                catch {}
+                finally { Release-ComObjectSafe $chObj2 }
+            }
+        }
+
+        Set-ExcelColumnWidths -Sheet $ws01 -Widths @(22, 13, 18, 30, 16, 16, 18, 18, 18, 18)
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws01 -TabColorHex '#1F4E79'
+
+        # =====================================================================
+        # Sheet 02: リーク容疑ランキング
+        # =====================================================================
+        Set-ExcelBanner -Sheet $ws02 `
+            -Title 'リーク容疑クラス ランキング (時系列推移 × HPROF Retained Size × GC Root経路)' `
+            -Subtitle 'WAR/APPクラスと増加・滞留の大きいクラスをリークスコア(0-100)順にランク付けし、保持元(Holder)とGC Root経路を特定します。' `
+            -SpanCols 18 -FontName $FontName
+
+        Set-ExcelTableHeader -Sheet $ws02 -Row 4 -Headers @(
+            '順位', 'リスク', 'スコア', 'レイヤー', 'クラス名', 'ClassLoader / Module',
+            'Before (MB)', 'During Peak (MB)', 'After (MB)', '純増 (MB)', '純増インスタンス',
+            '増加率(%)', '試験後残存率', '単調増加率', 'Retained (MB)', 'Retained占有(%)',
+            '推定保持元 (Holder)', 'GC Root 最短経路 / 診断コメント'
+        ) -FontName $FontName -RowHeight 28
+
+        $susCnt = $Report.LeakSuspects.Count
+        if ($susCnt -gt 0) {
+            $mat = New-Object 'object[,]' $susCnt, 18
+            for ($i = 0; $i -lt $susCnt; $i++) {
+                $s = $Report.LeakSuspects[$i]
+                $mat[$i, 0]  = $s.Rank
+                $mat[$i, 1]  = $s.RiskLevel
+                $mat[$i, 2]  = $s.LeakScore
+                $mat[$i, 3]  = Protect-ExcelCellText $s.Layer
+                $mat[$i, 4]  = Protect-ExcelCellText $s.ClassName
+                $mat[$i, 5]  = Protect-ExcelCellText $s.ClassLoaderName
+                $mat[$i, 6]  = ConvertTo-MbValue $s.BeforeBytes
+                $mat[$i, 7]  = ConvertTo-MbValue $s.PeakDuringBytes
+                $mat[$i, 8]  = ConvertTo-MbValue $s.AfterBytes
+                $mat[$i, 9]  = ConvertTo-MbValue $s.NetGrowthBytes
+                $mat[$i, 10] = [double]$s.NetGrowthInstances
+                $mat[$i, 11] = if ($s.IsNewClass) { 'NEW' } else { $s.GrowthPercent / 100.0 }
+                $mat[$i, 12] = $s.UnreclaimedRatio
+                $mat[$i, 13] = $s.MonotonicityRatio
+                $mat[$i, 14] = ConvertTo-MbValue $s.LatestRetainedBytes
+                $mat[$i, 15] = $s.LatestRetainedPercent / 100.0
+                $mat[$i, 16] = Protect-ExcelCellText $(if ([string]::IsNullOrEmpty($s.SuspectedHolder)) { '-' } else { $s.SuspectedHolder })
+                $detail = if ([string]::IsNullOrEmpty($s.ShortestPathToGcRoot)) { $s.Diagnosis } else { $s.Diagnosis + "`n[GC Root] " + $s.ShortestPathToGcRoot }
+                $mat[$i, 17] = Protect-ExcelCellText $detail
+            }
+            $r02End = 4 + $susCnt
+            $rng02 = Write-ExcelBulkMatrix -Sheet $ws02 -StartRow 5 -StartCol 1 -Matrix $mat -FontName $FontName
+            Release-ComObjectSafe $rng02
+
+            $ws02.Range("A5:A${r02End}").NumberFormat = '#,##0'
+            $ws02.Range("C5:C${r02End}").NumberFormat = '#,##0'
+            $ws02.Range("G5:I${r02End}").NumberFormat = '#,##0.00'
+            $ws02.Range("J5:J${r02End}").NumberFormat = '+#,##0.00;-#,##0.00;0.00'
+            $ws02.Range("K5:K${r02End}").NumberFormat = '+#,##0;-#,##0;0'
+            $ws02.Range("L5:N${r02End}").NumberFormat = '0.0%'
+            $ws02.Range("O5:O${r02End}").NumberFormat = '#,##0.00'
+            $ws02.Range("P5:P${r02End}").NumberFormat = '0.0%'
+            $ws02.Range("Q5:R${r02End}").WrapText = $true
+
+            Add-ExcelRiskConditionalFormatting -Sheet $ws02 -Col 2 -StartRow 5 -EndRow $r02End
+            Add-ExcelDataBarSafe -Sheet $ws02 -Col 10 -StartRow 5 -EndRow $r02End -BarHexColor '#E06666'
+            Add-ExcelDataBarSafe -Sheet $ws02 -Col 15 -StartRow 5 -EndRow $r02End -BarHexColor '#4A86E8'
+            Set-ExcelZebraShading -Sheet $ws02 -StartRow 5 -EndRow $r02End -LastCol 18
+        }
+        else { $r02End = 4 }
+
+        Set-ExcelColumnWidths -Sheet $ws02 -Widths @(7, 11, 8, 18, 40, 24, 12, 14, 12, 13, 14, 11, 12, 11, 13, 13, 34, 58)
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws02 -TabColorHex '#C00000' -FreezeRow 4 -FreezeCol 5 -FilterHeaderRow 4 -FilterLastCol 18 -FilterLastRow $r02End
+
+        # =====================================================================
+        # Sheet 03: ヒストグラム時系列推移
+        # =====================================================================
+        $tsTotalCols = 6 + ($sCount * 2) + 5
+        Set-ExcelBanner -Sheet $ws03 `
+            -Title 'クラス別 ヒストグラム時系列推移比較 (Before → During → After)' `
+            -Subtitle '全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。' `
+            -SpanCols $tsTotalCols -FontName $FontName
+
+        $tsHeaders = New-Object System.Collections.Generic.List[string]
+        foreach ($h in @('リスク', 'スコア', 'レイヤー', 'クラス名', 'パッケージ', 'ClassLoader')) { $tsHeaders.Add($h) }
+        for ($s = 0; $s -lt $sCount; $s++) {
+            $lbl = "[{0}] {1}" -f $Report.Snapshots[$s].Phase, $Report.Snapshots[$s].SnapshotId
+            $tsHeaders.Add($lbl + "`n(MB)")
+            $tsHeaders.Add($lbl + "`n(件数)")
+        }
+        foreach ($h in @("Before→During`n差分(MB)", "During→After`n差分(MB)", "Before→After`n純増(MB)", '試験後残存率', '単調増加率')) { $tsHeaders.Add($h) }
+        Set-ExcelTableHeader -Sheet $ws03 -Row 4 -Headers $tsHeaders.ToArray() -FontName $FontName -RowHeight 30
+
+        $tsCnt = $Report.TimeSeriesRows.Count
+        if ($tsCnt -gt 0) {
+            $mat3 = New-Object 'object[,]' $tsCnt, $tsTotalCols
+            for ($i = 0; $i -lt $tsCnt; $i++) {
+                $t = $Report.TimeSeriesRows[$i]
+                $mat3[$i, 0] = $t.RiskLevel
+                $mat3[$i, 1] = $t.LeakScore
+                $mat3[$i, 2] = Protect-ExcelCellText $t.Layer
+                $mat3[$i, 3] = Protect-ExcelCellText $t.ClassName
+                $mat3[$i, 4] = Protect-ExcelCellText $t.PackagePrefix
+                $mat3[$i, 5] = Protect-ExcelCellText $t.ClassLoaderName
+                $colIdx = 6
+                for ($s = 0; $s -lt $sCount; $s++) {
+                    $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.SnapshotBytes[$s]
+                    $mat3[$i, $colIdx++] = [double]$t.SnapshotInstances[$s]
+                }
+                $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.DeltaBeforeToDuringBytes
+                $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.DeltaDuringToAfterBytes
+                $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.NetGrowthBytes
+                $mat3[$i, $colIdx++] = $t.UnreclaimedRatio
+                $mat3[$i, $colIdx++] = $t.MonotonicityRatio
+            }
+            $r03End = 4 + $tsCnt
+            $rng03 = Write-ExcelBulkMatrix -Sheet $ws03 -StartRow 5 -StartCol 1 -Matrix $mat3 -FontName $FontName
+            Release-ComObjectSafe $rng03
+
+            $ws03.Range("B5:B${r03End}").NumberFormat = '#,##0'
+            for ($s = 0; $s -lt $sCount; $s++) {
+                $mbCol = 7 + ($s * 2)
+                $inCol = 8 + ($s * 2)
+                $ws03.Range($ws03.Cells.Item(5, $mbCol), $ws03.Cells.Item($r03End, $mbCol)).NumberFormat = '#,##0.00'
+                $ws03.Range($ws03.Cells.Item(5, $inCol), $ws03.Cells.Item($r03End, $inCol)).NumberFormat = '#,##0'
+            }
+            $dBase = 7 + ($sCount * 2)
+            $ws03.Range($ws03.Cells.Item(5, $dBase), $ws03.Cells.Item($r03End, $dBase + 2)).NumberFormat = '+#,##0.00;-#,##0.00;0.00'
+            $ws03.Range($ws03.Cells.Item(5, $dBase + 3), $ws03.Cells.Item($r03End, $dBase + 4)).NumberFormat = '0.0%'
+            Add-ExcelRiskConditionalFormatting -Sheet $ws03 -Col 1 -StartRow 5 -EndRow $r03End
+            Add-ExcelDataBarSafe -Sheet $ws03 -Col ($dBase + 2) -StartRow 5 -EndRow $r03End -BarHexColor '#E06666'
+            Set-ExcelZebraShading -Sheet $ws03 -StartRow 5 -EndRow $r03End -LastCol $tsTotalCols
+        }
+        else { $r03End = 4 }
+
+        $w03 = New-Object double[] $tsTotalCols
+        $w03[0] = 10; $w03[1] = 8; $w03[2] = 18; $w03[3] = 44; $w03[4] = 24; $w03[5] = 22
+        for ($c = 6; $c -lt $tsTotalCols; $c++) { $w03[$c] = 14 }
+        Set-ExcelColumnWidths -Sheet $ws03 -Widths $w03
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws03 -TabColorHex '#2E75B6' -FreezeRow 4 -FreezeCol 4 -FilterHeaderRow 4 -FilterLastCol $tsTotalCols -FilterLastRow $r03End
+
+        # =====================================================================
+        # Sheet 04: HPROF_Dominator分析
+        # =====================================================================
+        $hp = $Report.PrimaryHprof
+        $sub04 = if ($null -ne $hp) {
+            "対象HPROF: {0} ({1}) | Reachable: {2:0.00} MB | Unreachable(GC待ち): {3:0.00} MB" -f $hp.FileName, $hp.AnalysisModeUsed, (ConvertTo-MbValue $hp.ReachableShallowBytes), (ConvertTo-MbValue $hp.UnreachableShallowBytes)
+        }
+        else { 'HPROFファイルが入力されていないため、Dominator分析はスキップされました。' }
+        Set-ExcelBanner -Sheet $ws04 -Title 'HPROF Dominator Tree 分析 (Retained Size 上位オブジェクト / 蓄積点 / GC Root経路)' -Subtitle $sub04 -SpanCols 13 -FontName $FontName
+        Set-ExcelTableHeader -Sheet $ws04 -Row 4 -Headers @(
+            '順位', 'Object ID', 'レイヤー', 'Dominator クラス名', 'ClassLoader',
+            'Shallow (MB)', 'Retained (MB)', 'ヒープ占有(%)', '蓄積点 (Accumulation Point)',
+            '支配子オブジェクト数', '主な保持子クラス', 'GC Root種別', 'GC Root 最短経路 & 診断'
+        ) -FontName $FontName -RowHeight 26
+
+        $r04End = 4
+        if ($null -ne $hp -and $hp.TopDominators.Count -gt 0) {
+            $n04 = $hp.TopDominators.Count
+            $mat4 = New-Object 'object[,]' $n04, 13
+            for ($i = 0; $i -lt $n04; $i++) {
+                $d = $hp.TopDominators[$i]
+                $mat4[$i, 0]  = $d.Rank
+                $mat4[$i, 1]  = $d.ObjectIdHex
+                $mat4[$i, 2]  = Protect-ExcelCellText $d.Layer
+                $mat4[$i, 3]  = Protect-ExcelCellText $d.ClassName
+                $mat4[$i, 4]  = Protect-ExcelCellText $d.ClassLoaderName
+                $mat4[$i, 5]  = ConvertTo-MbValue $d.ShallowBytes
+                $mat4[$i, 6]  = ConvertTo-MbValue $d.RetainedBytes
+                $mat4[$i, 7]  = $d.RetainedPercent / 100.0
+                $mat4[$i, 8]  = Protect-ExcelCellText $d.AccumulationPointClass
+                $mat4[$i, 9]  = $d.DominatedChildCount
+                $mat4[$i, 10] = Protect-ExcelCellText $d.TopDominatedSummary
+                $mat4[$i, 11] = $d.GcRootType
+                $mat4[$i, 12] = Protect-ExcelCellText ($d.ShortestPathToGcRoot + "`n[" + $d.DiagnosisHint + "]")
+            }
+            $r04End = 4 + $n04
+            $rng04 = Write-ExcelBulkMatrix -Sheet $ws04 -StartRow 5 -StartCol 1 -Matrix $mat4 -FontName $FontName
+            Release-ComObjectSafe $rng04
+            $ws04.Range("F5:G${r04End}").NumberFormat = '#,##0.00'
+            $ws04.Range("H5:H${r04End}").NumberFormat = '0.0%'
+            $ws04.Range("J5:J${r04End}").NumberFormat = '#,##0'
+            $ws04.Range("K5:M${r04End}").WrapText = $true
+            Add-ExcelDataBarSafe -Sheet $ws04 -Col 7 -StartRow 5 -EndRow $r04End -BarHexColor '#3F51B5'
+            Set-ExcelZebraShading -Sheet $ws04 -StartRow 5 -EndRow $r04End -LastCol 13
+        }
+        else {
+            $ws04.Range('A5:M5').Merge()
+            $ws04.Cells.Item(5, 1).Value2 = 'HPROF Dominatorデータなし (HPROFファイル指定、またはStreamingモード以外で解析してください)'
+        }
+        Set-ExcelColumnWidths -Sheet $ws04 -Widths @(7, 16, 18, 38, 22, 12, 13, 12, 34, 14, 30, 18, 60)
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws04 -TabColorHex '#3F51B5' -FreezeRow 4 -FilterHeaderRow 4 -FilterLastCol 13 -FilterLastRow $r04End
+
+        # =====================================================================
+        # Sheet 05: WAR_ClassLoader分析
+        # =====================================================================
+        Set-ExcelBanner -Sheet $ws05 `
+            -Title 'JBoss EAP 8.1.9 WAR / ModuleClassLoader・レイヤー・パッケージ別 ヒープ内訳' `
+            -Subtitle 'org.jboss.modules.ModuleClassLoader (deployment.<app>.war) を自動検出し、WAR別メモリ占有とClassLoaderリークを診断します。' `
+            -SpanCols 11 -FontName $FontName
+
+        $r05 = 4
+        Set-ExcelSectionBar -Sheet $ws05 -Row $r05 -Title 'A. ClassLoader / JBoss ModuleClassLoader 一覧 (同一WARの重複検出)' -SpanCols 11 -FontName $FontName
+        $r05++
+        Set-ExcelTableHeader -Sheet $ws05 -Row $r05 -Headers @('Module / WAR名', 'WAR判定', '重複インスタンス数', 'ClassLoaderクラス', 'Object ID', 'ロード済クラス数', 'インスタンス数', 'Shallow (MB)', 'Retained (MB)', '占有(%)', '診断 / GC Root経路') -FontName $FontName -RowHeight 24
+        $r05++
+
+        if ($null -ne $hp -and $hp.ClassLoaders.Count -gt 0) {
+            $nCl = [Math]::Min($hp.ClassLoaders.Count, 150)
+            $matCl = New-Object 'object[,]' $nCl, 11
+            for ($i = 0; $i -lt $nCl; $i++) {
+                $cl = $hp.ClassLoaders[$i]
+                $matCl[$i, 0]  = Protect-ExcelCellText $cl.ModuleName
+                $matCl[$i, 1]  = if ($cl.IsWarDeployment) { 'WAR' } else { '-' }
+                $matCl[$i, 2]  = $cl.DuplicateCountForSameModule
+                $matCl[$i, 3]  = Protect-ExcelCellText $cl.ClassLoaderClassName
+                $matCl[$i, 4]  = $cl.ClassLoaderObjectIdHex
+                $matCl[$i, 5]  = $cl.LoadedClassCount
+                $matCl[$i, 6]  = [double]$cl.TotalInstances
+                $matCl[$i, 7]  = ConvertTo-MbValue $cl.TotalShallowBytes
+                $matCl[$i, 8]  = ConvertTo-MbValue $cl.RetainedBytes
+                $matCl[$i, 9]  = $cl.RetainedPercent / 100.0
+                $warn = if ([string]::IsNullOrEmpty($cl.GcRootPath)) { $cl.Warning } else { $cl.Warning + "`n" + $cl.GcRootPath }
+                $matCl[$i, 10] = Protect-ExcelCellText $warn
+            }
+            $clEnd = $r05 + $nCl - 1
+            $rngCl = Write-ExcelBulkMatrix -Sheet $ws05 -StartRow $r05 -StartCol 1 -Matrix $matCl -FontName $FontName
+            Release-ComObjectSafe $rngCl
+            $ws05.Range("F${r05}:G${clEnd}").NumberFormat = '#,##0'
+            $ws05.Range("H${r05}:I${clEnd}").NumberFormat = '#,##0.00'
+            $ws05.Range("J${r05}:J${clEnd}").NumberFormat = '0.0%'
+            $ws05.Range("K${r05}:K${clEnd}").WrapText = $true
+            Set-ExcelZebraShading -Sheet $ws05 -StartRow $r05 -EndRow $clEnd -LastCol 11
+            $r05 = $clEnd + 2
+        }
+        else {
+            $ws05.Range("A${r05}:K${r05}").Merge()
+            $ws05.Cells.Item($r05, 1).Value2 = 'HPROFファイル未入力のためClassLoader一覧は空です。'
+            $r05 += 2
+        }
+
+        Set-ExcelSectionBar -Sheet $ws05 -Row $r05 -Title 'B. レイヤー別 (WAR / JBoss EAP / 3rdParty / JDK) メモリ内訳' -SpanCols 11 -FontName $FontName
+        $r05++
+        Set-ExcelTableHeader -Sheet $ws05 -Row $r05 -Headers @('レイヤー', 'クラス数', 'インスタンス数', 'Shallow (MB)', 'Shallow占有(%)', 'Retained (MB)') -FontName $FontName -RowHeight 24
+        $r05++
+        if ($null -ne $hp -and $hp.LayerSummaries.Count -gt 0) {
+            $nL = $hp.LayerSummaries.Count
+            $matL = New-Object 'object[,]' $nL, 6
+            for ($i = 0; $i -lt $nL; $i++) {
+                $ls = $hp.LayerSummaries[$i]
+                $matL[$i, 0] = Protect-ExcelCellText $ls.Layer
+                $matL[$i, 1] = $ls.ClassCount
+                $matL[$i, 2] = [double]$ls.InstanceCount
+                $matL[$i, 3] = ConvertTo-MbValue $ls.ShallowBytes
+                $matL[$i, 4] = $ls.ShallowPercent / 100.0
+                $matL[$i, 5] = ConvertTo-MbValue $ls.RetainedBytes
+            }
+            $lEnd = $r05 + $nL - 1
+            $rngL = Write-ExcelBulkMatrix -Sheet $ws05 -StartRow $r05 -StartCol 1 -Matrix $matL -FontName $FontName
+            Release-ComObjectSafe $rngL
+            $ws05.Range("B${r05}:C${lEnd}").NumberFormat = '#,##0'
+            $ws05.Range("D${r05}:D${lEnd}").NumberFormat = '#,##0.00'
+            $ws05.Range("E${r05}:E${lEnd}").NumberFormat = '0.0%'
+            $ws05.Range("F${r05}:F${lEnd}").NumberFormat = '#,##0.00'
+            $r05 = $lEnd + 2
+        }
+        else { $r05 += 2 }
+
+        Set-ExcelSectionBar -Sheet $ws05 -Row $r05 -Title 'C. パッケージ別 ヒープ占有 TOP (アプリ内のリーク箇所特定用)' -SpanCols 11 -FontName $FontName
+        $r05++
+        Set-ExcelTableHeader -Sheet $ws05 -Row $r05 -Headers @('パッケージプレフィックス', 'レイヤー', 'クラス数', 'インスタンス数', 'Shallow (MB)', 'Shallow占有(%)', 'Retained (MB)') -FontName $FontName -RowHeight 24
+        $r05++
+        if ($null -ne $hp -and $hp.PackageSummaries.Count -gt 0) {
+            $nP = $hp.PackageSummaries.Count
+            $matP = New-Object 'object[,]' $nP, 7
+            for ($i = 0; $i -lt $nP; $i++) {
+                $ps = $hp.PackageSummaries[$i]
+                $matP[$i, 0] = Protect-ExcelCellText $ps.PackagePrefix
+                $matP[$i, 1] = Protect-ExcelCellText $ps.Layer
+                $matP[$i, 2] = $ps.ClassCount
+                $matP[$i, 3] = [double]$ps.InstanceCount
+                $matP[$i, 4] = ConvertTo-MbValue $ps.ShallowBytes
+                $matP[$i, 5] = $ps.ShallowPercent / 100.0
+                $matP[$i, 6] = ConvertTo-MbValue $ps.RetainedBytes
+            }
+            $pEnd = $r05 + $nP - 1
+            $rngP = Write-ExcelBulkMatrix -Sheet $ws05 -StartRow $r05 -StartCol 1 -Matrix $matP -FontName $FontName
+            Release-ComObjectSafe $rngP
+            $ws05.Range("C${r05}:D${pEnd}").NumberFormat = '#,##0'
+            $ws05.Range("E${r05}:E${pEnd}").NumberFormat = '#,##0.00'
+            $ws05.Range("F${r05}:F${pEnd}").NumberFormat = '0.0%'
+            $ws05.Range("G${r05}:G${pEnd}").NumberFormat = '#,##0.00'
+            Set-ExcelZebraShading -Sheet $ws05 -StartRow $r05 -EndRow $pEnd -LastCol 7
+        }
+        Set-ExcelColumnWidths -Sheet $ws05 -Widths @(34, 14, 14, 34, 16, 14, 14, 13, 13, 12, 46)
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws05 -TabColorHex '#00897B'
+
+        # =====================================================================
+        # Sheet 06: Static保持_コレクション分析
+        # =====================================================================
+        Set-ExcelBanner -Sheet $ws06 `
+            -Title 'Staticフィールド保持 & 肥大化コレクション (Map / List / Set) 分析' `
+            -Subtitle 'WARアプリのStatic変数・シングルトンキャッシュおよび要素数の肥大化したコレクションと保持元GC Rootを一覧表示します。' `
+            -SpanCols 11 -FontName $FontName
+
+        $r06 = 4
+        Set-ExcelSectionBar -Sheet $ws06 -Row $r06 -Title 'A. Static フィールドによるヒープ保持 TOP (WAR/APPクラス優先表示)' -SpanCols 11 -FontName $FontName
+        $r06++
+        Set-ExcelTableHeader -Sheet $ws06 -Row $r06 -Headers @('順位', 'レイヤー', '保持元クラス', 'Staticフィールド名', 'ClassLoader', '保持対象クラス', 'Object ID', 'Shallow (MB)', 'Retained (MB)', '占有(%)', '診断コメント') -FontName $FontName -RowHeight 24
+        $r06++
+        if ($null -ne $hp -and $hp.StaticHolders.Count -gt 0) {
+            $nS = $hp.StaticHolders.Count
+            $matS = New-Object 'object[,]' $nS, 11
+            for ($i = 0; $i -lt $nS; $i++) {
+                $sh = $hp.StaticHolders[$i]
+                $matS[$i, 0]  = $sh.Rank
+                $matS[$i, 1]  = Protect-ExcelCellText $sh.Layer
+                $matS[$i, 2]  = Protect-ExcelCellText $sh.OwnerClassName
+                $matS[$i, 3]  = Protect-ExcelCellText $sh.FieldName
+                $matS[$i, 4]  = Protect-ExcelCellText $sh.ClassLoaderName
+                $matS[$i, 5]  = Protect-ExcelCellText $sh.TargetClassName
+                $matS[$i, 6]  = $sh.TargetObjectIdHex
+                $matS[$i, 7]  = ConvertTo-MbValue $sh.TargetShallowBytes
+                $matS[$i, 8]  = ConvertTo-MbValue $sh.TargetRetainedBytes
+                $matS[$i, 9]  = $sh.RetainedPercent / 100.0
+                $matS[$i, 10] = Protect-ExcelCellText $sh.Detail
+            }
+            $sEnd = $r06 + $nS - 1
+            $rngS = Write-ExcelBulkMatrix -Sheet $ws06 -StartRow $r06 -StartCol 1 -Matrix $matS -FontName $FontName
+            Release-ComObjectSafe $rngS
+            $ws06.Range("H${r06}:I${sEnd}").NumberFormat = '#,##0.00'
+            $ws06.Range("J${r06}:J${sEnd}").NumberFormat = '0.0%'
+            $ws06.Range("K${r06}:K${sEnd}").WrapText = $true
+            Add-ExcelDataBarSafe -Sheet $ws06 -Col 9 -StartRow $r06 -EndRow $sEnd -BarHexColor '#EF6C00'
+            Set-ExcelZebraShading -Sheet $ws06 -StartRow $r06 -EndRow $sEnd -LastCol 11
+            $r06 = $sEnd + 2
+        }
+        else {
+            $ws06.Range("A${r06}:K${r06}").Merge()
+            $ws06.Cells.Item($r06, 1).Value2 = '検出なし (またはHPROF未指定)'
+            $r06 += 2
+        }
+
+        Set-ExcelSectionBar -Sheet $ws06 -Row $r06 -Title 'B. 肥大化コレクション一覧 (HashMap / ConcurrentHashMap / ArrayList 等)' -SpanCols 11 -FontName $FontName
+        $r06++
+        Set-ExcelTableHeader -Sheet $ws06 -Row $r06 -Headers @('順位', 'Object ID', 'コレクション型', '要素数(size)', '配列容量', '空きスロット率', 'Retained (MB)', '占有(%)', '保持元クラス・フィールド', '格納要素サンプル型', 'GC Root 経路') -FontName $FontName -RowHeight 24
+        $r06++
+        if ($null -ne $hp -and $hp.OversizedCollections.Count -gt 0) {
+            $nC = $hp.OversizedCollections.Count
+            $matC = New-Object 'object[,]' $nC, 11
+            for ($i = 0; $i -lt $nC; $i++) {
+                $cd = $hp.OversizedCollections[$i]
+                $matC[$i, 0]  = $cd.Rank
+                $matC[$i, 1]  = $cd.ObjectIdHex
+                $matC[$i, 2]  = Protect-ExcelCellText $cd.CollectionClassName
+                $matC[$i, 3]  = $cd.ElementCount
+                $matC[$i, 4]  = $cd.BackingCapacity
+                $matC[$i, 5]  = $cd.EmptySlotRatio / 100.0
+                $matC[$i, 6]  = ConvertTo-MbValue $cd.RetainedBytes
+                $matC[$i, 7]  = $cd.RetainedPercent / 100.0
+                $matC[$i, 8]  = Protect-ExcelCellText $cd.OwnerClassName
+                $matC[$i, 9]  = Protect-ExcelCellText $cd.SampleContentTypes
+                $matC[$i, 10] = Protect-ExcelCellText $cd.OwnerGcRootPath
+            }
+            $cEnd = $r06 + $nC - 1
+            $rngC = Write-ExcelBulkMatrix -Sheet $ws06 -StartRow $r06 -StartCol 1 -Matrix $matC -FontName $FontName
+            Release-ComObjectSafe $rngC
+            $ws06.Range("D${r06}:E${cEnd}").NumberFormat = '#,##0'
+            $ws06.Range("F${r06}:F${cEnd}").NumberFormat = '0.0%'
+            $ws06.Range("G${r06}:G${cEnd}").NumberFormat = '#,##0.00'
+            $ws06.Range("H${r06}:H${cEnd}").NumberFormat = '0.0%'
+            $ws06.Range("I${r06}:K${cEnd}").WrapText = $true
+            Set-ExcelZebraShading -Sheet $ws06 -StartRow $r06 -EndRow $cEnd -LastCol 11
+        }
+        else {
+            $ws06.Range("A${r06}:K${r06}").Merge()
+            $ws06.Cells.Item($r06, 1).Value2 = '閾値以上の肥大化コレクションは検出されませんでした。'
+        }
+        Set-ExcelColumnWidths -Sheet $ws06 -Widths @(7, 16, 36, 22, 18, 30, 15, 12, 30, 26, 52)
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws06 -TabColorHex '#EF6C00'
+
+        # =====================================================================
+        # Sheet 07: JBoss_WAR特化診断
+        # =====================================================================
+        Set-ExcelBanner -Sheet $ws07 `
+            -Title 'JBoss EAP 8.1.9 / OpenJDK 21 / ECS 特化リーク診断 (ThreadLocal・Session・CDI・Hibernate・JDBC・Off-Heap)' `
+            -Subtitle 'Undertowワーカースレッド上のThreadLocal解放漏れ、HTTPセッション肥大化、CDI/JPA/JDBCリソース、ECS OOMKill要因となるDirectBufferを診断します。' `
+            -SpanCols 9 -FontName $FontName
+
+        $r07 = 4
+        Set-ExcelSectionBar -Sheet $ws07 -Row $r07 -Title 'A. スレッド / ThreadLocal リーク診断 (Undertow default task-* 等)' -SpanCols 9 -FontName $FontName
+        $r07++
+        Set-ExcelTableHeader -Sheet $ws07 -Row $r07 -Headers @('リスク', 'スレッド名', 'Workerスレッド', 'ThreadLocal Key クラス', '保持値(Value) クラス', 'Valueレイヤー', 'Retained (MB)', 'スレッド実行スタック先頭', '診断・対策') -FontName $FontName -RowHeight 24
+        $r07++
+        if ($null -ne $hp -and $hp.ThreadLocals.Count -gt 0) {
+            $nTl = $hp.ThreadLocals.Count
+            $matTl = New-Object 'object[,]' $nTl, 9
+            for ($i = 0; $i -lt $nTl; $i++) {
+                $tl = $hp.ThreadLocals[$i]
+                $matTl[$i, 0] = $tl.RiskLevel
+                $matTl[$i, 1] = Protect-ExcelCellText $tl.ThreadName
+                $matTl[$i, 2] = if ($tl.IsUndertowOrWorkerThread) { 'YES (Pooled)' } else { 'NO' }
+                $matTl[$i, 3] = Protect-ExcelCellText $tl.ThreadLocalKeyClass
+                $matTl[$i, 4] = Protect-ExcelCellText $tl.ValueClassName
+                $matTl[$i, 5] = Protect-ExcelCellText $tl.ValueLayer
+                $matTl[$i, 6] = ConvertTo-MbValue $tl.ValueRetainedBytes
+                $matTl[$i, 7] = Protect-ExcelCellText $tl.ThreadTopFrame
+                $matTl[$i, 8] = Protect-ExcelCellText $tl.Note
+            }
+            $tlEnd = $r07 + $nTl - 1
+            $rngTl = Write-ExcelBulkMatrix -Sheet $ws07 -StartRow $r07 -StartCol 1 -Matrix $matTl -FontName $FontName
+            Release-ComObjectSafe $rngTl
+            $ws07.Range("G${r07}:G${tlEnd}").NumberFormat = '#,##0.00'
+            $ws07.Range("I${r07}:I${tlEnd}").WrapText = $true
+            Add-ExcelRiskConditionalFormatting -Sheet $ws07 -Col 1 -StartRow $r07 -EndRow $tlEnd
+            Set-ExcelZebraShading -Sheet $ws07 -StartRow $r07 -EndRow $tlEnd -LastCol 9
+            $r07 = $tlEnd + 2
+        }
+        else {
+            $ws07.Range("A${r07}:I${r07}").Merge()
+            $ws07.Cells.Item($r07, 1).Value2 = '危険なThreadLocal残存は検出されませんでした (またはHPROF未指定)。'
+            $r07 += 2
+        }
+
+        Set-ExcelSectionBar -Sheet $ws07 -Row $r07 -Title 'B. JBoss EAP 8.1.9 コンテナ / リソース / ECS オフヒープ診断' -SpanCols 9 -FontName $FontName
+        $r07++
+        Set-ExcelTableHeader -Sheet $ws07 -Row $r07 -Headers @('リスク', 'カテゴリ', '対象クラス / モジュール', 'インスタンス数', 'Shallow (MB)', 'Retained (MB)', 'ネイティブ/Direct (MB)', '検出詳細', '推奨対策') -FontName $FontName -RowHeight 24
+        $r07++
+        if ($null -ne $hp -and $hp.JBossDiagnostics.Count -gt 0) {
+            $nJ = $hp.JBossDiagnostics.Count
+            $matJ = New-Object 'object[,]' $nJ, 9
+            for ($i = 0; $i -lt $nJ; $i++) {
+                $jd = $hp.JBossDiagnostics[$i]
+                $matJ[$i, 0] = $jd.RiskLevel
+                $matJ[$i, 1] = $jd.Category
+                $matJ[$i, 2] = Protect-ExcelCellText $jd.ClassName
+                $matJ[$i, 3] = [double]$jd.InstanceCount
+                $matJ[$i, 4] = ConvertTo-MbValue $jd.ShallowBytes
+                $matJ[$i, 5] = ConvertTo-MbValue $jd.RetainedBytes
+                $matJ[$i, 6] = if ($jd.ExtraMetricBytes -gt 0) { ConvertTo-MbValue $jd.ExtraMetricBytes } else { '-' }
+                $matJ[$i, 7] = Protect-ExcelCellText $jd.Detail
+                $matJ[$i, 8] = Protect-ExcelCellText $jd.Remediation
+            }
+            $jEnd = $r07 + $nJ - 1
+            $rngJ = Write-ExcelBulkMatrix -Sheet $ws07 -StartRow $r07 -StartCol 1 -Matrix $matJ -FontName $FontName
+            Release-ComObjectSafe $rngJ
+            $ws07.Range("D${r07}:D${jEnd}").NumberFormat = '#,##0'
+            $ws07.Range("E${r07}:G${jEnd}").NumberFormat = '#,##0.00'
+            $ws07.Range("H${r07}:I${jEnd}").WrapText = $true
+            Add-ExcelRiskConditionalFormatting -Sheet $ws07 -Col 1 -StartRow $r07 -EndRow $jEnd
+            Set-ExcelZebraShading -Sheet $ws07 -StartRow $r07 -EndRow $jEnd -LastCol 9
+        }
+        else {
+            $ws07.Range("A${r07}:I${r07}").Merge()
+            $ws07.Cells.Item($r07, 1).Value2 = 'JBoss EAP / オフヒープの閾値超過項目は検出されませんでした。'
+        }
+        Set-ExcelColumnWidths -Sheet $ws07 -Widths @(11, 24, 34, 24, 30, 16, 15, 36, 46)
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws07 -TabColorHex '#6A1B9A'
+
+        # =====================================================================
+        # Sheet 08: スナップショット比較一覧
+        # =====================================================================
+        Set-ExcelBanner -Sheet $ws08 `
+            -Title '入力スナップショット監査ログ (性能試験エビデンス一覧)' `
+            -Subtitle '本レポートのインプットとなったHPROF / GC.class_histogramファイルのメタデータと解析所要時間一覧です。' `
+            -SpanCols 13 -FontName $FontName
+        Set-ExcelTableHeader -Sheet $ws08 -Row 4 -Headers @('順', 'スナップショットID', 'フェーズ', '入力種別', 'ファイル名', 'ファイルサイズ(MB)', '取得日時(UTC)', '総オブジェクト数', '総ヒープ(MB)', 'WAR/APP(MB)', 'クラス数', '解析モード / 所要(秒)', '警告・備考') -FontName $FontName -RowHeight 26
+
+        if ($sCount -gt 0) {
+            $mat8 = New-Object 'object[,]' $sCount, 13
+            for ($i = 0; $i -lt $sCount; $i++) {
+                $s = $Report.Snapshots[$i]
+                $mat8[$i, 0]  = $i + 1
+                $mat8[$i, 1]  = Protect-ExcelCellText $s.SnapshotId
+                $mat8[$i, 2]  = $s.Phase
+                $mat8[$i, 3]  = $s.SourceType
+                $mat8[$i, 4]  = Protect-ExcelCellText $s.FileName
+                $mat8[$i, 5]  = ConvertTo-MbValue $s.FileSizeBytes
+                $mat8[$i, 6]  = $s.TimestampUtc.ToString('yyyy-MM-dd HH:mm:ss')
+                $mat8[$i, 7]  = [double]$s.TotalInstances
+                $mat8[$i, 8]  = ConvertTo-MbValue $s.TotalBytes
+                $mat8[$i, 9]  = ConvertTo-MbValue $s.WarAppBytes
+                $mat8[$i, 10] = $s.ClassCount
+                $mat8[$i, 11] = "{0} ({1:0.00}s)" -f $s.AnalysisMode, $s.ParseSeconds
+                $mat8[$i, 12] = if ($s.Warnings.Count -gt 0) { Protect-ExcelCellText ([string]::Join(' / ', $s.Warnings.ToArray())) } else { '-' }
+            }
+            $r08End = 4 + $sCount
+            $rng8 = Write-ExcelBulkMatrix -Sheet $ws08 -StartRow 5 -StartCol 1 -Matrix $mat8 -FontName $FontName
+            Release-ComObjectSafe $rng8
+            $ws08.Range("F5:F${r08End}").NumberFormat = '#,##0.00'
+            $ws08.Range("H5:H${r08End}").NumberFormat = '#,##0'
+            $ws08.Range("I5:J${r08End}").NumberFormat = '#,##0.00'
+            $ws08.Range("K5:K${r08End}").NumberFormat = '#,##0'
+            $ws08.Range("M5:M${r08End}").WrapText = $true
+
+            # 集計行 (英語Formula使用: 日本語Excelでも自動ローカライズされる)
+            $sumRow = $r08End + 1
+            $ws08.Cells.Item($sumRow, 1).Value2 = '集計'
+            $ws08.Cells.Item($sumRow, 2).Value2 = '合計 / 最大'
+            $ws08.Cells.Item($sumRow, 6).Formula = "=SUM(F5:F${r08End})"
+            $ws08.Cells.Item($sumRow, 9).Formula = "=MAX(I5:I${r08End})"
+            $ws08.Cells.Item($sumRow, 10).Formula = "=MAX(J5:J${r08End})"
+            $sumRng = $ws08.Range("A${sumRow}:M${sumRow}")
+            $sumRng.Font.Name = $FontName
+            $sumRng.Font.Bold = $true
+            $sumRng.Interior.Color = ConvertTo-ExcelBgrColor '#EDF2F8'
+            $sumRng.Borders.LineStyle = $script:XL_CONTINUOUS
+            $ws08.Range("F${sumRow}:F${sumRow}").NumberFormat = '#,##0.00'
+            $ws08.Range("I${sumRow}:J${sumRow}").NumberFormat = '#,##0.00'
+            Release-ComObjectSafe $sumRng
+        }
+        Set-ExcelColumnWidths -Sheet $ws08 -Widths @(6, 22, 12, 13, 30, 15, 20, 16, 13, 13, 11, 24, 38)
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws08 -TabColorHex '#546E7A' -FreezeRow 4
+
+        # =====================================================================
+        # Sheet 09: 分析ガイド・凡例
+        # =====================================================================
+        Set-ExcelBanner -Sheet $ws09 `
+            -Title '分析指標・判定基準・JBoss EAP 8.1.9 / ECS メモリリーク調査プレイブック' `
+            -Subtitle '本Excelレポートの各指標の読み方と、原因プログラム特定〜修正までの標準手順をまとめています。' `
+            -SpanCols 4 -FontName $FontName
+        Set-ExcelTableHeader -Sheet $ws09 -Row 4 -Headers @('指標 / 項目', '計算定義・意味', 'リーク判定の目安', '実務での確認ポイント') -FontName $FontName -RowHeight 24
+
+        $guideRows = @(
+            @('Shallow Size (MB)', 'そのクラス/オブジェクト自体が直接消費するヒープ容量（参照先は含まない）。', 'byte[] / String / HashMap$Node が上位になりやすい。', 'Shallowだけでは真犯人が分からないため、必ずRetained SizeとGC Root経路を確認する。'),
+            @('Retained Size (MB)', 'Dominator Treeに基づき、そのオブジェクトがGC解放された場合に連鎖的に解放される総メモリ量。', 'ヒープ全体の 10% 以上を占めるオブジェクト/Staticフィールドは最優先調査対象。', '04_HPROF_Dominator分析の「蓄積点 (Accumulation Point)」と「GC Root経路」からコード行を特定。'),
+            @('試験後残存率 (Unreclaimed Ratio)', '(After - Before) ÷ (During Peak - Before)。負荷中に増加した分のうち、試験終了後も解放されずに残った割合。', '70%以上 = 強いリーク兆候 / 20%未満 = 一過性負荷(正常にGC解放済)。', '試験終了後に jcmd <pid> GC.run を1〜2回実行してからAfterダンプを取得すると精度が最大化します。'),
+            @('単調増加率 (Monotonicity)', '連続するスナップショット間(T0→T1→T2...)で一貫して増加した区間の割合。', '3時点以上で 75%〜100% 増加し続けるクラスは典型的なスローリーク。', '5〜10分おきに GC.class_histogram を複数取得してトレンドを見ると確実です。'),
+            @('WAR 自動判別 (ModuleClassLoader)', 'JBoss EAP 8.1.9 の org.jboss.modules.ModuleClassLoader から deployment.<app>.war を自動解決。', 'WAR:<app.war> レイヤーの増加・高Retainedはアプリコード修正で直接解決可能。', '同一WARのModuleClassLoaderが2個以上ある場合は再デプロイ時のClassLoaderリーク(CRITICAL)。'),
+            @('ThreadLocal リーク (Undertow)', 'JBoss Undertowのプールスレッド(default task-*)は常駐するため、ThreadLocal.remove()漏れが永続リークとなる。', 'Workerスレッド上のWARクラス残存・Stale Entry検出時は即修正対象。', 'Servlet Filter / JAX-RS ContainerResponseFilter / CDI Interceptor の finally で必ず remove() を呼ぶ。'),
+            @('Static / Collection リーク', 'WARクラスの static Map / List / Cache や @ApplicationScoped Bean に上限・TTLなしで要素が蓄積するパターン。', '06_Static保持_コレクション分析で要素数・空きスロット率・保持元フィールドを確認。', 'Caffeine / Infinispan 等のサイズ上限・有効期限付きキャッシュへ置換する。'),
+            @('ECS コンテナ OOMKill 対策', 'ヒープ以外(DirectByteBuffer / Metaspace / Native / Thread Stack)の増大でコンテナメモリ上限を超過しSIGKILL(Exit 137)される。', '07_JBoss_WAR特化診断の DirectByteBuffer容量、Zip/Inflater/Stream残存数を確認。', '-XX:MaxRAMPercentage=60〜75% かつ -XX:MaxDirectMemorySize を明示設定し、Stream/Zipのclose漏れを排除する。')
+        )
+        $mat9 = New-Object 'object[,]' $guideRows.Count, 4
+        for ($i = 0; $i -lt $guideRows.Count; $i++) {
+            for ($c = 0; $c -lt 4; $c++) { $mat9[$i, $c] = $guideRows[$i][$c] }
+        }
+        $r09End = 4 + $guideRows.Count
+        $rng9 = Write-ExcelBulkMatrix -Sheet $ws09 -StartRow 5 -StartCol 1 -Matrix $mat9 -FontName $FontName
+        $rng9.WrapText = $true
+        Release-ComObjectSafe $rng9
+        $ws09.Range("A5:A${r09End}").Font.Bold = $true
+        $ws09.Range("A5:A${r09End}").Interior.Color = ConvertTo-ExcelBgrColor '#F5F7FA'
+        for ($r = 5; $r -le $r09End; $r++) { $ws09.Rows.Item($r).RowHeight = 42 }
+        Set-ExcelColumnWidths -Sheet $ws09 -Widths @(28, 44, 38, 52)
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws09 -TabColorHex '#78909C'
+
+        # 先頭シートをアクティブ化して保存
+        $ws01.Activate()
+        try { $excel.Calculation = $script:XL_CALC_AUTOMATIC } catch {}
+        $wb.SaveAs($fullOutPath, $script:XL_OPENXML_WORKBOOK)
+        $wb.Close($false)
+        $excel.Quit()
+
+        return $fullOutPath
+    }
+    finally {
+        [System.Threading.Thread]::CurrentThread.CurrentCulture = $prevCulture
+        foreach ($s in $sheetsToRelease) { Release-ComObjectSafe $s }
+        Release-ComObjectSafe $wb
+        if ($null -ne $excel) {
+            try { $excel.Quit() } catch {}
+            Release-ComObjectSafe $excel
+        }
+        [System.GC]::Collect()
+        [System.GC]::WaitForPendingFinalizers()
+        [System.GC]::Collect()
+    }
+}
+
+Export-ModuleMember -Function Export-HeapAnalysisExcelCom

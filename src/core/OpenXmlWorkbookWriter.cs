@@ -1,0 +1,634 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Xml;
+
+namespace JavaHeapDumpTool
+{
+    // =========================================================================
+    // Pure .NET 4.5+ OpenXML (.xlsx) Writer (C# 5.0, Zero External Dependencies)
+    // Used as -ExcelEngine OpenXml fallback & CI verification engine.
+    // =========================================================================
+
+    public enum XlsxCellStyle
+    {
+        Normal = 0,
+        Title = 1,
+        Subtitle = 2,
+        SectionHeader = 3,
+        TableHeader = 4,
+        DataText = 5,
+        DataTextWrap = 6,
+        DataInt = 7,
+        DataDecimal = 8,
+        DataDeltaDecimal = 9,
+        DataPercent = 10,
+        DataCenter = 11,
+        ZebraText = 12,
+        ZebraTextWrap = 13,
+        ZebraInt = 14,
+        ZebraDecimal = 15,
+        ZebraDeltaDecimal = 16,
+        ZebraPercent = 17,
+        ZebraCenter = 18,
+        BadgeCritical = 19,
+        BadgeHigh = 20,
+        BadgeMedium = 21,
+        BadgeLow = 22,
+        BadgeInfo = 23,
+        KpiLabel = 24,
+        KpiValue = 25,
+        KpiValueCritical = 26,
+        KpiValueHigh = 27,
+        KpiValueLow = 28,
+        WarHighlight = 29,
+        BoldLabel = 30
+    }
+
+    public class XlsxCell
+    {
+        public int Row;
+        public int Col;
+        public object Value;
+        public string Formula;
+        public XlsxCellStyle Style;
+    }
+
+    public class XlsxChartSpec
+    {
+        public string Title;
+        public string ChartType; // "line" or "bar"
+        public int FromCol; // 0-based
+        public int FromRow; // 0-based
+        public int ToCol;
+        public int ToRow;
+        public string CategoryRangeFormula; // e.g. "'01_エグゼクティブサマリー'!$A$22:$A$25"
+        public List<string> SeriesNames;
+        public List<string> SeriesValueFormulas;
+        public List<string> SeriesColorsHex;
+
+        public XlsxChartSpec()
+        {
+            SeriesNames = new List<string>();
+            SeriesValueFormulas = new List<string>();
+            SeriesColorsHex = new List<string>();
+        }
+    }
+
+    public class XlsxSheet
+    {
+        public string Name;
+        public string TabColorHex;
+        public int FreezeRow;
+        public int FreezeCol;
+        public string AutoFilterRange; // e.g. "A4:R104"
+        public Dictionary<int, double> ColumnWidths;
+        public Dictionary<int, double> RowHeights;
+        public List<string> MergedRanges;
+        public List<XlsxChartSpec> Charts;
+        internal SortedDictionary<long, XlsxCell> Cells;
+
+        public XlsxSheet(string name, string tabColorHex)
+        {
+            Name = SanitizeSheetName(name);
+            TabColorHex = tabColorHex;
+            ColumnWidths = new Dictionary<int, double>();
+            RowHeights = new Dictionary<int, double>();
+            MergedRanges = new List<string>();
+            Charts = new List<XlsxChartSpec>();
+            Cells = new SortedDictionary<long, XlsxCell>();
+        }
+
+        private static string SanitizeSheetName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "Sheet";
+            string s = name.Replace(":", "_").Replace("\\", "_").Replace("/", "_")
+                           .Replace("?", "_").Replace("*", "_").Replace("[", "(").Replace("]", ")");
+            if (s.Length > 31) s = s.Substring(0, 31);
+            return s;
+        }
+
+        public void SetCell(int row, int col, object value, XlsxCellStyle style)
+        {
+            long key = ((long)row << 20) | (long)col;
+            Cells[key] = new XlsxCell { Row = row, Col = col, Value = value, Style = style };
+        }
+
+        public void SetFormula(int row, int col, string formula, XlsxCellStyle style)
+        {
+            long key = ((long)row << 20) | (long)col;
+            Cells[key] = new XlsxCell { Row = row, Col = col, Formula = formula, Style = style };
+        }
+
+        public void SetColumnWidth(int col, double width)
+        {
+            ColumnWidths[col] = width;
+        }
+
+        public void SetRowHeight(int row, double height)
+        {
+            RowHeights[row] = height;
+        }
+
+        public void MergeCells(int r1, int c1, int r2, int c2)
+        {
+            MergedRanges.Add(OpenXmlWorkbookWriter.ToCellRef(r1, c1) + ":" + OpenXmlWorkbookWriter.ToCellRef(r2, c2));
+        }
+    }
+
+    public sealed class OpenXmlWorkbookWriter
+    {
+        private readonly List<XlsxSheet> _sheets = new List<XlsxSheet>();
+        private readonly string _fontName;
+
+        public OpenXmlWorkbookWriter(string fontName)
+        {
+            _fontName = string.IsNullOrEmpty(fontName) ? "Meiryo UI" : fontName;
+        }
+
+        public XlsxSheet AddSheet(string name, string tabColorHex)
+        {
+            XlsxSheet s = new XlsxSheet(name, tabColorHex);
+            _sheets.Add(s);
+            return s;
+        }
+
+        public static string ToColLetter(int col)
+        {
+            StringBuilder sb = new StringBuilder();
+            int c = col;
+            while (c > 0)
+            {
+                int rem = (c - 1) % 26;
+                sb.Insert(0, (char)('A' + rem));
+                c = (c - 1) / 26;
+            }
+            return sb.ToString();
+        }
+
+        public static string ToCellRef(int row, int col)
+        {
+            return ToColLetter(col) + row.ToString(CultureInfo.InvariantCulture);
+        }
+
+        private static string CleanXmlString(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            if (s.Length > 32000) s = s.Substring(0, 32000) + "...";
+            StringBuilder sb = new StringBuilder(s.Length);
+            for (int i = 0; i < s.Length; i++)
+            {
+                char ch = s[i];
+                if (ch == 0x9 || ch == 0xA || ch == 0xD || (ch >= 0x20 && ch <= 0xD7FF) || (ch >= 0xE000 && ch <= 0xFFFD))
+                    sb.Append(ch);
+            }
+            return sb.ToString();
+        }
+
+        public void Save(string outputPath)
+        {
+            string dir = Path.GetDirectoryName(outputPath);
+            if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
+            if (File.Exists(outputPath)) File.Delete(outputPath);
+
+            // Count drawings and charts
+            int totalCharts = 0;
+            for (int i = 0; i < _sheets.Count; i++) totalCharts += _sheets[i].Charts.Count;
+
+            using (FileStream fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write))
+            using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Create))
+            {
+                WriteEntry(zip, "[Content_Types].xml", BuildContentTypesXml());
+                WriteEntry(zip, "_rels/.rels", BuildRootRelsXml());
+                WriteEntry(zip, "xl/workbook.xml", BuildWorkbookXml());
+                WriteEntry(zip, "xl/_rels/workbook.xml.rels", BuildWorkbookRelsXml());
+                WriteEntry(zip, "xl/styles.xml", BuildStylesXml());
+
+                int chartCounter = 0;
+                int drawingCounter = 0;
+                for (int i = 0; i < _sheets.Count; i++)
+                {
+                    XlsxSheet sheet = _sheets[i];
+                    int sheetNum = i + 1;
+                    bool hasCharts = sheet.Charts.Count > 0;
+                    int thisDrawingId = hasCharts ? (++drawingCounter) : 0;
+
+                    WriteEntry(zip, string.Format("xl/worksheets/sheet{0}.xml", sheetNum), BuildWorksheetXml(sheet, hasCharts));
+
+                    if (hasCharts)
+                    {
+                        WriteEntry(zip, string.Format("xl/worksheets/_rels/sheet{0}.xml.rels", sheetNum),
+                            BuildSheetRelsXml(thisDrawingId));
+
+                        List<int> sheetChartIds = new List<int>();
+                        for (int c = 0; c < sheet.Charts.Count; c++)
+                        {
+                            chartCounter++;
+                            sheetChartIds.Add(chartCounter);
+                            WriteEntry(zip, string.Format("xl/charts/chart{0}.xml", chartCounter),
+                                BuildChartXml(sheet.Charts[c]));
+                        }
+                        WriteEntry(zip, string.Format("xl/drawings/drawing{0}.xml", thisDrawingId),
+                            BuildDrawingXml(sheet.Charts, sheetChartIds));
+                        WriteEntry(zip, string.Format("xl/drawings/_rels/drawing{0}.xml.rels", thisDrawingId),
+                            BuildDrawingRelsXml(sheetChartIds));
+                    }
+                }
+            }
+        }
+
+        private static void WriteEntry(ZipArchive zip, string path, string content)
+        {
+            ZipArchiveEntry entry = zip.CreateEntry(path, CompressionLevel.Optimal);
+            using (StreamWriter sw = new StreamWriter(entry.Open(), new UTF8Encoding(false)))
+            {
+                sw.Write(content);
+            }
+        }
+
+        private string BuildContentTypesXml()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<Types xmlns=\"http://schemas.openxmlformats.org/package/2006/content-types\">");
+            sb.Append("<Default Extension=\"rels\" ContentType=\"application/vnd.openxmlformats-package.relationships+xml\"/>");
+            sb.Append("<Default Extension=\"xml\" ContentType=\"application/xml\"/>");
+            sb.Append("<Override PartName=\"/xl/workbook.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.sheet.main+xml\"/>");
+            sb.Append("<Override PartName=\"/xl/styles.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.styles+xml\"/>");
+            int drawId = 0;
+            int chartId = 0;
+            for (int i = 0; i < _sheets.Count; i++)
+            {
+                sb.AppendFormat("<Override PartName=\"/xl/worksheets/sheet{0}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>", i + 1);
+                if (_sheets[i].Charts.Count > 0)
+                {
+                    drawId++;
+                    sb.AppendFormat("<Override PartName=\"/xl/drawings/drawing{0}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>", drawId);
+                    for (int c = 0; c < _sheets[i].Charts.Count; c++)
+                    {
+                        chartId++;
+                        sb.AppendFormat("<Override PartName=\"/xl/charts/chart{0}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawingml.chart+xml\"/>", chartId);
+                    }
+                }
+            }
+            sb.Append("</Types>");
+            return sb.ToString();
+        }
+
+        private static string BuildRootRelsXml()
+        {
+            return "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+                   "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+                   "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/officeDocument\" Target=\"xl/workbook.xml\"/>" +
+                   "</Relationships>";
+        }
+
+        private string BuildWorkbookXml()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<workbook xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+            sb.Append("<sheets>");
+            for (int i = 0; i < _sheets.Count; i++)
+            {
+                sb.AppendFormat("<sheet name=\"{0}\" sheetId=\"{1}\" r:id=\"rId{1}\"/>",
+                    EscapeXmlAttr(_sheets[i].Name), i + 1);
+            }
+            sb.Append("</sheets></workbook>");
+            return sb.ToString();
+        }
+
+        private string BuildWorkbookRelsXml()
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+            for (int i = 0; i < _sheets.Count; i++)
+            {
+                sb.AppendFormat("<Relationship Id=\"rId{0}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/worksheet\" Target=\"worksheets/sheet{0}.xml\"/>", i + 1);
+            }
+            sb.AppendFormat("<Relationship Id=\"rId{0}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/styles\" Target=\"styles.xml\"/>", _sheets.Count + 1);
+            sb.Append("</Relationships>");
+            return sb.ToString();
+        }
+
+        private string BuildStylesXml()
+        {
+            string f = EscapeXmlAttr(_fontName);
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<styleSheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\">");
+
+            // Custom Number Formats
+            sb.Append("<numFmts count=\"4\">");
+            sb.Append("<numFmt numFmtId=\"164\" formatCode=\"#,##0\"/>");
+            sb.Append("<numFmt numFmtId=\"165\" formatCode=\"#,##0.00\"/>");
+            sb.Append("<numFmt numFmtId=\"166\" formatCode=\"+#,##0.00;-#,##0.00;0.00\"/>");
+            sb.Append("<numFmt numFmtId=\"167\" formatCode=\"0.0%\"/>");
+            sb.Append("</numFmts>");
+
+            // Fonts (0..10)
+            sb.Append("<fonts count=\"11\">");
+            sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FF1F2937\"/><name val=\"{0}\"/></font>", f); // 0 Normal
+            sb.AppendFormat("<font><b/><sz val=\"15\"/><color rgb=\"FFFFFFFF\"/><name val=\"{0}\"/></font>", f); // 1 Title White
+            sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FFD9E1F2\"/><name val=\"{0}\"/></font>", f); // 2 Subtitle Light
+            sb.AppendFormat("<font><b/><sz val=\"11\"/><color rgb=\"FF1F4E79\"/><name val=\"{0}\"/></font>", f); // 3 Section Navy
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FFFFFFFF\"/><name val=\"{0}\"/></font>", f); // 4 Table Header White
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF9C0006\"/><name val=\"{0}\"/></font>", f); // 5 Critical Red
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF9C6500\"/><name val=\"{0}\"/></font>", f); // 6 High Amber
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF7F6000\"/><name val=\"{0}\"/></font>", f); // 7 Medium Ochre
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF006100\"/><name val=\"{0}\"/></font>", f); // 8 Low Green
+            sb.AppendFormat("<font><b/><sz val=\"14\"/><color rgb=\"FF1F4E79\"/><name val=\"{0}\"/></font>", f); // 9 KPI Value
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF1F2937\"/><name val=\"{0}\"/></font>", f); // 10 Bold Label
+            sb.Append("</fonts>");
+
+            // Fills (0..11)
+            sb.Append("<fills count=\"12\">");
+            sb.Append("<fill><patternFill patternType=\"none\"/></fill>"); // 0
+            sb.Append("<fill><patternFill patternType=\"gray125\"/></fill>"); // 1
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF1F4E79\"/></patternFill></fill>"); // 2 Deep Navy
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFD9E1F2\"/></patternFill></fill>"); // 3 Soft Blue
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF5F7FA\"/></patternFill></fill>"); // 4 Zebra Gray
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFC7CE\"/></patternFill></fill>"); // 5 Critical Pink/Red
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFEB9C\"/></patternFill></fill>"); // 6 High Orange/Yellow
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFF2CC\"/></patternFill></fill>"); // 7 Medium Pale Yellow
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFC6EFCE\"/></patternFill></fill>"); // 8 Low Green
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFE9ECEF\"/></patternFill></fill>"); // 9 Info Gray
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFEDF2F8\"/></patternFill></fill>"); // 10 KPI Bg
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFE8F4FD\"/></patternFill></fill>"); // 11 WAR Highlight
+            sb.Append("</fills>");
+
+            // Borders (0..2)
+            sb.Append("<borders count=\"3\">");
+            sb.Append("<border><left/><right/><top/><bottom/><diagonal/></border>"); // 0 None
+            sb.Append("<border><left style=\"thin\"><color rgb=\"FFD0D7DE\"/></left><right style=\"thin\"><color rgb=\"FFD0D7DE\"/></right><top style=\"thin\"><color rgb=\"FFD0D7DE\"/></top><bottom style=\"thin\"><color rgb=\"FFD0D7DE\"/></bottom><diagonal/></border>"); // 1 Thin Grid
+            sb.Append("<border><left style=\"medium\"><color rgb=\"FF1F4E79\"/></left><right style=\"medium\"><color rgb=\"FF1F4E79\"/></right><top style=\"medium\"><color rgb=\"FF1F4E79\"/></top><bottom style=\"medium\"><color rgb=\"FF1F4E79\"/></bottom><diagonal/></border>"); // 2 KPI Box
+            sb.Append("</borders>");
+
+            sb.Append("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
+
+            // CellXfs matching XlsxCellStyle enum 0..30
+            sb.Append("<cellXfs count=\"31\">");
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"); // 0 Normal
+            sb.Append("<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 1 Title
+            sb.Append("<xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 2 Subtitle
+            sb.Append("<xf numFmtId=\"0\" fontId=\"3\" fillId=\"3\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 3 SectionHeader
+            sb.Append("<xf numFmtId=\"0\" fontId=\"4\" fillId=\"2\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 4 TableHeader
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 5 DataText
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 6 DataTextWrap
+            sb.Append("<xf numFmtId=\"164\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf>"); // 7 DataInt
+            sb.Append("<xf numFmtId=\"165\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf>"); // 8 DataDecimal
+            sb.Append("<xf numFmtId=\"166\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf>"); // 9 DataDeltaDecimal
+            sb.Append("<xf numFmtId=\"167\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf>"); // 10 DataPercent
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"); // 11 DataCenter
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 12 ZebraText
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 13 ZebraTextWrap
+            sb.Append("<xf numFmtId=\"164\" fontId=\"0\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf>"); // 14 ZebraInt
+            sb.Append("<xf numFmtId=\"165\" fontId=\"0\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf>"); // 15 ZebraDecimal
+            sb.Append("<xf numFmtId=\"166\" fontId=\"0\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf>"); // 16 ZebraDeltaDecimal
+            sb.Append("<xf numFmtId=\"167\" fontId=\"0\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf>"); // 17 ZebraPercent
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"); // 18 ZebraCenter
+            sb.Append("<xf numFmtId=\"0\" fontId=\"5\" fillId=\"5\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"); // 19 BadgeCritical
+            sb.Append("<xf numFmtId=\"0\" fontId=\"6\" fillId=\"6\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"); // 20 BadgeHigh
+            sb.Append("<xf numFmtId=\"0\" fontId=\"7\" fillId=\"7\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"); // 21 BadgeMedium
+            sb.Append("<xf numFmtId=\"0\" fontId=\"8\" fillId=\"8\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"); // 22 BadgeLow
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"9\" borderId=\"1\" xfId=\"0\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"); // 23 BadgeInfo
+            sb.Append("<xf numFmtId=\"0\" fontId=\"10\" fillId=\"3\" borderId=\"2\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"); // 24 KpiLabel
+            sb.Append("<xf numFmtId=\"0\" fontId=\"9\" fillId=\"10\" borderId=\"2\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 25 KpiValue
+            sb.Append("<xf numFmtId=\"0\" fontId=\"5\" fillId=\"5\" borderId=\"2\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 26 KpiValueCritical
+            sb.Append("<xf numFmtId=\"0\" fontId=\"6\" fillId=\"6\" borderId=\"2\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 27 KpiValueHigh
+            sb.Append("<xf numFmtId=\"0\" fontId=\"8\" fillId=\"8\" borderId=\"2\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 28 KpiValueLow
+            sb.Append("<xf numFmtId=\"0\" fontId=\"10\" fillId=\"11\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 29 WarHighlight
+            sb.Append("<xf numFmtId=\"0\" fontId=\"10\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 30 BoldLabel
+            sb.Append("</cellXfs>");
+
+            sb.Append("</styleSheet>");
+            return sb.ToString();
+        }
+
+        private string BuildWorksheetXml(XlsxSheet sheet, bool hasCharts)
+        {
+            StringBuilder sb = new StringBuilder(65536);
+            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+
+            if (!string.IsNullOrEmpty(sheet.TabColorHex))
+            {
+                string rgb = sheet.TabColorHex.TrimStart('#');
+                if (rgb.Length == 6) rgb = "FF" + rgb;
+                sb.AppendFormat("<sheetPr><tabColor rgb=\"{0}\"/><pageSetUpPr fitToPage=\"1\"/></sheetPr>", rgb);
+            }
+            else
+            {
+                sb.Append("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>");
+            }
+
+            sb.Append("<sheetViews><sheetView workbookViewId=\"0\">");
+            if (sheet.FreezeRow > 0 || sheet.FreezeCol > 0)
+            {
+                string topLeft = ToCellRef(sheet.FreezeRow + 1, sheet.FreezeCol + 1);
+                sb.Append("<pane");
+                if (sheet.FreezeCol > 0) sb.AppendFormat(" xSplit=\"{0}\"", sheet.FreezeCol);
+                if (sheet.FreezeRow > 0) sb.AppendFormat(" ySplit=\"{0}\"", sheet.FreezeRow);
+                sb.AppendFormat(" topLeftCell=\"{0}\" activePane=\"bottomLeft\" state=\"frozen\"/>", topLeft);
+            }
+            sb.Append("</sheetView></sheetViews>");
+
+            if (sheet.ColumnWidths.Count > 0)
+            {
+                sb.Append("<cols>");
+                List<int> colKeys = new List<int>(sheet.ColumnWidths.Keys);
+                colKeys.Sort();
+                for (int i = 0; i < colKeys.Count; i++)
+                {
+                    int c = colKeys[i];
+                    sb.AppendFormat(CultureInfo.InvariantCulture,
+                        "<col min=\"{0}\" max=\"{0}\" width=\"{1:0.##}\" customWidth=\"1\"/>", c, sheet.ColumnWidths[c]);
+                }
+                sb.Append("</cols>");
+            }
+
+            sb.Append("<sheetData>");
+            int currentRow = -1;
+            foreach (KeyValuePair<long, XlsxCell> kv in sheet.Cells)
+            {
+                XlsxCell cell = kv.Value;
+                if (cell.Row != currentRow)
+                {
+                    if (currentRow != -1) sb.Append("</row>");
+                    currentRow = cell.Row;
+                    double rh;
+                    if (sheet.RowHeights.TryGetValue(currentRow, out rh))
+                        sb.AppendFormat(CultureInfo.InvariantCulture, "<row r=\"{0}\" ht=\"{1:0.##}\" customHeight=\"1\">", currentRow, rh);
+                    else
+                        sb.AppendFormat("<row r=\"{0}\">", currentRow);
+                }
+
+                string cellRef = ToCellRef(cell.Row, cell.Col);
+                int styleId = (int)cell.Style;
+
+                if (!string.IsNullOrEmpty(cell.Formula))
+                {
+                    sb.AppendFormat("<c r=\"{0}\" s=\"{1}\"><f>{2}</f></c>",
+                        cellRef, styleId, EscapeXmlText(cell.Formula.TrimStart('=')));
+                }
+                else if (cell.Value == null)
+                {
+                    sb.AppendFormat("<c r=\"{0}\" s=\"{1}\"/>", cellRef, styleId);
+                }
+                else if (cell.Value is int || cell.Value is long || cell.Value is double || cell.Value is float || cell.Value is decimal)
+                {
+                    double dv = Convert.ToDouble(cell.Value, CultureInfo.InvariantCulture);
+                    if (double.IsNaN(dv) || double.IsInfinity(dv)) dv = 0.0;
+                    sb.AppendFormat(CultureInfo.InvariantCulture, "<c r=\"{0}\" s=\"{1}\"><v>{2}</v></c>", cellRef, styleId, dv);
+                }
+                else if (cell.Value is bool)
+                {
+                    sb.AppendFormat("<c r=\"{0}\" s=\"{1}\" t=\"inlineStr\"><is><t>{2}</t></is></c>",
+                        cellRef, styleId, ((bool)cell.Value) ? "YES" : "NO");
+                }
+                else
+                {
+                    string txt = CleanXmlString(Convert.ToString(cell.Value, CultureInfo.InvariantCulture));
+                    sb.AppendFormat("<c r=\"{0}\" s=\"{1}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{2}</t></is></c>",
+                        cellRef, styleId, EscapeXmlText(txt));
+                }
+            }
+            if (currentRow != -1) sb.Append("</row>");
+            sb.Append("</sheetData>");
+
+            if (!string.IsNullOrEmpty(sheet.AutoFilterRange))
+                sb.AppendFormat("<autoFilter ref=\"{0}\"/>", sheet.AutoFilterRange);
+
+            if (sheet.MergedRanges.Count > 0)
+            {
+                sb.AppendFormat("<mergeCells count=\"{0}\">", sheet.MergedRanges.Count);
+                for (int i = 0; i < sheet.MergedRanges.Count; i++)
+                    sb.AppendFormat("<mergeCell ref=\"{0}\"/>", sheet.MergedRanges[i]);
+                sb.Append("</mergeCells>");
+            }
+
+            sb.Append("<pageSetup orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/>");
+
+            if (hasCharts)
+                sb.Append("<drawing r:id=\"rId1\"/>");
+
+            sb.Append("</worksheet>");
+            return sb.ToString();
+        }
+
+        private static string BuildSheetRelsXml(int drawingId)
+        {
+            return string.Format(
+                "<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>" +
+                "<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">" +
+                "<Relationship Id=\"rId1\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/drawing\" Target=\"../drawings/drawing{0}.xml\"/>" +
+                "</Relationships>", drawingId);
+        }
+
+        private static string BuildDrawingXml(List<XlsxChartSpec> charts, List<int> chartIds)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">");
+            for (int i = 0; i < charts.Count; i++)
+            {
+                XlsxChartSpec ch = charts[i];
+                sb.Append("<xdr:twoCellAnchor>");
+                sb.AppendFormat("<xdr:from><xdr:col>{0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>", ch.FromCol, ch.FromRow);
+                sb.AppendFormat("<xdr:to><xdr:col>{0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>", ch.ToCol, ch.ToRow);
+                sb.Append("<xdr:graphicFrame macro=\"\">");
+                sb.AppendFormat("<xdr:nvGraphicFramePr><xdr:cNvPr id=\"{0}\" name=\"Chart {0}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>", i + 2);
+                sb.Append("<xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>");
+                sb.Append("<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">");
+                sb.AppendFormat("<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId{0}\"/>", i + 1);
+                sb.Append("</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>");
+            }
+            sb.Append("</xdr:wsDr>");
+            return sb.ToString();
+        }
+
+        private static string BuildDrawingRelsXml(List<int> chartIds)
+        {
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<Relationships xmlns=\"http://schemas.openxmlformats.org/package/2006/relationships\">");
+            for (int i = 0; i < chartIds.Count; i++)
+            {
+                sb.AppendFormat("<Relationship Id=\"rId{0}\" Type=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships/chart\" Target=\"../charts/chart{1}.xml\"/>", i + 1, chartIds[i]);
+            }
+            sb.Append("</Relationships>");
+            return sb.ToString();
+        }
+
+        private static string BuildChartXml(XlsxChartSpec spec)
+        {
+            string[] defaultPalette = new string[] { "1F4E79", "C00000", "2E75B6", "ED7D31", "70AD47" };
+            bool isBar = string.Equals(spec.ChartType, "bar", StringComparison.OrdinalIgnoreCase);
+
+            StringBuilder sb = new StringBuilder();
+            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">");
+            sb.Append("<c:chart>");
+            sb.Append("<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:r><a:rPr lang=\"ja-JP\" sz=\"1100\" b=\"1\"/><a:t>");
+            sb.Append(EscapeXmlText(spec.Title ?? "Chart"));
+            sb.Append("</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>");
+            sb.Append("<c:plotArea><c:layout/>");
+
+            if (isBar)
+            {
+                sb.Append("<c:barChart><c:barDir val=\"bar\"/><c:grouping val=\"clustered\"/>");
+            }
+            else
+            {
+                sb.Append("<c:lineChart><c:grouping val=\"standard\"/>");
+            }
+
+            for (int s = 0; s < spec.SeriesValueFormulas.Count; s++)
+            {
+                string color = (spec.SeriesColorsHex != null && s < spec.SeriesColorsHex.Count && !string.IsNullOrEmpty(spec.SeriesColorsHex[s]))
+                    ? spec.SeriesColorsHex[s].TrimStart('#')
+                    : defaultPalette[s % defaultPalette.Length];
+                string sName = (spec.SeriesNames != null && s < spec.SeriesNames.Count) ? spec.SeriesNames[s] : ("Series " + (s + 1));
+
+                sb.AppendFormat("<c:ser><c:idx val=\"{0}\"/><c:order val=\"{0}\"/>", s);
+                sb.AppendFormat("<c:tx><c:v>{0}</c:v></c:tx>", EscapeXmlText(sName));
+                if (isBar)
+                    sb.AppendFormat("<c:spPr><a:solidFill><a:srgbClr val=\"{0}\"/></a:solidFill></c:spPr>", color);
+                else
+                    sb.AppendFormat("<c:spPr><a:ln w=\"25400\"><a:solidFill><a:srgbClr val=\"{0}\"/></a:solidFill></a:ln></c:spPr><c:marker><c:symbol val=\"circle\"/><c:size val=\"6\"/></c:marker>", color);
+
+                sb.AppendFormat("<c:cat><c:strRef><c:f>{0}</c:f></c:strRef></c:cat>", EscapeXmlText(spec.CategoryRangeFormula));
+                sb.AppendFormat("<c:val><c:numRef><c:f>{0}</c:f></c:numRef></c:val>", EscapeXmlText(spec.SeriesValueFormulas[s]));
+                sb.Append("</c:ser>");
+            }
+
+            sb.Append("<c:axId val=\"1001\"/><c:axId val=\"1002\"/>");
+            sb.Append(isBar ? "</c:barChart>" : "</c:lineChart>");
+
+            sb.Append("<c:catAx><c:axId val=\"1001\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>");
+            sb.AppendFormat("<c:axPos val=\"{0}\"/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"1002\"/><c:crosses val=\"autoZero\"/></c:catAx>", isBar ? "l" : "b");
+            sb.Append("<c:valAx><c:axId val=\"1002\"/><c:scaling><c:orientation val=\"minMax\"/></c:scaling><c:delete val=\"0\"/>");
+            sb.AppendFormat("<c:axPos val=\"{0}\"/><c:majorGridlines/><c:tickLblPos val=\"nextTo\"/><c:crossAx val=\"1001\"/><c:crosses val=\"autoZero\"/></c:valAx>", isBar ? "b" : "l");
+
+            sb.Append("</c:plotArea>");
+            sb.Append("<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>");
+            sb.Append("<c:plotVisOnly val=\"1\"/></c:chart></c:chartSpace>");
+            return sb.ToString();
+        }
+
+        private static string EscapeXmlText(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+        }
+
+        private static string EscapeXmlAttr(string s)
+        {
+            return EscapeXmlText(s).Replace("\"", "&quot;").Replace("'", "&apos;");
+        }
+    }
+}

@@ -1,0 +1,1075 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace JavaHeapDumpTool
+{
+    // =========================================================================
+    // Histogram & Unified Snapshot Models
+    // =========================================================================
+
+    public class HistogramEntry
+    {
+        public int Rank { get; set; }
+        public long Instances { get; set; }
+        public long Bytes { get; set; }
+        public string RawClassName { get; set; }
+        public string ClassName { get; set; }
+        public string ModuleName { get; set; }
+        public string Layer { get; set; }
+        public string ClassLoaderName { get; set; }
+        public long RetainedBytes { get; set; }
+    }
+
+    public class SnapshotData
+    {
+        public string SnapshotId { get; set; }
+        public string FilePath { get; set; }
+        public string FileName { get; set; }
+        public string SourceType { get; set; } // "HPROF" or "HISTOGRAM"
+        public string Phase { get; set; }      // "Before", "During", "After", "Unknown"
+        public int SequenceOrder { get; set; }
+        public DateTime TimestampUtc { get; set; }
+        public long FileSizeBytes { get; set; }
+        public long TotalInstances { get; set; }
+        public long TotalBytes { get; set; }
+        public long WarAppBytes { get; set; }
+        public long JBossBytes { get; set; }
+        public long ThirdPartyBytes { get; set; }
+        public long JdkBytes { get; set; }
+        public int ClassCount { get; set; }
+        public string AnalysisMode { get; set; }
+        public double ParseSeconds { get; set; }
+        public List<string> Warnings { get; set; }
+        public Dictionary<string, HistogramEntry> Classes { get; set; }
+        public HprofAnalysisResult HprofDetail { get; set; }
+
+        public SnapshotData()
+        {
+            Warnings = new List<string>();
+            Classes = new Dictionary<string, HistogramEntry>(StringComparer.Ordinal);
+        }
+    }
+
+    public class TimeSeriesClassRow
+    {
+        public int Rank { get; set; }
+        public string RiskLevel { get; set; }
+        public int LeakScore { get; set; }
+        public string ClassName { get; set; }
+        public string Layer { get; set; }
+        public string ClassLoaderName { get; set; }
+        public string PackagePrefix { get; set; }
+
+        // Per-snapshot aligned arrays (indexed 0..SnapshotCount-1)
+        public long[] SnapshotInstances { get; set; }
+        public long[] SnapshotBytes { get; set; }
+
+        // Key phase metrics
+        public long BeforeInstances { get; set; }
+        public long BeforeBytes { get; set; }
+        public long PeakDuringInstances { get; set; }
+        public long PeakDuringBytes { get; set; }
+        public long AfterInstances { get; set; }
+        public long AfterBytes { get; set; }
+
+        public long DeltaBeforeToDuringBytes { get; set; }
+        public long DeltaDuringToAfterBytes { get; set; }
+        public long NetGrowthBytes { get; set; }
+        public long NetGrowthInstances { get; set; }
+        public double GrowthPercent { get; set; }         // e.g. 250.0 (or 999999 for NEW)
+        public bool IsNewClass { get; set; }
+        public double UnreclaimedRatio { get; set; }      // 0.0..2.0 (After-Before)/(PeakDuring-Before)
+        public double MonotonicityRatio { get; set; }     // 0.0..1.0
+
+        // HPROF enriched metrics
+        public long BeforeRetainedBytes { get; set; }
+        public long LatestRetainedBytes { get; set; }
+        public long RetainedDeltaBytes { get; set; }
+        public double LatestRetainedPercent { get; set; }
+        public string SuspectedHolder { get; set; }
+        public string ShortestPathToGcRoot { get; set; }
+        public string Diagnosis { get; set; }
+    }
+
+    public class ExecutiveFinding
+    {
+        public int Priority { get; set; }
+        public string Severity { get; set; }
+        public string Category { get; set; }
+        public string TargetProgram { get; set; }
+        public string EvidenceSummary { get; set; }
+        public string RootCausePath { get; set; }
+        public string RecommendedAction { get; set; }
+    }
+
+    public class CombinedAnalysisReport
+    {
+        public string EnvironmentName { get; set; }
+        public DateTime GeneratedAtLocal { get; set; }
+        public string OverallVerdict { get; set; } // "CRITICAL", "HIGH", "MEDIUM", "LOW"
+        public string OverallVerdictJa { get; set; }
+        public bool HasHprof { get; set; }
+        public bool HasMultipleSnapshots { get; set; }
+        public bool HasDuringPhase { get; set; }
+        public int BeforeSnapshotIndex { get; set; }
+        public int PeakDuringSnapshotIndex { get; set; }
+        public int AfterSnapshotIndex { get; set; }
+
+        public long BaselineTotalBytes { get; set; }
+        public long PeakTotalBytes { get; set; }
+        public long FinalTotalBytes { get; set; }
+        public long NetTotalHeapGrowthBytes { get; set; }
+        public double TotalUnreclaimedRatio { get; set; }
+        public long BaselineWarBytes { get; set; }
+        public long FinalWarBytes { get; set; }
+        public long NetWarGrowthBytes { get; set; }
+
+        public List<string> DetectedWars { get; set; }
+        public List<SnapshotData> Snapshots { get; set; }
+        public HprofAnalysisResult PrimaryHprof { get; set; }
+        public HprofAnalysisResult BaselineHprof { get; set; }
+        public List<ExecutiveFinding> Findings { get; set; }
+        public List<TimeSeriesClassRow> LeakSuspects { get; set; }
+        public List<TimeSeriesClassRow> TimeSeriesRows { get; set; }
+
+        public CombinedAnalysisReport()
+        {
+            DetectedWars = new List<string>();
+            Snapshots = new List<SnapshotData>();
+            Findings = new List<ExecutiveFinding>();
+            LeakSuspects = new List<TimeSeriesClassRow>();
+            TimeSeriesRows = new List<TimeSeriesClassRow>();
+            BeforeSnapshotIndex = 0;
+            PeakDuringSnapshotIndex = -1;
+            AfterSnapshotIndex = 0;
+        }
+    }
+
+    // =========================================================================
+    // OpenJDK 21 GC.class_histogram (.txt) Parser
+    // =========================================================================
+
+    public static class HistogramParser
+    {
+        private static readonly Regex AnsiRegex = new Regex(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
+        // Matches: "   1:         87466        7249600  [B (java.base@21.0.13.0.3)"
+        // Also handles classes without module suffix and optional trailing whitespace/CR
+        private static readonly Regex RowRegex = new Regex(
+            @"^\s*(\d+):\s+(\d+)\s+(\d+)\s+(\S+)(?:\s+\(([^)]+)\))?\s*$",
+            RegexOptions.Compiled);
+        private static readonly Regex TotalRegex = new Regex(
+            @"^\s*Total\s+(\d+)\s+(\d+)\s*$",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+
+        public static SnapshotData ParseFile(string filePath, string phase, string snapshotId, DateTime? explicitTimestampUtc, AnalysisOptions opts)
+        {
+            DateTime start = DateTime.UtcNow;
+            FileInfo fi = new FileInfo(filePath);
+            if (!fi.Exists) throw new FileNotFoundException("Histogram file not found.", filePath);
+
+            SnapshotData snap = new SnapshotData();
+            snap.FilePath = filePath;
+            snap.FileName = fi.Name;
+            snap.SnapshotId = string.IsNullOrEmpty(snapshotId) ? Path.GetFileNameWithoutExtension(fi.Name) : snapshotId;
+            snap.SourceType = "HISTOGRAM";
+            snap.Phase = string.IsNullOrEmpty(phase) ? "Unknown" : phase;
+            snap.TimestampUtc = explicitTimestampUtc.HasValue ? explicitTimestampUtc.Value : fi.LastWriteTimeUtc;
+            snap.FileSizeBytes = fi.Length;
+            snap.AnalysisMode = "Histogram-Text";
+
+            long sumInstances = 0;
+            long sumBytes = 0;
+            long declaredTotalInst = -1;
+            long declaredTotalBytes = -1;
+            int parsedRows = 0;
+
+            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
+            using (Stream input = filePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)
+                ? (Stream)new GZipStream(fs, CompressionMode.Decompress, false)
+                : (Stream)fs)
+            // detectEncodingFromByteOrderMarks=true handles BOTH Linux UTF-8 and Windows PowerShell 5.1 '>' UTF-16LE output!
+            using (StreamReader sr = new StreamReader(input, Encoding.UTF8, true, 65536))
+            {
+                string line;
+                while ((line = sr.ReadLine()) != null)
+                {
+                    if (line.Length == 0) continue;
+                    if (line.IndexOf('\x1B') >= 0) line = AnsiRegex.Replace(line, "");
+                    line = line.TrimEnd('\r', '\n');
+                    if (line.Length == 0) continue;
+
+                    Match m = RowRegex.Match(line);
+                    if (m.Success)
+                    {
+                        int rank = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
+                        long inst = long.Parse(m.Groups[2].Value, CultureInfo.InvariantCulture);
+                        long bytes = long.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture);
+                        string rawCls = m.Groups[4].Value;
+                        string mod = m.Groups[5].Success ? m.Groups[5].Value : "";
+
+                        // Normalize JDK 21 hidden lambda class suffixes ONLY if desired? Keep exact class name
+                        // so identical classes across snapshots of the same JVM run match 1:1.
+                        string formatted = ClassClassifier.FormatJvmClassName(rawCls);
+                        string layer = ClassClassifier.ClassifyLayer(formatted, "", opts);
+
+                        HistogramEntry existing;
+                        if (snap.Classes.TryGetValue(formatted, out existing))
+                        {
+                            existing.Instances += inst;
+                            existing.Bytes += bytes;
+                        }
+                        else
+                        {
+                            snap.Classes[formatted] = new HistogramEntry
+                            {
+                                Rank = rank,
+                                Instances = inst,
+                                Bytes = bytes,
+                                RawClassName = rawCls,
+                                ClassName = formatted,
+                                ModuleName = mod,
+                                Layer = layer,
+                                ClassLoaderName = string.IsNullOrEmpty(mod) ? "" : mod
+                            };
+                        }
+
+                        sumInstances += inst;
+                        sumBytes += bytes;
+                        parsedRows++;
+                        continue;
+                    }
+
+                    Match tm = TotalRegex.Match(line);
+                    if (tm.Success)
+                    {
+                        declaredTotalInst = long.Parse(tm.Groups[1].Value, CultureInfo.InvariantCulture);
+                        declaredTotalBytes = long.Parse(tm.Groups[2].Value, CultureInfo.InvariantCulture);
+                    }
+                }
+            }
+
+            if (parsedRows == 0)
+                snap.Warnings.Add("No valid GC.class_histogram class lines were parsed from this file.");
+
+            snap.TotalInstances = declaredTotalInst >= 0 ? declaredTotalInst : sumInstances;
+            snap.TotalBytes = declaredTotalBytes >= 0 ? declaredTotalBytes : sumBytes;
+            snap.ClassCount = snap.Classes.Count;
+            RecalculateLayerTotals(snap);
+            snap.ParseSeconds = Math.Round((DateTime.UtcNow - start).TotalSeconds, 3);
+            return snap;
+        }
+
+        public static SnapshotData FromHprofResult(HprofAnalysisResult hprof)
+        {
+            SnapshotData snap = new SnapshotData();
+            snap.SnapshotId = hprof.SnapshotId;
+            snap.FilePath = hprof.FilePath;
+            snap.FileName = hprof.FileName;
+            snap.SourceType = "HPROF";
+            snap.Phase = hprof.Phase;
+            snap.TimestampUtc = hprof.TimestampUtc;
+            snap.FileSizeBytes = hprof.FileSizeBytes;
+            snap.TotalInstances = hprof.TotalObjects;
+            snap.TotalBytes = hprof.TotalShallowBytes;
+            snap.AnalysisMode = hprof.AnalysisModeUsed;
+            snap.ParseSeconds = hprof.ParseSeconds;
+            snap.HprofDetail = hprof;
+            snap.Warnings.AddRange(hprof.Warnings);
+
+            int rank = 0;
+            for (int i = 0; i < hprof.ClassStats.Count; i++)
+            {
+                HprofClassStat cs = hprof.ClassStats[i];
+                rank++;
+                HistogramEntry existing;
+                if (snap.Classes.TryGetValue(cs.ClassName, out existing))
+                {
+                    existing.Instances += cs.InstanceCount;
+                    existing.Bytes += cs.ShallowBytes;
+                    existing.RetainedBytes += cs.RetainedBytes;
+                    if (!ClassClassifier.IsActionableAppLayer(existing.Layer) && ClassClassifier.IsActionableAppLayer(cs.Layer))
+                    {
+                        existing.Layer = cs.Layer;
+                        existing.ClassLoaderName = cs.ClassLoaderName;
+                    }
+                }
+                else
+                {
+                    snap.Classes[cs.ClassName] = new HistogramEntry
+                    {
+                        Rank = rank,
+                        Instances = cs.InstanceCount,
+                        Bytes = cs.ShallowBytes,
+                        RetainedBytes = cs.RetainedBytes,
+                        RawClassName = cs.RawName,
+                        ClassName = cs.ClassName,
+                        Layer = cs.Layer,
+                        ClassLoaderName = cs.ClassLoaderName
+                    };
+                }
+            }
+
+            snap.ClassCount = snap.Classes.Count;
+            RecalculateLayerTotals(snap);
+            return snap;
+        }
+
+        public static void RecalculateLayerTotals(SnapshotData snap)
+        {
+            long war = 0, jboss = 0, third = 0, jdk = 0;
+            foreach (HistogramEntry e in snap.Classes.Values)
+            {
+                if (ClassClassifier.IsActionableAppLayer(e.Layer)) war += e.Bytes;
+                else if (e.Layer == "JBOSS_EAP") jboss += e.Bytes;
+                else if (e.Layer != null && e.Layer.StartsWith("3RD_PARTY")) third += e.Bytes;
+                else jdk += e.Bytes;
+            }
+            snap.WarAppBytes = war;
+            snap.JBossBytes = jboss;
+            snap.ThirdPartyBytes = third;
+            snap.JdkBytes = jdk;
+        }
+    }
+
+    // =========================================================================
+    // Multi-Snapshot Time-Series Comparison & Leak Scoring Engine
+    // =========================================================================
+
+    public class ScoringOptions
+    {
+        public string EnvironmentName { get; set; }
+        public int TopSuspects { get; set; }
+        public int TopHistogramClasses { get; set; }
+        public long MinGrowthBytesForAlert { get; set; }
+        public double HighUnreclaimedRatioThreshold { get; set; }
+        public int CriticalThreshold { get; set; }
+        public int HighThreshold { get; set; }
+        public int MediumThreshold { get; set; }
+
+        public ScoringOptions()
+        {
+            EnvironmentName = "ECS / OpenJDK 21 / JBoss EAP 8.1.9";
+            TopSuspects = 100;
+            TopHistogramClasses = 500;
+            MinGrowthBytesForAlert = 1024L * 1024L; // 1 MB
+            HighUnreclaimedRatioThreshold = 0.70;
+            CriticalThreshold = 75;
+            HighThreshold = 55;
+            MediumThreshold = 35;
+        }
+    }
+
+    public static class LeakAnalyzer
+    {
+        public static CombinedAnalysisReport AnalyzeSnapshots(List<SnapshotData> snapshots, ScoringOptions opts)
+        {
+            if (opts == null) opts = new ScoringOptions();
+            CombinedAnalysisReport report = new CombinedAnalysisReport();
+            report.EnvironmentName = opts.EnvironmentName;
+            report.GeneratedAtLocal = DateTime.Now;
+
+            if (snapshots == null || snapshots.Count == 0)
+            {
+                report.OverallVerdict = "INFO";
+                report.OverallVerdictJa = "データなし";
+                return report;
+            }
+
+            // Preserve chronological / sequence order
+            List<SnapshotData> ordered = new List<SnapshotData>(snapshots);
+            ordered.Sort(delegate(SnapshotData a, SnapshotData b)
+            {
+                int cmp = a.SequenceOrder.CompareTo(b.SequenceOrder);
+                if (cmp != 0) return cmp;
+                return a.TimestampUtc.CompareTo(b.TimestampUtc);
+            });
+            report.Snapshots = ordered;
+            report.HasMultipleSnapshots = (ordered.Count >= 2);
+
+            // Identify Primary (latest/After) HPROF and Baseline (earliest/Before) HPROF
+            HprofAnalysisResult primaryHprof = null;
+            HprofAnalysisResult baselineHprof = null;
+            HashSet<string> warSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                if (ordered[i].HprofDetail != null)
+                {
+                    if (baselineHprof == null) baselineHprof = ordered[i].HprofDetail;
+                    primaryHprof = ordered[i].HprofDetail;
+                    for (int w = 0; w < ordered[i].HprofDetail.DetectedWars.Count; w++)
+                        warSet.Add(ordered[i].HprofDetail.DetectedWars[w]);
+                }
+            }
+            if (baselineHprof == primaryHprof) baselineHprof = null;
+
+            report.HasHprof = (primaryHprof != null);
+            report.PrimaryHprof = primaryHprof;
+            report.BaselineHprof = baselineHprof;
+            report.DetectedWars.AddRange(warSet);
+            report.DetectedWars.Sort(StringComparer.OrdinalIgnoreCase);
+
+            // Cross-enrich Histogram text snapshots with WAR ModuleClassLoader attribution from HPROF!
+            Dictionary<string, string> hprofClassLayer = new Dictionary<string, string>(StringComparer.Ordinal);
+            Dictionary<string, string> hprofClassLoader = new Dictionary<string, string>(StringComparer.Ordinal);
+            Dictionary<string, long> primaryRetainedMap = new Dictionary<string, long>(StringComparer.Ordinal);
+            Dictionary<string, long> baselineRetainedMap = new Dictionary<string, long>(StringComparer.Ordinal);
+            HashSet<string> staticHolderTargetClasses = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> threadLocalClasses = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> collectionOwnerClasses = new HashSet<string>(StringComparer.Ordinal);
+
+            if (primaryHprof != null)
+            {
+                for (int i = 0; i < primaryHprof.ClassStats.Count; i++)
+                {
+                    HprofClassStat cs = primaryHprof.ClassStats[i];
+                    if (!hprofClassLayer.ContainsKey(cs.ClassName) || ClassClassifier.IsActionableAppLayer(cs.Layer))
+                    {
+                        hprofClassLayer[cs.ClassName] = cs.Layer;
+                        hprofClassLoader[cs.ClassName] = cs.ClassLoaderName;
+                    }
+                    long prevR;
+                    primaryRetainedMap[cs.ClassName] = primaryRetainedMap.TryGetValue(cs.ClassName, out prevR)
+                        ? (prevR + cs.RetainedBytes) : cs.RetainedBytes;
+                }
+                for (int i = 0; i < primaryHprof.StaticHolders.Count; i++)
+                {
+                    staticHolderTargetClasses.Add(primaryHprof.StaticHolders[i].OwnerClassName);
+                    staticHolderTargetClasses.Add(primaryHprof.StaticHolders[i].TargetClassName);
+                }
+                for (int i = 0; i < primaryHprof.ThreadLocals.Count; i++)
+                {
+                    threadLocalClasses.Add(primaryHprof.ThreadLocals[i].ValueClassName);
+                    threadLocalClasses.Add(primaryHprof.ThreadLocals[i].ThreadLocalKeyClass);
+                }
+                for (int i = 0; i < primaryHprof.OversizedCollections.Count; i++)
+                {
+                    if (!string.IsNullOrEmpty(primaryHprof.OversizedCollections[i].OwnerClassName))
+                        collectionOwnerClasses.Add(primaryHprof.OversizedCollections[i].OwnerClassName);
+                }
+
+                // Propagate HPROF WAR layer info back into all histogram snapshots & recalculate WAR totals!
+                for (int s = 0; s < ordered.Count; s++)
+                {
+                    if (ordered[s].SourceType == "HISTOGRAM")
+                    {
+                        foreach (HistogramEntry entry in ordered[s].Classes.Values)
+                        {
+                            string lyr;
+                            if (hprofClassLayer.TryGetValue(entry.ClassName, out lyr))
+                            {
+                                entry.Layer = lyr;
+                                string cl;
+                                if (hprofClassLoader.TryGetValue(entry.ClassName, out cl))
+                                    entry.ClassLoaderName = cl;
+                            }
+                        }
+                        HistogramParser.RecalculateLayerTotals(ordered[s]);
+                    }
+                }
+            }
+
+            if (baselineHprof != null)
+            {
+                for (int i = 0; i < baselineHprof.ClassStats.Count; i++)
+                {
+                    HprofClassStat cs = baselineHprof.ClassStats[i];
+                    long prevR;
+                    baselineRetainedMap[cs.ClassName] = baselineRetainedMap.TryGetValue(cs.ClassName, out prevR)
+                        ? (prevR + cs.RetainedBytes) : cs.RetainedBytes;
+                }
+            }
+
+            // Identify Before / During(Peak) / After snapshot indices
+            int beforeIdx = 0;
+            int afterIdx = ordered.Count - 1;
+            List<int> duringIndices = new List<int>();
+
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                if (string.Equals(ordered[i].Phase, "Before", StringComparison.OrdinalIgnoreCase))
+                {
+                    beforeIdx = i;
+                    break;
+                }
+            }
+            for (int i = ordered.Count - 1; i >= 0; i--)
+            {
+                if (string.Equals(ordered[i].Phase, "After", StringComparison.OrdinalIgnoreCase))
+                {
+                    afterIdx = i;
+                    break;
+                }
+            }
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                if (string.Equals(ordered[i].Phase, "During", StringComparison.OrdinalIgnoreCase))
+                    duringIndices.Add(i);
+            }
+            // If >= 3 snapshots and no explicit "During" labels, treat middle snapshots as During
+            if (duringIndices.Count == 0 && ordered.Count >= 3)
+            {
+                for (int i = beforeIdx + 1; i < afterIdx; i++) duringIndices.Add(i);
+            }
+
+            int peakDuringIdx = -1;
+            long peakTotalBytes = ordered[beforeIdx].TotalBytes;
+            for (int i = 0; i < duringIndices.Count; i++)
+            {
+                int idx = duringIndices[i];
+                if (peakDuringIdx < 0 || ordered[idx].TotalBytes > peakTotalBytes)
+                {
+                    peakTotalBytes = ordered[idx].TotalBytes;
+                    peakDuringIdx = idx;
+                }
+            }
+
+            report.BeforeSnapshotIndex = beforeIdx;
+            report.PeakDuringSnapshotIndex = peakDuringIdx;
+            report.AfterSnapshotIndex = afterIdx;
+            report.HasDuringPhase = (duringIndices.Count > 0);
+
+            report.BaselineTotalBytes = ordered[beforeIdx].TotalBytes;
+            report.FinalTotalBytes = ordered[afterIdx].TotalBytes;
+            report.PeakTotalBytes = peakDuringIdx >= 0
+                ? Math.Max(peakTotalBytes, Math.Max(report.BaselineTotalBytes, report.FinalTotalBytes))
+                : Math.Max(report.BaselineTotalBytes, report.FinalTotalBytes);
+            report.NetTotalHeapGrowthBytes = report.FinalTotalBytes - report.BaselineTotalBytes;
+
+            report.BaselineWarBytes = ordered[beforeIdx].WarAppBytes;
+            report.FinalWarBytes = ordered[afterIdx].WarAppBytes;
+            report.NetWarGrowthBytes = report.FinalWarBytes - report.BaselineWarBytes;
+
+            if (peakDuringIdx >= 0)
+            {
+                long peakDelta = ordered[peakDuringIdx].TotalBytes - ordered[beforeIdx].TotalBytes;
+                if (peakDelta > 0)
+                    report.TotalUnreclaimedRatio = Math.Max(0.0, Math.Min(2.0, (double)report.NetTotalHeapGrowthBytes / (double)peakDelta));
+                else
+                    report.TotalUnreclaimedRatio = report.NetTotalHeapGrowthBytes > 0 ? 1.0 : 0.0;
+            }
+            else
+            {
+                report.TotalUnreclaimedRatio = report.NetTotalHeapGrowthBytes > 0 ? 1.0 : 0.0;
+            }
+
+            // Gather union of all class names across all snapshots
+            HashSet<string> allClasses = new HashSet<string>(StringComparer.Ordinal);
+            for (int s = 0; s < ordered.Count; s++)
+            {
+                foreach (string cn in ordered[s].Classes.Keys) allClasses.Add(cn);
+            }
+
+            int snapCount = ordered.Count;
+            long finalHeapRef = Math.Max(1L, primaryHprof != null && primaryHprof.ReachableShallowBytes > 0
+                ? primaryHprof.ReachableShallowBytes
+                : report.FinalTotalBytes);
+
+            List<TimeSeriesClassRow> allRows = new List<TimeSeriesClassRow>(allClasses.Count);
+
+            foreach (string clsName in allClasses)
+            {
+                TimeSeriesClassRow row = new TimeSeriesClassRow();
+                row.ClassName = clsName;
+                row.PackagePrefix = ClassClassifier.ExtractPackagePrefix(clsName, 3);
+                row.SnapshotInstances = new long[snapCount];
+                row.SnapshotBytes = new long[snapCount];
+
+                string resolvedLayer = null;
+                string resolvedCl = "";
+
+                for (int s = 0; s < snapCount; s++)
+                {
+                    HistogramEntry he;
+                    if (ordered[s].Classes.TryGetValue(clsName, out he))
+                    {
+                        row.SnapshotInstances[s] = he.Instances;
+                        row.SnapshotBytes[s] = he.Bytes;
+                        if (resolvedLayer == null || ClassClassifier.IsActionableAppLayer(he.Layer))
+                            resolvedLayer = he.Layer;
+                        if (!string.IsNullOrEmpty(he.ClassLoaderName))
+                            resolvedCl = he.ClassLoaderName;
+                    }
+                }
+                row.Layer = resolvedLayer ?? "JDK";
+                row.ClassLoaderName = resolvedCl;
+
+                row.BeforeInstances = row.SnapshotInstances[beforeIdx];
+                row.BeforeBytes = row.SnapshotBytes[beforeIdx];
+                row.AfterInstances = row.SnapshotInstances[afterIdx];
+                row.AfterBytes = row.SnapshotBytes[afterIdx];
+
+                if (duringIndices.Count > 0)
+                {
+                    long pkB = -1, pkI = -1;
+                    for (int d = 0; d < duringIndices.Count; d++)
+                    {
+                        int idx = duringIndices[d];
+                        if (row.SnapshotBytes[idx] > pkB)
+                        {
+                            pkB = row.SnapshotBytes[idx];
+                            pkI = row.SnapshotInstances[idx];
+                        }
+                    }
+                    row.PeakDuringBytes = Math.Max(0, pkB);
+                    row.PeakDuringInstances = Math.Max(0, pkI);
+                }
+                else
+                {
+                    row.PeakDuringBytes = Math.Max(row.BeforeBytes, row.AfterBytes);
+                    row.PeakDuringInstances = Math.Max(row.BeforeInstances, row.AfterInstances);
+                }
+
+                row.DeltaBeforeToDuringBytes = row.PeakDuringBytes - row.BeforeBytes;
+                row.DeltaDuringToAfterBytes = row.AfterBytes - row.PeakDuringBytes;
+                row.NetGrowthBytes = row.AfterBytes - row.BeforeBytes;
+                row.NetGrowthInstances = row.AfterInstances - row.BeforeInstances;
+
+                if (row.BeforeBytes == 0 && row.AfterBytes > 0)
+                {
+                    row.IsNewClass = true;
+                    row.GrowthPercent = 9999.0;
+                }
+                else if (row.BeforeBytes > 0)
+                {
+                    row.GrowthPercent = Math.Round(100.0 * row.NetGrowthBytes / row.BeforeBytes, 1);
+                }
+                else
+                {
+                    row.GrowthPercent = 0.0;
+                }
+
+                if (duringIndices.Count > 0 && row.DeltaBeforeToDuringBytes > 0)
+                {
+                    row.UnreclaimedRatio = Math.Max(0.0, Math.Min(2.0, (double)row.NetGrowthBytes / (double)row.DeltaBeforeToDuringBytes));
+                }
+                else if (row.NetGrowthBytes > 0)
+                {
+                    row.UnreclaimedRatio = 1.0;
+                }
+                else
+                {
+                    row.UnreclaimedRatio = 0.0;
+                }
+
+                // Monotonicity across consecutive snapshots
+                if (snapCount >= 2)
+                {
+                    int incSteps = 0;
+                    int totalSteps = snapCount - 1;
+                    for (int s = 0; s < totalSteps; s++)
+                    {
+                        if (row.SnapshotBytes[s + 1] > row.SnapshotBytes[s] ||
+                            (row.SnapshotBytes[s + 1] == row.SnapshotBytes[s] && row.SnapshotInstances[s + 1] > row.SnapshotInstances[s]))
+                        {
+                            incSteps++;
+                        }
+                    }
+                    row.MonotonicityRatio = Math.Round((double)incSteps / totalSteps, 2);
+                }
+
+                // Enrich with HPROF Retained Size & GC Root Path
+                long latestRet;
+                if (primaryRetainedMap.TryGetValue(clsName, out latestRet))
+                {
+                    row.LatestRetainedBytes = latestRet;
+                    row.LatestRetainedPercent = Math.Round(100.0 * latestRet / finalHeapRef, 2);
+                }
+                long baseRet;
+                if (baselineRetainedMap.TryGetValue(clsName, out baseRet))
+                {
+                    row.BeforeRetainedBytes = baseRet;
+                    row.RetainedDeltaBytes = row.LatestRetainedBytes - baseRet;
+                }
+                else if (report.HasMultipleSnapshots && primaryHprof != null)
+                {
+                    row.RetainedDeltaBytes = row.NetGrowthBytes;
+                }
+
+                if (primaryHprof != null)
+                {
+                    string path, holder;
+                    if (primaryHprof.ClassSampleGcRootPaths.TryGetValue(clsName, out path))
+                        row.ShortestPathToGcRoot = path;
+                    if (primaryHprof.ClassSampleHolders.TryGetValue(clsName, out holder))
+                        row.SuspectedHolder = holder;
+                }
+
+                // Compute Leak Suspicion Score (0..100)
+                row.LeakScore = ComputeLeakScore(
+                    row, report, opts, finalHeapRef,
+                    staticHolderTargetClasses.Contains(clsName),
+                    threadLocalClasses.Contains(clsName),
+                    collectionOwnerClasses.Contains(clsName));
+                row.RiskLevel = ScoreToRisk(row.LeakScore, opts);
+                row.Diagnosis = BuildClassDiagnosis(row, report.HasDuringPhase, report.HasMultipleSnapshots);
+
+                allRows.Add(row);
+            }
+
+            // Build Leak Suspects Ranking (sorted by LeakScore desc, then NetGrowth/Retained desc)
+            List<TimeSeriesClassRow> suspects = new List<TimeSeriesClassRow>();
+            for (int i = 0; i < allRows.Count; i++)
+            {
+                TimeSeriesClassRow r = allRows[i];
+                bool relevant = (r.LeakScore >= 15) ||
+                                (r.NetGrowthBytes >= opts.MinGrowthBytesForAlert) ||
+                                (r.LatestRetainedPercent >= 2.0) ||
+                                (ClassClassifier.IsActionableAppLayer(r.Layer) && (r.NetGrowthBytes > 65536 || r.LatestRetainedBytes > 262144));
+                if (relevant) suspects.Add(r);
+            }
+            suspects.Sort(delegate(TimeSeriesClassRow a, TimeSeriesClassRow b)
+            {
+                int c = b.LeakScore.CompareTo(a.LeakScore);
+                if (c != 0) return c;
+                long va = Math.Max(a.NetGrowthBytes, a.LatestRetainedBytes);
+                long vb = Math.Max(b.NetGrowthBytes, b.LatestRetainedBytes);
+                return vb.CompareTo(va);
+            });
+            int maxSus = Math.Min(suspects.Count, Math.Max(20, opts.TopSuspects));
+            for (int i = 0; i < maxSus; i++)
+            {
+                suspects[i].Rank = i + 1;
+                report.LeakSuspects.Add(suspects[i]);
+            }
+
+            // Build Time-Series Table (Top N by max(NetGrowth, AfterBytes, PeakDuringBytes) + ALL WAR/APP classes!)
+            allRows.Sort(delegate(TimeSeriesClassRow a, TimeSeriesClassRow b)
+            {
+                long va = Math.Max(Math.Max(a.NetGrowthBytes, a.AfterBytes), a.PeakDuringBytes);
+                long vb = Math.Max(Math.Max(b.NetGrowthBytes, b.AfterBytes), b.PeakDuringBytes);
+                int c = vb.CompareTo(va);
+                return c != 0 ? c : b.LeakScore.CompareTo(a.LeakScore);
+            });
+            HashSet<string> included = new HashSet<string>(StringComparer.Ordinal);
+            int maxHisto = Math.Max(50, opts.TopHistogramClasses);
+            for (int i = 0; i < allRows.Count && report.TimeSeriesRows.Count < maxHisto; i++)
+            {
+                report.TimeSeriesRows.Add(allRows[i]);
+                included.Add(allRows[i].ClassName);
+            }
+            // Ensure all WAR/APP classes with non-trivial footprint are always included in Time-Series sheet
+            for (int i = 0; i < allRows.Count; i++)
+            {
+                if (!included.Contains(allRows[i].ClassName) &&
+                    ClassClassifier.IsActionableAppLayer(allRows[i].Layer) &&
+                    (allRows[i].AfterBytes >= 4096 || allRows[i].NetGrowthBytes > 0))
+                {
+                    report.TimeSeriesRows.Add(allRows[i]);
+                }
+            }
+
+            // Synthesize Executive Findings & Overall Verdict
+            BuildExecutiveFindings(report, opts);
+            return report;
+        }
+
+        private static int ComputeLeakScore(
+            TimeSeriesClassRow row,
+            CombinedAnalysisReport report,
+            ScoringOptions opts,
+            long finalHeapBytes,
+            bool isStaticHolder,
+            bool isThreadLocal,
+            bool isCollectionOwner)
+        {
+            double score = 0.0;
+            bool isApp = ClassClassifier.IsActionableAppLayer(row.Layer);
+
+            if (report.HasMultipleSnapshots)
+            {
+                // 1. Net Persistent Growth Magnitude (0..32 pts)
+                if (row.NetGrowthBytes > 0)
+                {
+                    double mb = row.NetGrowthBytes / (1024.0 * 1024.0);
+                    double shareOfHeap = 100.0 * row.NetGrowthBytes / finalHeapBytes;
+                    if (mb >= 100.0 || shareOfHeap >= 15.0) score += 32.0;
+                    else if (mb >= 30.0 || shareOfHeap >= 8.0) score += 26.0;
+                    else if (mb >= 10.0 || shareOfHeap >= 3.0) score += 20.0;
+                    else if (mb >= 2.0 || shareOfHeap >= 1.0) score += 14.0;
+                    else if (mb >= 0.5 || row.NetGrowthInstances >= 1000) score += 8.0;
+                    else if (isApp && row.NetGrowthInstances >= 50) score += 5.0;
+
+                    // 2. Post-Test Retention Ratio / Growth Pattern (0..26 pts, or penalty for transient load!)
+                    if (report.HasDuringPhase && row.DeltaBeforeToDuringBytes > 0)
+                    {
+                        if (row.UnreclaimedRatio >= 0.90) score += 26.0;
+                        else if (row.UnreclaimedRatio >= opts.HighUnreclaimedRatioThreshold) score += 20.0;
+                        else if (row.UnreclaimedRatio >= 0.45) score += 11.0;
+                        else if (row.UnreclaimedRatio < 0.20) score -= 22.0; // Reclaimed after load -> transient!
+                    }
+                    else
+                    {
+                        if (row.IsNewClass && (mb >= 1.0 || row.AfterInstances >= 500)) score += 20.0;
+                        else if (row.GrowthPercent >= 200.0) score += 22.0;
+                        else if (row.GrowthPercent >= 50.0) score += 15.0;
+                        else if (row.GrowthPercent >= 15.0) score += 8.0;
+                    }
+
+                    // 3. Monotonicity across snapshots (0..14 pts)
+                    if (report.Snapshots.Count >= 3)
+                    {
+                        if (row.MonotonicityRatio >= 0.99) score += 14.0;
+                        else if (row.MonotonicityRatio >= 0.66) score += 9.0;
+                        else if (row.MonotonicityRatio >= 0.50) score += 4.0;
+                    }
+                    else
+                    {
+                        score += 6.0; // 2 snapshots increasing
+                    }
+                }
+                else
+                {
+                    // Zero or negative growth across time-series: unless huge Retained Size in HPROF, score stays low
+                    if (row.LatestRetainedPercent >= 25.0 && isApp) score += 20.0;
+                }
+
+                // 4. HPROF Retained Size & Pattern Signals (0..22 pts)
+                if (report.HasHprof)
+                {
+                    if (row.LatestRetainedPercent >= 25.0) score += 18.0;
+                    else if (row.LatestRetainedPercent >= 10.0) score += 13.0;
+                    else if (row.LatestRetainedPercent >= 4.0) score += 8.0;
+                    else if (row.LatestRetainedPercent >= 1.0) score += 4.0;
+
+                    if (row.RetainedDeltaBytes > opts.MinGrowthBytesForAlert && row.NetGrowthBytes <= 0)
+                        score += 12.0; // Container class stayed 1 instance, but Retained Size grew massively!
+                }
+
+                if (isStaticHolder && (row.NetGrowthBytes > 0 || row.LatestRetainedPercent >= 3.0)) score += 8.0;
+                if (isThreadLocal && (row.NetGrowthBytes > 0 || isApp)) score += 10.0;
+                if (isCollectionOwner && row.LatestRetainedPercent >= 3.0) score += 6.0;
+
+                // 5. Actionable WAR / APP Class Ownership Bonus (0..10 pts)
+                if (isApp && (row.NetGrowthBytes > 0 || row.LatestRetainedPercent >= 2.0))
+                    score += 10.0;
+            }
+            else
+            {
+                // Single-snapshot post-mortem scoring
+                double shallowPct = 100.0 * row.AfterBytes / finalHeapBytes;
+                double domPct = Math.Max(shallowPct, row.LatestRetainedPercent);
+
+                if (domPct >= 30.0) score += 55.0;
+                else if (domPct >= 15.0) score += 42.0;
+                else if (domPct >= 5.0) score += 30.0;
+                else if (domPct >= 1.0) score += 18.0;
+                else if (domPct >= 0.2) score += 8.0;
+
+                if (isStaticHolder) score += 15.0;
+                if (isThreadLocal) score += 18.0;
+                if (isCollectionOwner) score += 12.0;
+                if (isApp && domPct >= 0.5) score += 15.0;
+            }
+
+            int finalScore = (int)Math.Round(score);
+            if (finalScore < 0) finalScore = 0;
+            if (finalScore > 100) finalScore = 100;
+            return finalScore;
+        }
+
+        private static string ScoreToRisk(int score, ScoringOptions opts)
+        {
+            if (score >= opts.CriticalThreshold) return "CRITICAL";
+            if (score >= opts.HighThreshold) return "HIGH";
+            if (score >= opts.MediumThreshold) return "MEDIUM";
+            if (score >= 15) return "LOW";
+            return "INFO";
+        }
+
+        private static string BuildClassDiagnosis(TimeSeriesClassRow row, bool hasDuring, bool hasMultiple)
+        {
+            StringBuilder sb = new StringBuilder();
+            double netMb = row.NetGrowthBytes / (1024.0 * 1024.0);
+            double retMb = row.LatestRetainedBytes / (1024.0 * 1024.0);
+
+            if (hasMultiple && row.NetGrowthBytes > 0)
+            {
+                if (hasDuring && row.DeltaBeforeToDuringBytes > 0)
+                {
+                    if (row.UnreclaimedRatio >= 0.70)
+                        sb.AppendFormat("試験後も解放されず残存(残存率 {0:0.0}% / 純増 +{1:0.00}MB)。強いリーク兆候。", row.UnreclaimedRatio * 100.0, netMb);
+                    else if (row.UnreclaimedRatio < 0.20)
+                        sb.AppendFormat("試験中に増加したが試験後に大半がGC解放済み(残存率 {0:0.0}%)。一過性負荷の可能性高。", row.UnreclaimedRatio * 100.0);
+                    else
+                        sb.AppendFormat("試験後に一部が残存(残存率 {0:0.0}% / 純増 +{1:0.00}MB)。キャッシュ/セッション解放遅延を確認。", row.UnreclaimedRatio * 100.0, netMb);
+                }
+                else
+                {
+                    sb.AppendFormat("ベースライン比で +{0:0.00}MB ({1:+0;-0;0} インスタンス) 増加。", netMb, row.NetGrowthInstances);
+                }
+            }
+            else if (row.RetainedDeltaBytes > 1024 * 1024)
+            {
+                sb.AppendFormat("インスタンス数自体は横ばいだがRetained Sizeが +{0:0.00}MB 増大（内部コレクション肥大化）。", row.RetainedDeltaBytes / (1024.0 * 1024.0));
+            }
+            else if (retMb >= 1.0)
+            {
+                sb.AppendFormat("Retained Size {0:0.00}MB (ヒープ全体の {1:0.0}%) を占有。", retMb, row.LatestRetainedPercent);
+            }
+
+            if (!string.IsNullOrEmpty(row.SuspectedHolder))
+            {
+                sb.Append(" 保持元: ").Append(row.SuspectedHolder).Append("。");
+            }
+            return sb.ToString().Trim();
+        }
+
+        private static void BuildExecutiveFindings(CombinedAnalysisReport report, ScoringOptions opts)
+        {
+            int prio = 0;
+
+            // 1. Duplicate WAR ClassLoader Leak (highest priority!)
+            if (report.PrimaryHprof != null)
+            {
+                for (int i = 0; i < report.PrimaryHprof.ClassLoaders.Count; i++)
+                {
+                    ClassLoaderDiagnostic cld = report.PrimaryHprof.ClassLoaders[i];
+                    if (cld.IsWarDeployment && cld.DuplicateCountForSameModule > 1)
+                    {
+                        prio++;
+                        report.Findings.Add(new ExecutiveFinding
+                        {
+                            Priority = prio,
+                            Severity = "CRITICAL",
+                            Category = "WAR ClassLoaderリーク",
+                            TargetProgram = cld.ModuleName,
+                            EvidenceSummary = string.Format("同一WARのModuleClassLoaderが {0} 個残存 (Retained {1:0.00} MB)", cld.DuplicateCountForSameModule, cld.RetainedBytes / (1024.0 * 1024.0)),
+                            RootCausePath = string.IsNullOrEmpty(cld.GcRootPath) ? cld.Warning : cld.GcRootPath,
+                            RecommendedAction = "再デプロイ時のThreadLocal/JDBCドライバ/Timer/MBean解除漏れを修正してください。"
+                        });
+                        break;
+                    }
+                }
+
+                // 2. Worker ThreadLocal Leaks
+                int tlCriticalCount = 0;
+                long tlCriticalBytes = 0;
+                string tlSample = "";
+                string tlTarget = "";
+                for (int i = 0; i < report.PrimaryHprof.ThreadLocals.Count; i++)
+                {
+                    ThreadLocalDiagnostic tld = report.PrimaryHprof.ThreadLocals[i];
+                    if (tld.RiskLevel == "CRITICAL" || (tld.IsUndertowOrWorkerThread && ClassClassifier.IsActionableAppLayer(tld.ValueLayer)))
+                    {
+                        tlCriticalCount++;
+                        tlCriticalBytes += tld.ValueRetainedBytes;
+                        if (string.IsNullOrEmpty(tlTarget))
+                        {
+                            tlTarget = tld.ValueClassName;
+                            tlSample = string.Format("Thread \"{0}\" -> Key:{1} -> Value:{2}", tld.ThreadName, tld.ThreadLocalKeyClass, tld.ValueClassName);
+                        }
+                    }
+                }
+                if (tlCriticalCount > 0)
+                {
+                    prio++;
+                    report.Findings.Add(new ExecutiveFinding
+                    {
+                        Priority = prio,
+                        Severity = "CRITICAL",
+                        Category = "ThreadLocal解放漏れ (Undertow Worker)",
+                        TargetProgram = tlTarget,
+                        EvidenceSummary = string.Format("プールスレッド上にWAR関連ThreadLocalが {0} 件残存 (合計 Retained {1:0.00} MB)", tlCriticalCount, tlCriticalBytes / (1024.0 * 1024.0)),
+                        RootCausePath = tlSample,
+                        RecommendedAction = "サーブレットFilterまたはInterceptorのfinallyブロックで必ずThreadLocal.remove()を実行してください。"
+                    });
+                }
+
+                // 3. Top WAR/APP Static Field Holders
+                for (int i = 0; i < report.PrimaryHprof.StaticHolders.Count && prio < 6; i++)
+                {
+                    StaticHolderDiagnostic sh = report.PrimaryHprof.StaticHolders[i];
+                    if (ClassClassifier.IsActionableAppLayer(sh.Layer) && sh.RetainedPercent >= 5.0)
+                    {
+                        prio++;
+                        report.Findings.Add(new ExecutiveFinding
+                        {
+                            Priority = prio,
+                            Severity = sh.RetainedPercent >= 15.0 ? "CRITICAL" : "HIGH",
+                            Category = "Staticフィールド保持リーク",
+                            TargetProgram = sh.OwnerClassName + "." + sh.FieldName,
+                            EvidenceSummary = string.Format("Staticフィールドが {0:0.00} MB (ヒープ全体の {1:0.0}%) を保持 (保持対象: {2})", sh.TargetRetainedBytes / (1024.0 * 1024.0), sh.RetainedPercent, sh.TargetClassName),
+                            RootCausePath = string.Format("[STATIC] {0}.{1} -> {2}", sh.OwnerClassName, sh.FieldName, sh.TargetClassName),
+                            RecommendedAction = "無制限キャッシュ・静的コレクションに上限サイズ(LRU/Caffeine/Infinispan)・TTL・削除処理を導入してください。"
+                        });
+                    }
+                }
+            }
+
+            // 4. Top Time-Series / Dominator Leak Suspects (deduplicated against already added targets)
+            HashSet<string> addedTargets = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < report.Findings.Count; i++) addedTargets.Add(report.Findings[i].TargetProgram);
+
+            for (int i = 0; i < report.LeakSuspects.Count && report.Findings.Count < 10; i++)
+            {
+                TimeSeriesClassRow s = report.LeakSuspects[i];
+                if (s.RiskLevel != "CRITICAL" && s.RiskLevel != "HIGH") continue;
+                string key = string.IsNullOrEmpty(s.SuspectedHolder) ? s.ClassName : s.SuspectedHolder;
+                if (addedTargets.Contains(s.ClassName) || addedTargets.Contains(key)) continue;
+                addedTargets.Add(s.ClassName);
+                addedTargets.Add(key);
+
+                prio++;
+                report.Findings.Add(new ExecutiveFinding
+                {
+                    Priority = prio,
+                    Severity = s.RiskLevel,
+                    Category = ClassClassifier.IsActionableAppLayer(s.Layer) ? "WARクラス増大/滞留" : "JDK/FWオブジェクト滞留",
+                    TargetProgram = s.ClassName + (string.IsNullOrEmpty(s.SuspectedHolder) ? "" : (" (保持元: " + s.SuspectedHolder + ")")),
+                    EvidenceSummary = string.Format("スコア {0}/100 | 純増 {1:+0.00;-0.00;0.00} MB | 残存率 {2:0.0}% | Retained {3:0.00} MB",
+                        s.LeakScore, s.NetGrowthBytes / (1024.0 * 1024.0), s.UnreclaimedRatio * 100.0, s.LatestRetainedBytes / (1024.0 * 1024.0)),
+                    RootCausePath = string.IsNullOrEmpty(s.ShortestPathToGcRoot) ? "(HPROF未指定または経路未検出)" : s.ShortestPathToGcRoot,
+                    RecommendedAction = s.Diagnosis
+                });
+            }
+
+            // 5. JBoss / Off-Heap critical/high diagnostics
+            if (report.PrimaryHprof != null)
+            {
+                for (int i = 0; i < report.PrimaryHprof.JBossDiagnostics.Count && report.Findings.Count < 12; i++)
+                {
+                    JBossResourceDiagnostic jd = report.PrimaryHprof.JBossDiagnostics[i];
+                    if (jd.RiskLevel != "CRITICAL" && jd.RiskLevel != "HIGH") continue;
+                    if (jd.Category == "CLASSLOADER_LEAK") continue; // already reported above
+                    prio++;
+                    report.Findings.Add(new ExecutiveFinding
+                    {
+                        Priority = prio,
+                        Severity = jd.RiskLevel,
+                        Category = "JBoss/ECS診断 (" + jd.Category + ")",
+                        TargetProgram = jd.ClassName,
+                        EvidenceSummary = jd.Detail,
+                        RootCausePath = "07_JBoss_WAR特化診断 シート参照",
+                        RecommendedAction = jd.Remediation
+                    });
+                }
+            }
+
+            // Overall Verdict
+            string worst = "LOW";
+            for (int i = 0; i < report.Findings.Count; i++)
+            {
+                if (report.Findings[i].Severity == "CRITICAL") { worst = "CRITICAL"; break; }
+                if (report.Findings[i].Severity == "HIGH") worst = "HIGH";
+                else if (report.Findings[i].Severity == "MEDIUM" && worst == "LOW") worst = "MEDIUM";
+            }
+            if (worst == "LOW" && report.LeakSuspects.Count > 0)
+            {
+                string topRisk = report.LeakSuspects[0].RiskLevel;
+                if (topRisk == "CRITICAL" || topRisk == "HIGH" || topRisk == "MEDIUM") worst = topRisk;
+            }
+
+            report.OverallVerdict = worst;
+            if (worst == "CRITICAL") report.OverallVerdictJa = "要対応 (CRITICAL: 明確なメモリリーク兆候を検出)";
+            else if (worst == "HIGH") report.OverallVerdictJa = "警告 (HIGH: リーク疑いの高いオブジェクト増加・滞留を検出)";
+            else if (worst == "MEDIUM") report.OverallVerdictJa = "注意 (MEDIUM: 一部クラスに残存傾向あり・継続監視推奨)";
+            else report.OverallVerdictJa = "正常範囲 (LOW: 顕著なメモリリーク兆候は未検出)";
+        }
+    }
+}
