@@ -145,10 +145,61 @@ function ConvertTo-ManifestUtcTimestamp {
     return $tsObj
 }
 
+function Get-SnapshotRequestedPaths {
+    <#
+    .SYNOPSIS
+        マニフェストの各エントリと -BeforeFiles / -DuringFiles / -AfterFiles で指定されたファイルを、
+        正規化したフルパス (".." 等を解決) で指定順に返す。重複は除去しない。
+    #>
+    [CmdletBinding()]
+    param(
+        [string[]]$BeforeFiles = @(),
+        [string[]]$DuringFiles = @(),
+        [string[]]$AfterFiles = @(),
+        [string]$ManifestPath = ''
+    )
+    $paths = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrEmpty($ManifestPath) -and (Test-Path -LiteralPath $ManifestPath)) {
+        $manifestDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ManifestPath))
+        $json = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($entry in @(Get-OptionalJsonValue -Object $json -Name 'snapshots')) {
+            $p = [string](Get-OptionalJsonValue -Object $entry -Name 'path')
+            if ([string]::IsNullOrEmpty($p)) { continue }
+            if (-not [System.IO.Path]::IsPathRooted($p)) { $p = Join-Path $manifestDir $p }
+            $paths.Add([System.IO.Path]::GetFullPath($p))
+        }
+    }
+    foreach ($f in @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles))) {
+        if (-not [string]::IsNullOrEmpty($f)) { $paths.Add([System.IO.Path]::GetFullPath($f)) }
+    }
+    return $paths.ToArray()
+}
+
+function Find-DuplicateSnapshotPath {
+    <#
+    .SYNOPSIS
+        マニフェストと -BeforeFiles / -DuringFiles / -AfterFiles を合わせて、同じファイルが 2 回以上指定されていれば
+        そのフルパスを返す (なければ $null)。-InputDir 由来のファイルは対象外。
+        比較は Get-SnapshotInputs の重複除去と同じく、正規化したフルパスで大文字小文字を区別しない。
+    #>
+    [CmdletBinding()]
+    param(
+        [string[]]$BeforeFiles = @(),
+        [string[]]$DuringFiles = @(),
+        [string[]]$AfterFiles = @(),
+        [string]$ManifestPath = ''
+    )
+    $dupSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($full in @(Get-SnapshotRequestedPaths -BeforeFiles $BeforeFiles -DuringFiles $DuringFiles -AfterFiles $AfterFiles -ManifestPath $ManifestPath)) {
+        if (-not $dupSet.Add($full)) { return $full }
+    }
+    return $null
+}
+
 function Get-SnapshotCandidatePaths {
     <#
     .SYNOPSIS
-        マニフェスト・明示指定ファイル群・-InputDir から、解析候補として要求されたファイルのフルパス一覧を返す (重複は除去済み)。
+        マニフェスト・明示指定ファイル群・-InputDir から、解析候補として要求されたファイルのフルパス一覧を返す (-InputDir 由来の重複だけ除去)。
         空ファイル・未対応形式などで有効な入力が減った場合に、要求件数と比較してエラーにするために使う。
     #>
     [CmdletBinding()]
@@ -161,25 +212,13 @@ function Get-SnapshotCandidatePaths {
         [switch]$Recurse
     )
     $paths = New-Object System.Collections.Generic.List[string]
-    # 同じファイルを複数の方法で指定した場合 (例: -BeforeFiles x と x だけを含む -InputDir) は 1 件として数える
+    # マニフェスト・明示指定の重複は Find-DuplicateSnapshotPath で事前にエラーにするため、ここでは除去しない。
+    # 除去するのは -InputDir 由来の重複 (例: -BeforeFiles x と x だけを含む -InputDir) だけで、1 件として数える
     # (Get-SnapshotInputs の重複除去と同じく大文字小文字を区別しない)
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    if (-not [string]::IsNullOrEmpty($ManifestPath) -and (Test-Path -LiteralPath $ManifestPath)) {
-        $manifestDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ManifestPath))
-        $json = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
-        foreach ($entry in @(Get-OptionalJsonValue -Object $json -Name 'snapshots')) {
-            $p = [string](Get-OptionalJsonValue -Object $entry -Name 'path')
-            if ([string]::IsNullOrEmpty($p)) { continue }
-            if (-not [System.IO.Path]::IsPathRooted($p)) { $p = Join-Path $manifestDir $p }
-            $full = [System.IO.Path]::GetFullPath($p)
-            if ($seen.Add($full)) { $paths.Add($full) }
-        }
-    }
-    foreach ($f in @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles))) {
-        if (-not [string]::IsNullOrEmpty($f)) {
-            $full = [System.IO.Path]::GetFullPath($f)
-            if ($seen.Add($full)) { $paths.Add($full) }
-        }
+    foreach ($full in @(Get-SnapshotRequestedPaths -BeforeFiles $BeforeFiles -DuringFiles $DuringFiles -AfterFiles $AfterFiles -ManifestPath $ManifestPath)) {
+        [void]$seen.Add($full)
+        $paths.Add($full)
     }
     if (-not [string]::IsNullOrEmpty($InputDir) -and (Test-Path -LiteralPath $InputDir)) {
         $gciParams = @{ LiteralPath = $InputDir; File = $true }
@@ -382,4 +421,4 @@ function Get-SnapshotInputs {
     return $sorted
 }
 
-Export-ModuleMember -Function Get-SnapshotInputs, Get-SnapshotCandidatePaths, Resolve-SnapshotPhase, Test-IsHistogramTextFile
+Export-ModuleMember -Function Get-SnapshotInputs, Get-SnapshotCandidatePaths, Get-SnapshotRequestedPaths, Find-DuplicateSnapshotPath, Resolve-SnapshotPhase, Test-IsHistogramTextFile

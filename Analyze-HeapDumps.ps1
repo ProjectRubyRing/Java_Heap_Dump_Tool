@@ -114,6 +114,18 @@ Write-Host '====================================================================
 Write-Host ' Java Heap Dump & Leak Analyzer (OpenJDK 21 / JBoss EAP 8.1.9 / ECS)' -ForegroundColor Cyan
 Write-Host '========================================================================' -ForegroundColor Cyan
 
+# 同じファイルをマニフェスト・-BeforeFiles/-DuringFiles/-AfterFiles で 2 回以上指定した場合は、件数に関係なく止める
+# (例: マニフェストの Before と After に同じ path、マニフェストの Before と -AfterFiles に同じファイル、
+#  -BeforeFiles B -AfterFiles B に別のファイルを含む -InputDir を加えた場合。黙って片方を無視しない)
+$dupFile = Find-DuplicateSnapshotPath `
+    -BeforeFiles $BeforeFiles `
+    -DuringFiles $DuringFiles `
+    -AfterFiles $AfterFiles `
+    -ManifestPath $ManifestPath
+if ($null -ne $dupFile) {
+    throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $dupFile)
+}
+
 # 入力ファイル探索
 $phaseCfg = if ($null -ne $cfg) { $cfg.phaseDetection } else { $null }
 $inputs = @(Get-SnapshotInputs `
@@ -139,16 +151,8 @@ $requestedFiles = @(Get-SnapshotCandidatePaths `
     -AfterFiles $AfterFiles `
     -ManifestPath $ManifestPath `
     -Recurse:$Recurse)
-# 明示指定 (-BeforeFiles/-DuringFiles/-AfterFiles) で同じファイルを 2 回以上指定した場合だけ「同一のファイル」として止める
-$explicitFiles = @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles) | Where-Object { -not [string]::IsNullOrEmpty($_) })
-if ($explicitFiles.Count -ge 2 -and $inputs.Count -lt 2) {
-    $distinctExplicit = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($ef in $explicitFiles) { [void]$distinctExplicit.Add([System.IO.Path]::GetFullPath($ef)) }
-    if ($distinctExplicit.Count -lt 2) {
-        throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $explicitFiles[0])
-    }
-}
-# $requestedFiles は重複除去済み (同じファイルを明示指定と -InputDir の両方で指定しても 1 件)
+# マニフェスト・明示指定どうしの重複は冒頭の Find-DuplicateSnapshotPath で止めている。
+# $requestedFiles は -InputDir 由来の重複だけ除去済み (同じファイルを明示指定と -InputDir の両方で指定しても 1 件)
 if ($requestedFiles.Count -ge 2 -and $inputs.Count -lt 2) {
     throw ("指定された {0} 件のうち解析できる入力が {1} 件のみのため、Before/After 比較ができません。空ファイル・未対応形式・ヒストグラムヘッダ未検出のファイルがないか、上記の警告を確認してください。" -f $requestedFiles.Count, $inputs.Count)
 }

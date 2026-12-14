@@ -579,6 +579,69 @@ Test-Case 'RJ2-05 空 HPROF: 外側の例外メッセージにファイル名、
     (Get-KeyValueLine $innerRes.Output 'INNER') -match 'EOF'
 }
 
+Write-Section '=== 11. 第3回再レビュー指摘 (RJ3-01 / RJ3-02 / RJ3-03) ==='
+$dR3 = Join-Path $tmpRoot 'rj3'
+$dR3Other = Join-Path $tmpRoot 'rj3_other'
+$dR3Only = Join-Path $tmpRoot 'rj3_only'
+foreach ($dd in @($dR3, $dR3Other, $dR3Only)) { New-Item -ItemType Directory -Path $dd -Force | Out-Null }
+$r3B = Join-Path $dR3 'B.txt'
+New-HistogramFile -Path $r3B -Rows $beforeRows
+$r3Y = Join-Path $dR3Other 'Y_after.txt'
+New-HistogramFile -Path $r3Y -Rows $afterRows
+$r3Only = Join-Path $dR3Only 'x_before.txt'
+New-HistogramFile -Path $r3Only -Rows $beforeRows
+$r3BRel = [System.IO.Path]::Combine($dR3, '..', 'rj3', 'B.txt')
+$r3BCase = Join-Path $dR3 'b.TXT'
+
+# RJ3-01 (a): マニフェストの Before と After に同じ path
+$mfDup = Join-Path $dR3 'm_dup.json'
+New-ManifestFile -Path $mfDup -Entries @(@{ path = 'B.txt'; phase = 'Before' }, @{ path = 'B.txt'; phase = 'After' })
+$xM1 = Join-Path $tmpRoot 'e2e_rj3_manifest_dup.xlsx'
+$resM1 = Invoke-Analyzer -Arguments @('-ManifestPath', $mfDup, '-ExcelEngine', 'OpenXml', '-OutputPath', $xM1)
+Test-Case 'RJ3-01 マニフェストの Before / After に同じ path: 0 以外の終了コードで「同一のファイル」' { $resM1.ExitCode -ne 0 -and $resM1.Output -match '同一のファイル' -and -not (Test-Path -LiteralPath $xM1) }
+# RJ3-01 (a'): マニフェスト内で表記だけ違う同じファイル (../ を含む相対パス)
+$mfDupRel = Join-Path $dR3 'm_dup_rel.json'
+New-ManifestFile -Path $mfDupRel -Entries @(@{ path = 'B.txt'; phase = 'Before' }, @{ path = '../rj3/B.txt'; phase = 'After' })
+$resM1r = Invoke-Analyzer -Arguments @('-ManifestPath', $mfDupRel, '-ExcelEngine', 'OpenXml', '-OutputPath', (Join-Path $tmpRoot 'e2e_rj3_manifest_dup_rel.xlsx'))
+Test-Case 'RJ3-01 マニフェストの B.txt と ../rj3/B.txt (同じファイル): 0 以外の終了コードで「同一のファイル」' { $resM1r.ExitCode -ne 0 -and $resM1r.Output -match '同一のファイル' }
+# RJ3-01 (b): マニフェストの Before と -AfterFiles に同じファイル
+$mfOne = Join-Path $dR3 'm_before_only.json'
+New-ManifestFile -Path $mfOne -Entries @(@{ path = 'B.txt'; phase = 'Before' })
+$xM2 = Join-Path $tmpRoot 'e2e_rj3_manifest_explicit.xlsx'
+$resM2 = Invoke-Analyzer -Arguments @('-ManifestPath', $mfOne, '-AfterFiles', $r3B, '-ExcelEngine', 'OpenXml', '-OutputPath', $xM2)
+Test-Case 'RJ3-01 マニフェスト Before=B と -AfterFiles B: 0 以外の終了コードで「同一のファイル」' { $resM2.ExitCode -ne 0 -and $resM2.Output -match '同一のファイル' -and -not (Test-Path -LiteralPath $xM2) }
+
+# RJ3-02: -BeforeFiles B -AfterFiles B に別の有効ファイルを含む -InputDir を加えても、明示した After=B を黙って無視しない
+$xM3 = Join-Path $tmpRoot 'e2e_rj3_dup_plus_dir.xlsx'
+$resM3 = Invoke-Analyzer -Arguments @('-BeforeFiles', $r3B, '-AfterFiles', $r3B, '-InputDir', $dR3Other, '-ExcelEngine', 'OpenXml', '-OutputPath', $xM3)
+Test-Case 'RJ3-02 -BeforeFiles B -AfterFiles B ＋ 別ファイルを含む -InputDir: 0 以外の終了コードで「同一のファイル」' { $resM3.ExitCode -ne 0 -and $resM3.Output -match '同一のファイル' -and -not (Test-Path -LiteralPath $xM3) }
+
+# RJ3-03: パスの正規化 (../)・大文字小文字・-InputDir 由来の重複除去
+$resM4 = Invoke-Analyzer -Arguments @('-BeforeFiles', $r3B, '-AfterFiles', $r3BRel, '-ExcelEngine', 'OpenXml', '-OutputPath', (Join-Path $tmpRoot 'e2e_rj3_rel.xlsx'))
+Test-Case 'RJ3-03 -BeforeFiles x と -AfterFiles dir/../dir/x: 0 以外の終了コードで「同一のファイル」' { $resM4.ExitCode -ne 0 -and $resM4.Output -match '同一のファイル' }
+$mfOnly = Join-Path $dR3Only 'm.json'
+New-ManifestFile -Path $mfOnly -Entries @(@{ path = 'x_before.txt'; phase = 'Before' })
+$xM5 = Join-Path $tmpRoot 'e2e_rj3_manifest_plus_dir.xlsx'
+$resM5 = Invoke-Analyzer -Arguments @('-ManifestPath', $mfOnly, '-InputDir', $dR3Only, '-ExcelEngine', 'OpenXml', '-OutputPath', $xM5)
+Test-Case 'RJ3-03 マニフェスト Before=x と x だけの -InputDir: 1 件として単一解析・終了コード 0' { $resM5.ExitCode -eq 0 -and (Test-Path -LiteralPath $xM5) -and $resM5.Output -match '単一スナップショット' }
+$fdRel = $null; $fdCase = $null; $fdNone = 'unset'; $fdMf = $null; $fdMfEx = $null; $cpCase = @(); $cpMf = @()
+try {
+    $fdRel = Find-DuplicateSnapshotPath -BeforeFiles @($r3B) -AfterFiles @($r3BRel)
+    $fdCase = Find-DuplicateSnapshotPath -BeforeFiles @($r3B) -AfterFiles @($r3BCase)
+    $fdNone = Find-DuplicateSnapshotPath -BeforeFiles @($r3B) -AfterFiles @($r3Y)
+    $fdMf = Find-DuplicateSnapshotPath -ManifestPath $mfDup
+    $fdMfEx = Find-DuplicateSnapshotPath -ManifestPath $mfOne -AfterFiles @($r3B)
+    $cpCase = @(Get-SnapshotCandidatePaths -BeforeFiles @((Join-Path $dR3Only 'X_BEFORE.TXT')) -InputDir $dR3Only)
+    $cpMf = @(Get-SnapshotCandidatePaths -ManifestPath $mfDup)
+}
+catch { Write-Host ("  (重複チェック関数の呼び出しに失敗: {0})" -f $_.Exception.Message) -ForegroundColor Yellow }
+Test-Case 'RJ3-03 Find-DuplicateSnapshotPath: x と dir/../dir/x を同じファイルとして正規化したパスを返す' { $fdRel -eq [System.IO.Path]::GetFullPath($r3B) }
+Test-Case 'RJ3-03 Find-DuplicateSnapshotPath: 大文字小文字だけ違うパスも同じファイル扱い (Get-SnapshotInputs と同じ規則)' { $null -ne $fdCase }
+Test-Case 'RJ3-03 Find-DuplicateSnapshotPath: 別ファイルなら $null' { $null -eq $fdNone }
+Test-Case 'RJ3-03 Find-DuplicateSnapshotPath: マニフェスト内の重複、マニフェストと明示指定の重複を検出' { $fdMf -eq [System.IO.Path]::GetFullPath($r3B) -and $fdMfEx -eq [System.IO.Path]::GetFullPath($r3B) }
+Test-Case 'RJ3-03 Get-SnapshotCandidatePaths: -InputDir 由来の重複は大文字小文字を区別せず除去 (1 件)' { $cpCase.Count -eq 1 }
+Test-Case 'RJ3-03 Get-SnapshotCandidatePaths: マニフェスト・明示指定どうしの重複は除去しない (重複チェックで止めるため)' { $cpMf.Count -eq 2 }
+
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" 2ファイル比較テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })

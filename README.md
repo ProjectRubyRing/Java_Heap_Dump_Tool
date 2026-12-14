@@ -176,7 +176,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   #
 
 **比較できない入力はエラーで停止します**（従来は単一スナップショット解析に黙って切り替わっていました）
 
-- `-BeforeFiles` と `-AfterFiles` に同じファイルを指定した場合
+- 同じファイルを 2 回以上指定した場合（`-BeforeFiles` と `-AfterFiles`、マニフェストの Before と After、マニフェストと `-AfterFiles` などの組み合わせ。`..` を含む表記や大文字小文字だけの違いも同じファイルとして扱います）。`-InputDir` に別の有効なファイルがあっても止まります。なお、明示指定したファイルが `-InputDir` にも含まれているだけの場合は 1 件として扱い、エラーにしません
 - 指定したファイル（`-BeforeFiles` / `-DuringFiles` / `-AfterFiles`、`-ManifestPath` の各エントリ、`-InputDir` 内の `.hprof` / `.hprof.gz` / `.txt` / `.txt.gz` / `.histo` ファイル）が 2 件以上あるのに、空・未対応形式・ヒストグラムヘッダなしでスキップされ、有効な入力が 1 件になった場合
 - Before / After のヒストグラムにクラス行が 1 件もない場合（3 時点以上の入力でも同じ）
 - HPROF が空・破損している場合（ファイル名付きのエラーを表示）
