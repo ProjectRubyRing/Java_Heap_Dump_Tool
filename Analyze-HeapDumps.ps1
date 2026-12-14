@@ -139,12 +139,17 @@ $requestedFiles = @(Get-SnapshotCandidatePaths `
     -AfterFiles $AfterFiles `
     -ManifestPath $ManifestPath `
     -Recurse:$Recurse)
-if ($requestedFiles.Count -ge 2 -and $inputs.Count -lt 2) {
-    $distinctRequested = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($rf in $requestedFiles) { [void]$distinctRequested.Add($rf) }
-    if ($distinctRequested.Count -lt 2) {
-        throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $requestedFiles[0])
+# 明示指定 (-BeforeFiles/-DuringFiles/-AfterFiles) で同じファイルを 2 回以上指定した場合だけ「同一のファイル」として止める
+$explicitFiles = @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles) | Where-Object { -not [string]::IsNullOrEmpty($_) })
+if ($explicitFiles.Count -ge 2 -and $inputs.Count -lt 2) {
+    $distinctExplicit = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    foreach ($ef in $explicitFiles) { [void]$distinctExplicit.Add([System.IO.Path]::GetFullPath($ef)) }
+    if ($distinctExplicit.Count -lt 2) {
+        throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $explicitFiles[0])
     }
+}
+# $requestedFiles は重複除去済み (同じファイルを明示指定と -InputDir の両方で指定しても 1 件)
+if ($requestedFiles.Count -ge 2 -and $inputs.Count -lt 2) {
     throw ("指定された {0} 件のうち解析できる入力が {1} 件のみのため、Before/After 比較ができません。空ファイル・未対応形式・ヒストグラムヘッダ未検出のファイルがないか、上記の警告を確認してください。" -f $requestedFiles.Count, $inputs.Count)
 }
 

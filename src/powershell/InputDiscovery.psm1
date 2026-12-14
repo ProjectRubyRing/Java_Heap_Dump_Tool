@@ -121,10 +121,34 @@ function Test-IsSnapshotCandidateName {
         $low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or $low.EndsWith('.histo'))
 }
 
+function ConvertTo-ManifestUtcTimestamp {
+    # マニフェストの timestampUtc を UTC (Kind=Utc) の DateTime に変換する。未指定・空文字は $null
+    #  - オフセット付き (Z / +09:00 など) はその時刻を UTC に換算する
+    #  - オフセットなし (例: 2026-12-14T09:00:00) は項目名どおり UTC とみなし、実行マシンのタイムゾーンでずらさない
+    param($Value)
+    $tsRaw = $Value
+    $tsObj = $null
+    if ($tsRaw -is [DateTime]) {
+        # PowerShell 7 の ConvertFrom-Json は ISO 8601 文字列を DateTime に変換済み (PS 5.1 は文字列のまま下の Parse を通る)
+        if ($tsRaw.Kind -eq [System.DateTimeKind]::Unspecified) {
+            # オフセットなしの値は Kind=Unspecified になる。ToUniversalTime() は現地時刻とみなしてずらすため使わない
+            $tsObj = [DateTime]::SpecifyKind($tsRaw, [System.DateTimeKind]::Utc)
+        }
+        else {
+            $tsObj = $tsRaw.ToUniversalTime()
+        }
+    }
+    elseif ($null -ne $tsRaw -and -not [string]::IsNullOrEmpty([string]$tsRaw)) {
+        # AssumeUniversal: オフセットなしの文字列を UTC とみなす (Kind=Utc になる)。AdjustToUniversal: オフセット付きは UTC に換算する
+        $tsObj = [DateTime]::Parse([string]$tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
+    }
+    return $tsObj
+}
+
 function Get-SnapshotCandidatePaths {
     <#
     .SYNOPSIS
-        マニフェスト・明示指定ファイル群・-InputDir から、解析候補として要求されたファイルのフルパス一覧を返す (重複除去前)。
+        マニフェスト・明示指定ファイル群・-InputDir から、解析候補として要求されたファイルのフルパス一覧を返す (重複は除去済み)。
         空ファイル・未対応形式などで有効な入力が減った場合に、要求件数と比較してエラーにするために使う。
     #>
     [CmdletBinding()]
@@ -137,6 +161,9 @@ function Get-SnapshotCandidatePaths {
         [switch]$Recurse
     )
     $paths = New-Object System.Collections.Generic.List[string]
+    # 同じファイルを複数の方法で指定した場合 (例: -BeforeFiles x と x だけを含む -InputDir) は 1 件として数える
+    # (Get-SnapshotInputs の重複除去と同じく大文字小文字を区別しない)
+    $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
     if (-not [string]::IsNullOrEmpty($ManifestPath) -and (Test-Path -LiteralPath $ManifestPath)) {
         $manifestDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ManifestPath))
         $json = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
@@ -144,17 +171,21 @@ function Get-SnapshotCandidatePaths {
             $p = [string](Get-OptionalJsonValue -Object $entry -Name 'path')
             if ([string]::IsNullOrEmpty($p)) { continue }
             if (-not [System.IO.Path]::IsPathRooted($p)) { $p = Join-Path $manifestDir $p }
-            $paths.Add([System.IO.Path]::GetFullPath($p))
+            $full = [System.IO.Path]::GetFullPath($p)
+            if ($seen.Add($full)) { $paths.Add($full) }
         }
     }
     foreach ($f in @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles))) {
-        if (-not [string]::IsNullOrEmpty($f)) { $paths.Add([System.IO.Path]::GetFullPath($f)) }
+        if (-not [string]::IsNullOrEmpty($f)) {
+            $full = [System.IO.Path]::GetFullPath($f)
+            if ($seen.Add($full)) { $paths.Add($full) }
+        }
     }
     if (-not [string]::IsNullOrEmpty($InputDir) -and (Test-Path -LiteralPath $InputDir)) {
         $gciParams = @{ LiteralPath = $InputDir; File = $true }
         if ($Recurse) { $gciParams['Recurse'] = $true }
         foreach ($fi in @(Get-ChildItem @gciParams)) {
-            if (Test-IsSnapshotCandidateName -FileName $fi.Name) { $paths.Add($fi.FullName) }
+            if ((Test-IsSnapshotCandidateName -FileName $fi.Name) -and $seen.Add($fi.FullName)) { $paths.Add($fi.FullName) }
         }
     }
     # 呼び出し側は @(...) で受ける (0 件・1 件でも配列になる)
@@ -243,16 +274,7 @@ function Get-SnapshotInputs {
             if (-not [System.IO.Path]::IsPathRooted($p)) {
                 $p = Join-Path $manifestDir $p
             }
-            $tsRaw = Get-OptionalJsonValue -Object $entry -Name 'timestampUtc'
-            $tsObj = $null
-            if ($tsRaw -is [DateTime]) {
-                # PowerShell 7 の ConvertFrom-Json は ISO 8601 文字列を DateTime に変換済みのことがある
-                $tsObj = $tsRaw.ToUniversalTime()
-            }
-            elseif ($null -ne $tsRaw -and -not [string]::IsNullOrEmpty([string]$tsRaw)) {
-                $tsParsed = [DateTime]::Parse([string]$tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
-                $tsObj = [DateTime]::SpecifyKind($tsParsed, [System.DateTimeKind]::Utc)
-            }
+            $tsObj = ConvertTo-ManifestUtcTimestamp -Value (Get-OptionalJsonValue -Object $entry -Name 'timestampUtc')
             $phRaw = Get-OptionalJsonValue -Object $entry -Name 'phase'
             $sidRaw = Get-OptionalJsonValue -Object $entry -Name 'snapshotId'
             $ph = if ($null -ne $phRaw) { [string]$phRaw } else { '' }

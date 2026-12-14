@@ -185,7 +185,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   #
 
 | 対象 | 従来 | 本版 |
 |---|---|---|
-| During を含まない 3 件以上の入力（例: Before×2 / After×2 の 4 ファイル、`[Before, After, After]`） | 中間の Before / After を During と推定し、残存率・単調増加率を算出 | 2時点比較 (`BEFORE_AFTER`) として扱い、残存率・単調増加率は N/A。単調増加のスコア加点がなくなるため、スコア・所見が変わります（例: Before×2 / After×2 の合成データで所見 11 件 → 6 件、WarOrderDto のスコア 76 → 64） |
+| During を含まない 3 件以上の入力（例: Before×2 / After×2 の 4 ファイル、`[Before, After, After]`） | 中間の Before / After を During と推定し、残存率・単調増加率を算出 | 2時点比較 (`BEFORE_AFTER`) として扱い、残存率・単調増加率は N/A。単調増加のスコア加点がなくなるため、スコア・所見が変わります（例: LeakSimulator が出力した実サンプルのダンプ（HPROF・ヒストグラム）を Before×2 / After×2 として入力した場合、所見 11 件 → 6 件、WarOrderDto のスコア 76 → 64） |
 | 3 件以上の入力で、Before / After のスナップショットのクラス行が 0 件 | そのまま解析 | エラーで停止 |
 | `-InputDir` / `-ManifestPath` で候補ファイルが 2 件以上あるのに有効な入力が 1 件 | 単一スナップショット解析（終了コード 0） | エラーで停止（`-BeforeFiles` / `-AfterFiles` 指定時と同じ）。ダンプ以外の `.txt`（メモ等）を同じフォルダに置いている場合も候補に数えるため、移動するか `-BeforeFiles` / `-AfterFiles` で指定してください |
 | 入力 1 件（単一スナップショット解析） | 残存率・During Peak 等も数値で出力 | Excel は N/A、JSON の `unreclaimedRatio` / `topSuspects[].UnreclaimedRatio` は `null` |

@@ -471,6 +471,114 @@ else { Test-Case 'RJ-05 Excel 01 TOP10 (3時点) (Excel 未生成)' { $false } }
 # RJ-08: 解析失敗時に元の例外を InnerException として保持するよう変更したため、表示メッセージが劣化していないことを確認する
 Test-Case 'RJ-08 空 HPROF のエラー表示にファイル名と元の例外メッセージ (EOF) が残る' { $resEh.Output -match 'empty_after\.hprof' -and $resEh.Output -match 'EOF' }
 
+Write-Section '=== 10. 第2回再レビュー指摘 (RJ2-01 / RJ2-02 / RJ2-05) ==='
+function Invoke-PwshScript {
+    # 子プロセスの PowerShell でスクリプトを実行する。Tz を指定すると環境変数 TZ を設定する (Linux/macOS で有効。Windows では無視される)
+    param([string]$ScriptPath, [string[]]$ScriptArgs = @(), [string]$Tz = '')
+    $psi = New-Object System.Diagnostics.ProcessStartInfo
+    $psi.FileName = (Get-Process -Id $PID).Path
+    $argText = '-NoProfile '
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { $argText += '-ExecutionPolicy Bypass ' }
+    $argText += ('-File "{0}"' -f $ScriptPath)
+    foreach ($sa in $ScriptArgs) { $argText += (' "{0}"' -f $sa) }
+    $psi.Arguments = $argText
+    $psi.UseShellExecute = $false
+    $psi.RedirectStandardOutput = $true
+    $psi.RedirectStandardError = $true
+    if (-not [string]::IsNullOrEmpty($Tz)) { $psi.EnvironmentVariables['TZ'] = $Tz }
+    $proc = [System.Diagnostics.Process]::Start($psi)
+    $stdout = $proc.StandardOutput.ReadToEnd()
+    $stderr = $proc.StandardError.ReadToEnd()
+    $proc.WaitForExit()
+    return [PSCustomObject]@{ ExitCode = $proc.ExitCode; Output = ($stdout + $stderr) }
+}
+function Get-KeyValueLine {
+    param([string]$Text, [string]$Key)
+    $m = [regex]::Match($Text, ('(?m)^' + [regex]::Escape($Key) + '=(.*?)\s*$'))
+    if ($m.Success) { return $m.Groups[1].Value }
+    return $null
+}
+$isWindowsHost = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT)
+
+# RJ2-01 / RJ2-05: timestampUtc の UTC 変換 (オフセットなし = UTC とみなす)。UTC 以外のタイムゾーン (Asia/Tokyo) の子プロセスで確認する
+$mfNoOff = Join-Path $dRev 'manifest_rj2_nooffset.json'
+New-ManifestFile -Path $mfNoOff -Entries @(
+    @{ path = 'snap_q.txt'; phase = 'Before'; timestampUtc = '2026-12-14T09:00:00' },
+    @{ path = 'snap_p.txt'; phase = 'After'; timestampUtc = '2026-12-14T11:00:00' }
+)
+$tzScript = Join-Path $tmpRoot 'rj2_tz_check.ps1'
+$tzBody = @'
+param([string]$ModDir, [string]$Manifest)
+$ErrorActionPreference = 'Stop'
+Import-Module (Join-Path $ModDir 'InputDiscovery.psm1') -Force
+$mod = Get-Module InputDiscovery
+function Format-Ts { param($d) if ($null -eq $d) { return 'null' } if ($d -isnot [DateTime]) { return ('invalid:' + (@($d) -join ' ')) } return ($d.ToString('yyyy-MM-ddTHH:mm:ss') + '|' + $d.Kind) }
+function Convert-Ts { param($v) try { return (& $mod { param($x) ConvertTo-ManifestUtcTimestamp -Value $x } $v) } catch { Write-Output ('ERROR: ' + $_.Exception.Message); return $null } }
+# マニフェスト経由 (Get-SnapshotInputs) の確認を先に行う (内部関数がない旧版でも挙動を比較できるように)
+$inp = @(Get-SnapshotInputs -ManifestPath $Manifest -WarningAction SilentlyContinue)
+'M_BEFORE=' + (Format-Ts $inp[0].TimestampUtc)
+'M_AFTER=' + (Format-Ts $inp[1].TimestampUtc)
+'OFFSET=' + [TimeZoneInfo]::Local.GetUtcOffset((New-Object DateTime 2026, 12, 14)).TotalHours
+'S_NOOFFSET=' + (Format-Ts (Convert-Ts '2026-12-14T09:00:00'))
+'S_Z=' + (Format-Ts (Convert-Ts '2026-12-14T09:00:00Z'))
+'S_PLUS9=' + (Format-Ts (Convert-Ts '2026-12-14T18:00:00+09:00'))
+'S_EMPTY=' + (Format-Ts (Convert-Ts ''))
+'D_UNSPEC=' + (Format-Ts (Convert-Ts ([DateTime]::SpecifyKind((New-Object DateTime 2026, 12, 14, 9, 0, 0), [System.DateTimeKind]::Unspecified))))
+'D_UTC=' + (Format-Ts (Convert-Ts ([DateTime]::SpecifyKind((New-Object DateTime 2026, 12, 14, 9, 0, 0), [System.DateTimeKind]::Utc))))
+$loc = [DateTime]::SpecifyKind((New-Object DateTime 2026, 12, 14, 18, 0, 0), [System.DateTimeKind]::Local)
+$locRes = Convert-Ts $loc
+'D_LOCAL_OK=' + ($null -ne $locRes -and $locRes -is [DateTime] -and $locRes.Kind -eq [System.DateTimeKind]::Utc -and $locRes.Ticks -eq $loc.ToUniversalTime().Ticks)
+'@
+[System.IO.File]::WriteAllText($tzScript, $tzBody, (New-Object System.Text.UTF8Encoding($true)))
+$tzRes = Invoke-PwshScript -ScriptPath $tzScript -ScriptArgs @($psModDir, $mfNoOff) -Tz 'Asia/Tokyo'
+$tzOut = $tzRes.Output
+Test-Case 'RJ2-01 子プロセス (TZ=Asia/Tokyo) が終了コード 0' { $tzRes.ExitCode -eq 0 }
+if (-not $isWindowsHost) {
+    Test-Case 'RJ2-01 子プロセスのタイムゾーンが UTC 以外 (+9 時間) になっている (TZ が有効)' { (Get-KeyValueLine $tzOut 'OFFSET') -eq '9' }
+}
+Test-Case 'RJ2-01/05 文字列・オフセットなし → UTC とみなす (AssumeUniversal)' { (Get-KeyValueLine $tzOut 'S_NOOFFSET') -eq '2026-12-14T09:00:00|Utc' }
+Test-Case 'RJ2-01 文字列・Z → 09:00 UTC' { (Get-KeyValueLine $tzOut 'S_Z') -eq '2026-12-14T09:00:00|Utc' }
+Test-Case 'RJ2-01 文字列・+09:00 → 09:00 UTC に換算' { (Get-KeyValueLine $tzOut 'S_PLUS9') -eq '2026-12-14T09:00:00|Utc' }
+Test-Case 'RJ2-01 空文字 → null (ファイル名・更新日時から推定)' { (Get-KeyValueLine $tzOut 'S_EMPTY') -eq 'null' }
+Test-Case 'RJ2-01/05 DateTime (Kind=Unspecified, PS7 のオフセットなし) → ずらさず UTC (SpecifyKind)' { (Get-KeyValueLine $tzOut 'D_UNSPEC') -eq '2026-12-14T09:00:00|Utc' }
+Test-Case 'RJ2-01 DateTime (Kind=Utc) → そのまま' { (Get-KeyValueLine $tzOut 'D_UTC') -eq '2026-12-14T09:00:00|Utc' }
+Test-Case 'RJ2-05 DateTime (Kind=Local, PS7 のオフセット付き) → UTC に換算し Kind=Utc (ToUniversalTime)' { (Get-KeyValueLine $tzOut 'D_LOCAL_OK') -eq 'True' }
+Test-Case 'RJ2-01 オフセットなしのマニフェスト (TZ=Asia/Tokyo) → 09:00 / 11:00 UTC のまま' { (Get-KeyValueLine $tzOut 'M_BEFORE') -eq '2026-12-14T09:00:00|Utc' -and (Get-KeyValueLine $tzOut 'M_AFTER') -eq '2026-12-14T11:00:00|Utc' }
+
+# RJ2-02: 明示指定したファイルが -InputDir にもある場合は 1 件として数える (main と同じ単一解析・終了コード 0)
+$dDup = Join-Path $tmpRoot 'dir_dup_explicit'
+New-Item -ItemType Directory -Path $dDup -Force | Out-Null
+$dupFile = Join-Path $dDup 'x_before.txt'
+New-HistogramFile -Path $dupFile -Rows $beforeRows
+$xDup = Join-Path $tmpRoot 'e2e_dup_explicit.xlsx'
+$resDup = Invoke-Analyzer -Arguments @('-BeforeFiles', $dupFile, '-InputDir', $dDup, '-ExcelEngine', 'OpenXml', '-OutputPath', $xDup)
+Test-Case 'RJ2-02 -BeforeFiles x と x だけの -InputDir: 単一スナップショット解析で終了コード 0' { $resDup.ExitCode -eq 0 -and (Test-Path -LiteralPath $xDup) -and $resDup.Output -match '単一スナップショット' -and $resDup.Output -notmatch '同一のファイル' }
+
+# RJ2-05: HPROF の解析失敗で、元の例外が InnerException として保持される
+$innerScript = Join-Path $tmpRoot 'rj2_inner_check.ps1'
+$innerBody = @'
+param([string]$Main, [string]$Before, [string]$After, [string]$Out)
+try {
+    & $Main -BeforeFiles $Before -AfterFiles $After -ExcelEngine OpenXml -OutputPath $Out *> $null
+    'RESULT=NOEXCEPTION'
+}
+catch {
+    $ex = $_.Exception
+    'RESULT=EXCEPTION'
+    'OUTER=' + $ex.Message
+    'HASINNER=' + ($null -ne $ex.InnerException)
+    if ($null -ne $ex.InnerException) { 'INNER=' + $ex.InnerException.Message }
+}
+'@
+[System.IO.File]::WriteAllText($innerScript, $innerBody, (New-Object System.Text.UTF8Encoding($true)))
+$innerRes = Invoke-PwshScript -ScriptPath $innerScript -ScriptArgs @($mainScript, $b2, $emptyHprof, (Join-Path $tmpRoot 'e2e_inner.xlsx'))
+Test-Case 'RJ2-05 空 HPROF: 外側の例外メッセージにファイル名、InnerException に元の例外 (EOF)' {
+    (Get-KeyValueLine $innerRes.Output 'RESULT') -eq 'EXCEPTION' -and
+    (Get-KeyValueLine $innerRes.Output 'OUTER') -match 'empty_after\.hprof' -and
+    (Get-KeyValueLine $innerRes.Output 'HASINNER') -eq 'True' -and
+    (Get-KeyValueLine $innerRes.Output 'INNER') -match 'EOF'
+}
+
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" 2ファイル比較テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
