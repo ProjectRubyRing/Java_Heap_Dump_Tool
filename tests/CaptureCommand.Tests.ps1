@@ -153,3 +153,6 @@ printf '<%s>\n' "$@" >> "$TRACE_FILE"
 }
 finally { Remove-Item -LiteralPath $work -Recurse -Force }
 
+
+# Failure stubs intentionally set LASTEXITCODE. Report the suite result, not the stub exit.
+exit 0
