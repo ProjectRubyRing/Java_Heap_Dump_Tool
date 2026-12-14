@@ -43,14 +43,11 @@ function Initialize-HeapDumpEngine {
     # ソース群の SHA-256 ハッシュを計算して DLL キャッシュキーを生成
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $hashBuilder = New-Object System.Text.StringBuilder
-    $combinedSource = New-Object System.Text.StringBuilder
     try {
         foreach ($sf in $sourceFiles) {
             $bytes = [System.IO.File]::ReadAllBytes($sf)
             $hBytes = $sha.ComputeHash($bytes)
             [void]$hashBuilder.Append(([BitConverter]::ToString($hBytes) -replace '-', ''))
-            $text = [System.IO.File]::ReadAllText($sf, [System.Text.Encoding]::UTF8)
-            [void]$combinedSource.AppendLine($text)
         }
         $finalHashBytes = $sha.ComputeHash([System.Text.Encoding]::UTF8.GetBytes($hashBuilder.ToString()))
         $shortHash = ([BitConverter]::ToString($finalHashBytes) -replace '-', '').Substring(0, 12)
@@ -110,7 +107,7 @@ function Initialize-HeapDumpEngine {
         try {
             $compilerParams.GenerateInMemory = $false
             $compilerParams.OutputAssembly = $dllPath
-            Add-Type -TypeDefinition $combinedSource.ToString() -CompilerParameters $compilerParams -Language CSharp -ErrorAction Stop
+            Add-Type -LiteralPath $sourceFiles -CompilerParameters $compilerParams -ErrorAction Stop
             [void][System.Reflection.Assembly]::LoadFrom($dllPath)
             return
         }
@@ -122,7 +119,7 @@ function Initialize-HeapDumpEngine {
 
     $compilerParams.GenerateInMemory = $true
     $compilerParams.OutputAssembly = $null
-    Add-Type -TypeDefinition $combinedSource.ToString() -CompilerParameters $compilerParams -Language CSharp -ErrorAction Stop
+    Add-Type -LiteralPath $sourceFiles -CompilerParameters $compilerParams -ErrorAction Stop
 }
 
 Export-ModuleMember -Function Initialize-HeapDumpEngine

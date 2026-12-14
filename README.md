@@ -55,6 +55,7 @@ Java_Heap_Dump_Tool/
 │   └── powershell/
 │       ├── EngineLoader.psm1            # Add-Type コンパイル & SHA-256 DLL キャッシュローダー
 │       ├── InputDiscovery.psm1          # フォルダ自動探索・フェーズ推定・タイムスタンプ整列
+│       ├── ZipInputDiscovery.psm1       # ZIP 内ダンプ自動認識・Windows Forms 選択ダイアログ・一時展開
 │       ├── ExcelComReport.psm1          # Microsoft Excel COM 9 シートレポート出力モジュール (既定)
 │       └── OpenXmlReport.psm1           # OpenXML フォールバック出力モジュール
 ├── scripts/
@@ -68,7 +69,8 @@ Java_Heap_Dump_Tool/
 │       └── Run-Verification.sh          # Linux/CI 向け OpenJDK 21 + C# 5.0 + XLSX 整合性検証スクリプト
 └── tests/
     ├── HeapDumpTool.Tests.ps1           # Windows PowerShell 5.1 向け統合テストスイート
-    └── TwoFileComparison.Tests.ps1      # 2ファイル (Before / After) 比較モードの回帰テスト (JDK・Excel 不要)
+    ├── TwoFileComparison.Tests.ps1      # 2ファイル (Before / After) 比較モードの回帰テスト (JDK・Excel 不要)
+    └── ZipInputDiscovery.Tests.ps1      # ZIP 自動認識・選択ダイアログ・E2E 検証テスト (JDK・Excel 不要)
 ```
 
 ---
@@ -92,6 +94,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test\Generate-SampleData.ps1 
 ```powershell
 powershell -ExecutionPolicy Bypass -File .\tests\HeapDumpTool.Tests.ps1
 powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   # 2ファイル (Before / After) 比較モード
+powershell -ExecutionPolicy Bypass -File .\tests\ZipInputDiscovery.Tests.ps1   # ZIP 自動認識・選択ダイアログ
 ```
 
 ### 2. 実務の性能試験ダンプを分析する
@@ -127,6 +130,34 @@ powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   #
 ```powershell
 .\Analyze-HeapDumps.ps1 -InputDir ".\dumps" -ConfigPath ".\config\my-project.json"
 ```
+
+#### パターン D: ZIP アーカイブからダイアログで解析対象を選択する
+
+試験前後のダンプやヒストグラムをまとめた ZIP ファイルを指定すると、ZIP 内の以下の命名規則のファイルを自動認識し、Windows Forms ダイアログのチェックボックスから解析対象（Before/After の HPROF のみ・Histogram のみ・両方など）を選択して解析できます。
+
+- `heap_before_<YYYYMMDD_HHMMSS>.hprof`（`.hprof.gz` 可）
+- `heap_after_<YYYYMMDD_HHMMSS>.hprof`（`.hprof.gz` 可）
+- `heap_histogram_before_<YYYYMMDD_HHMMSS>.txt`（`.txt.gz` 可）
+- `heap_histogram_after_<YYYYMMDD_HHMMSS>.txt`（`.txt.gz` 可）
+
+**対応する ZIP 内フォルダ構成（両方自動対応）**
+
+- `.hprof` ファイルが見つかったフォルダを起点に、同じフォルダ内の `heap_histogram_*.txt` を検出（例: `run01/heap_before_*.hprof` と `run01/heap_histogram_before_*.txt`）
+- `hprof` サブフォルダが見つかった親フォルダを起点に、同じ親フォルダ内（および `hprof/` 内）の `heap_histogram_*.txt` を検出（例: `run01/hprof/heap_before_*.hprof` と `run01/heap_histogram_before_*.txt`）
+
+```powershell
+# ZIP ファイルを直接指定して解析対象選択ダイアログを表示
+.\Analyze-HeapDumps.ps1 -ZipPath "C:\perf-tests\dumps_20261215.zip" -AppPackagePrefixes "com.mycompany." -OpenReport
+
+# 引数なし (または -Interactive) で ZIP ファイル選択ダイアログから起動
+.\Analyze-HeapDumps.ps1
+.\Analyze-HeapDumps.ps1 -Interactive -AppPackagePrefixes "com.mycompany." -OpenReport
+
+# バッチ実行 (ダイアログを出さず先頭フォルダの全対象ファイルを自動選択)
+.\Analyze-HeapDumps.ps1 -ZipPath "C:\perf-tests\dumps_20261215.zip" -NoDialog -ExcelEngine OpenXml
+```
+
+選択したファイルのみ一時フォルダへ展開して解析し、処理終了時（エラー時を含む）に一時ファイルは自動削除されます。
 
 ---
 
@@ -254,6 +285,9 @@ powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   #
 | パラメータ | 既定値 | 説明 |
 |---|---|---|
 | `-InputDir` | — | ダンプ・ヒストグラム格納ディレクトリ（自動探索） |
+| `-ZipPath` | — | ダンプ・ヒストグラム格納 ZIP アーカイブ（自動認識＋選択ダイアログ） |
+| `-Interactive` | `false` | 対話ダイアログモードを明示起動（`-ZipPath` 未指定時は ZIP 選択ダイアログを表示） |
+| `-NoDialog` | `false` | `-ZipPath` 指定時に選択ダイアログを省略し、先頭フォルダの対象を自動選択 |
 | `-BeforeFiles` / `-DuringFiles` / `-AfterFiles` | — | 各フェーズのファイルを明示指定 |
 | `-ManifestPath` | — | 順序・フェーズ・日時を明示する JSON マニフェスト |
 | `-AppPackagePrefixes` | 設定 JSON 準拠 | 対象 WAR アプリのパッケージプレフィックス配列 |

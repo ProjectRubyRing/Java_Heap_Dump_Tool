@@ -1,0 +1,1082 @@
+﻿#Requires -Version 5.1
+Set-StrictMode -Version Latest
+
+<#
+.SYNOPSIS
+    ZIP アーカイブ内のヒープダンプ (.hprof) / クラスヒストグラム (.txt) を自動認識し、
+    Windows Forms ダイアログで解析対象を選択・一時展開するモジュール。
+
+.DESCRIPTION
+    以下の命名規則のファイルを自動認識します (タイムスタンプは date +%Y%m%d_%H%M%S 形式):
+      - heap_before_YYYYMMDD_HHMMSS.hprof (.hprof.gz 可)
+      - heap_after_YYYYMMDD_HHMMSS.hprof (.hprof.gz 可)
+      - heap_histogram_before_YYYYMMDD_HHMMSS.txt (.txt.gz 可)
+      - heap_histogram_after_YYYYMMDD_HHMMSS.txt (.txt.gz 可)
+
+    探索起点 (アンカー) ルール:
+      1. .hprof ファイルが見つかったフォルダを起点にして、同じフォルダ内の histogram .txt を見つける構成
+      2. hprof という名前のサブフォルダが見つかった親フォルダを起点にして、同じ親フォルダ内 (および hprof 内) の
+         histogram .txt を見つける構成
+    の両方に対応します。
+#>
+
+function ConvertTo-NormalizedZipPath {
+    param(
+        [string]$RawPath,
+        [switch]$TrimTrailingSlash
+    )
+    if ([string]::IsNullOrEmpty($RawPath)) { return '' }
+    $p = $RawPath.Replace('\', '/')
+    while ($p.StartsWith('./')) { $p = $p.Substring(2) }
+    $p = $p.TrimStart('/')
+    if ($TrimTrailingSlash) { $p = $p.TrimEnd('/') }
+    return $p
+}
+
+function Test-IsUnsafeOrMetadataZipPath {
+    param([string]$NormalizedPath)
+    if ([string]::IsNullOrEmpty($NormalizedPath)) { return $false }
+    $segments = $NormalizedPath.Split('/')
+    if ($segments.Length -gt 0 -and $segments[0].Equals('__MACOSX', [System.StringComparison]::OrdinalIgnoreCase)) {
+        return $true
+    }
+    foreach ($seg in $segments) {
+        if ($seg -eq '..') { return $true }
+    }
+    return $false
+}
+
+function Get-ZipEntryParentDir {
+    param([string]$NormalizedFilePath)
+    $idx = $NormalizedFilePath.LastIndexOf('/')
+    if ($idx -lt 0) { return '' }
+    return $NormalizedFilePath.Substring(0, $idx)
+}
+
+function Get-ZipDirLeafAndParent {
+    param([string]$NormalizedDirPath)
+    if ([string]::IsNullOrEmpty($NormalizedDirPath)) {
+        return [PSCustomObject]@{ Leaf = ''; Parent = '' }
+    }
+    $trimmed = $NormalizedDirPath.TrimEnd('/')
+    $idx = $trimmed.LastIndexOf('/')
+    if ($idx -lt 0) {
+        return [PSCustomObject]@{ Leaf = $trimmed; Parent = '' }
+    }
+    return [PSCustomObject]@{
+        Leaf   = $trimmed.Substring($idx + 1)
+        Parent = $trimmed.Substring(0, $idx)
+    }
+}
+
+function Get-ZipFileNameFromPath {
+    param([string]$NormalizedFilePath)
+    $idx = $NormalizedFilePath.LastIndexOf('/')
+    if ($idx -lt 0) { return $NormalizedFilePath }
+    return $NormalizedFilePath.Substring($idx + 1)
+}
+
+function Resolve-ZipHeapDumpFileName {
+    <#
+    .SYNOPSIS
+        ZIP 内エントリのファイル名が解析対象の命名規則に一致するか判定し、メタデータを返す。
+        一致しない場合は $null を返す。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FileName
+    )
+
+    $phaseRaw = $null
+    $tsRaw = $null
+    $srcType = $null
+
+    if ($FileName -match '(?i)^heap_(before|after)_(\d{8}_\d{6})\.hprof(\.gz)?$') {
+        $phaseRaw = $Matches[1]
+        $tsRaw = $Matches[2]
+        $srcType = 'HPROF'
+    }
+    elseif ($FileName -match '(?i)^heap_histogram_(before|after)_(\d{8}_\d{6})\.txt(\.gz)?$') {
+        $phaseRaw = $Matches[1]
+        $tsRaw = $Matches[2]
+        $srcType = 'HISTOGRAM'
+    }
+    else {
+        return $null
+    }
+
+    $phase = if ($phaseRaw.Equals('before', [System.StringComparison]::OrdinalIgnoreCase)) { 'Before' } else { 'After' }
+    $phaseRank = if ($phase -eq 'Before') { 1 } else { 3 }
+    $sourceTypeRank = if ($srcType -eq 'HPROF') { 1 } else { 2 }
+
+    $tsUtc = $null
+    $parsedDt = [DateTime]::MinValue
+    $styles = [System.Globalization.DateTimeStyles]::AssumeUniversal -bor [System.Globalization.DateTimeStyles]::AdjustToUniversal
+    if ([DateTime]::TryParseExact($tsRaw, 'yyyyMMdd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture, $styles, [ref]$parsedDt)) {
+        $tsUtc = $parsedDt
+    }
+
+    return [PSCustomObject]@{
+        FileName       = $FileName
+        Phase          = $phase
+        PhaseRank      = $phaseRank
+        SourceType     = $srcType
+        SourceTypeRank = $sourceTypeRank
+        TimestampRaw   = $tsRaw
+        TimestampUtc   = $tsUtc
+    }
+}
+
+function Format-ZipByteSize {
+    param([long]$Bytes)
+    if ($Bytes -ge 1GB) { return ('{0:0.00} GB' -f ($Bytes / 1GB)) }
+    if ($Bytes -ge 1MB) { return ('{0:0.00} MB' -f ($Bytes / 1MB)) }
+    if ($Bytes -ge 1KB) { return ('{0:0.0} KB' -f ($Bytes / 1KB)) }
+    return ('{0} B' -f $Bytes)
+}
+
+function Open-ZipArchiveForRead {
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ZipPath
+    )
+
+    if (-not (Test-Path -LiteralPath $ZipPath -PathType Leaf)) {
+        throw ("ZIP ファイルが見つかりません: {0}" -f $ZipPath)
+    }
+
+    Add-Type -AssemblyName System.IO.Compression
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+
+    $fullPath = [System.IO.Path]::GetFullPath($ZipPath)
+    $zip = $null
+    try {
+        $zip = [System.IO.Compression.ZipFile]::OpenRead($fullPath)
+    }
+    catch [System.IO.InvalidDataException] {
+        throw (New-Object System.Exception(("ZIP ファイルを開けませんでした (破損または非ZIP形式の可能性があります): {0}: {1}" -f $fullPath, $_.Exception.Message), $_.Exception))
+    }
+
+    # 非 UTF-8 (Shift-JIS / CP932) で作成された日本語フォルダ名 ZIP へのフォールバック
+    $hasReplacementChar = $false
+    foreach ($e in $zip.Entries) {
+        if ($e.FullName.IndexOf([char]0xFFFD) -ge 0) {
+            $hasReplacementChar = $true
+            break
+        }
+    }
+    if ($hasReplacementChar) {
+        try {
+            $sjis = [System.Text.Encoding]::GetEncoding(932)
+            $zip.Dispose()
+            $zip = [System.IO.Compression.ZipFile]::Open($fullPath, [System.IO.Compression.ZipArchiveMode]::Read, $sjis)
+        }
+        catch {
+            if ($null -ne $zip) { $zip.Dispose() }
+            $zip = [System.IO.Compression.ZipFile]::OpenRead($fullPath)
+        }
+    }
+
+    return $zip
+}
+
+function Find-ZipHeapDumpTargets {
+    <#
+    .SYNOPSIS
+        ZIP アーカイブ内のエントリを走査し、.hprof ファイルまたは hprof フォルダが見つかったフォルダを起点に
+        同一起点フォルダ内の解析対象ファイル群 (.hprof / histogram .txt) をグループ化して返す。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ZipPath
+    )
+
+    $fullZipPath = [System.IO.Path]::GetFullPath($ZipPath)
+    $zip = Open-ZipArchiveForRead -ZipPath $fullZipPath
+    try {
+        $hprofByDir = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $histoByDir = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $hprofFolderDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $dirDisplayMap = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+        $registerDirHierarchy = {
+            param([string]$DirPath)
+            $cur = $DirPath
+            while (-not [string]::IsNullOrEmpty($cur)) {
+                if (-not $dirDisplayMap.ContainsKey($cur)) { $dirDisplayMap[$cur] = $cur }
+                $lp = Get-ZipDirLeafAndParent -NormalizedDirPath $cur
+                if ($lp.Leaf.Equals('hprof', [System.StringComparison]::OrdinalIgnoreCase)) {
+                    [void]$hprofFolderDirs.Add($cur)
+                }
+                $cur = $lp.Parent
+            }
+            if (-not $dirDisplayMap.ContainsKey('')) { $dirDisplayMap[''] = '' }
+        }
+
+        foreach ($entry in $zip.Entries) {
+            $rawName = $entry.FullName
+            if ([string]::IsNullOrEmpty($rawName)) { continue }
+
+            $isDirEntry = $rawName.EndsWith('/') -or $rawName.EndsWith('\') -or [string]::IsNullOrEmpty($entry.Name)
+            $norm = ConvertTo-NormalizedZipPath -RawPath $rawName -TrimTrailingSlash:$isDirEntry
+            if ([string]::IsNullOrEmpty($norm)) { continue }
+            if (Test-IsUnsafeOrMetadataZipPath -NormalizedPath $norm) { continue }
+
+            if ($isDirEntry) {
+                & $registerDirHierarchy $norm
+                continue
+            }
+
+            $entryDir = Get-ZipEntryParentDir -NormalizedFilePath $norm
+            & $registerDirHierarchy $entryDir
+
+            $fileName = Get-ZipFileNameFromPath -NormalizedFilePath $norm
+            $m = Resolve-ZipHeapDumpFileName -FileName $fileName
+            if ($null -eq $m) { continue }
+
+            $tsUtc = if ($null -ne $m.TimestampUtc) {
+                [DateTime]$m.TimestampUtc
+            }
+            else {
+                $entry.LastWriteTime.UtcDateTime
+            }
+
+            $itemObj = [PSCustomObject]@{
+                EntryFullName       = $entry.FullName
+                NormalizedEntryPath = $norm
+                EntryDir            = $entryDir
+                FileName            = $fileName
+                Phase               = $m.Phase
+                PhaseRank           = $m.PhaseRank
+                SourceType          = $m.SourceType
+                SourceTypeRank      = $m.SourceTypeRank
+                TimestampRaw        = $m.TimestampRaw
+                TimestampUtc        = $tsUtc
+                UncompressedBytes   = [long]$entry.Length
+                CompressedBytes     = [long]$entry.CompressedLength
+            }
+
+            if ($m.SourceType -eq 'HPROF') {
+                if (-not $hprofByDir.ContainsKey($entryDir)) {
+                    $hprofByDir[$entryDir] = New-Object 'System.Collections.Generic.List[object]'
+                }
+                $hprofByDir[$entryDir].Add($itemObj)
+            }
+            else {
+                if (-not $histoByDir.ContainsKey($entryDir)) {
+                    $histoByDir[$entryDir] = New-Object 'System.Collections.Generic.List[object]'
+                }
+                $histoByDir[$entryDir].Add($itemObj)
+            }
+        }
+
+        # 起点フォルダ (アンカー) の構築
+        $anchors = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+        $ensureAnchor = {
+            param([string]$BaseDir, [string]$SearchDir, [bool]$IsSubfolderLayout)
+            if (-not $anchors.ContainsKey($BaseDir)) {
+                $canonicalBase = if ($dirDisplayMap.ContainsKey($BaseDir)) { $dirDisplayMap[$BaseDir] } else { $BaseDir }
+                $anchors[$BaseDir] = [PSCustomObject]@{
+                    BaseDir            = $canonicalBase
+                    SearchDirs         = (New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase))
+                    HasHprofSubfolder  = $false
+                    HasDirectHprof     = $false
+                }
+            }
+            $anc = $anchors[$BaseDir]
+            [void]$anc.SearchDirs.Add($BaseDir)
+            if (-not [string]::IsNullOrEmpty($SearchDir)) {
+                [void]$anc.SearchDirs.Add($SearchDir)
+            }
+            if ($IsSubfolderLayout) { $anc.HasHprofSubfolder = $true }
+            else { $anc.HasDirectHprof = $true }
+        }
+
+        # ルール 1: .hprof ファイルが見つかったフォルダを起点とする
+        # (直近フォルダ名が "hprof" の場合は、その親フォルダを起点とし、親と hprof の両方を探索対象にする)
+        foreach ($hDir in $hprofByDir.Keys) {
+            $lp = Get-ZipDirLeafAndParent -NormalizedDirPath $hDir
+            if ($lp.Leaf.Equals('hprof', [System.StringComparison]::OrdinalIgnoreCase)) {
+                & $ensureAnchor $lp.Parent $hDir $true
+            }
+            else {
+                & $ensureAnchor $hDir $hDir $false
+            }
+        }
+
+        # ルール 2: "hprof" という名前のフォルダが見つかった親フォルダも起点とする
+        # (例: hprof フォルダが空でも、同じ親フォルダに heap_histogram_*.txt が存在する場合に対応)
+        foreach ($hfDir in $hprofFolderDirs) {
+            $lp = Get-ZipDirLeafAndParent -NormalizedDirPath $hfDir
+            & $ensureAnchor $lp.Parent $hfDir $true
+        }
+
+        $groupList = New-Object 'System.Collections.Generic.List[object]'
+        $sortedBaseDirs = @($anchors.Keys | Sort-Object @{ Expression = { if ([string]::IsNullOrEmpty($_)) { 0 } else { 1 } } }, @{ Expression = { $_.ToLowerInvariant() } })
+
+        foreach ($baseKey in $sortedBaseDirs) {
+            $anc = $anchors[$baseKey]
+            $seenEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            $collected = New-Object 'System.Collections.Generic.List[object]'
+
+            foreach ($sd in $anc.SearchDirs) {
+                if ($hprofByDir.ContainsKey($sd)) {
+                    foreach ($it in $hprofByDir[$sd]) {
+                        if ($seenEntries.Add($it.EntryFullName)) { $collected.Add($it) }
+                    }
+                }
+                if ($histoByDir.ContainsKey($sd)) {
+                    foreach ($it in $histoByDir[$sd]) {
+                        if ($seenEntries.Add($it.EntryFullName)) { $collected.Add($it) }
+                    }
+                }
+            }
+
+            if ($collected.Count -eq 0) { continue }
+
+            $displayFolder = if ([string]::IsNullOrEmpty($anc.BaseDir)) { '(ZIPルート)' } else { $anc.BaseDir }
+            $sortedItems = @($collected | Sort-Object `
+                @{ Expression = { $_.PhaseRank } }, `
+                @{ Expression = { $_.SourceTypeRank } }, `
+                @{ Expression = { $_.TimestampUtc } }, `
+                @{ Expression = { $_.FileName } })
+
+            $enrichedItems = New-Object 'System.Collections.Generic.List[object]'
+            $hprofCount = 0
+            $histoCount = 0
+            $beforeCount = 0
+            $afterCount = 0
+            $totalBytes = [long]0
+
+            foreach ($it in $sortedItems) {
+                if ($it.SourceType -eq 'HPROF') { $hprofCount++ } else { $histoCount++ }
+                if ($it.Phase -eq 'Before') { $beforeCount++ } else { $afterCount++ }
+                $totalBytes += $it.UncompressedBytes
+
+                $enrichedItems.Add([PSCustomObject]@{
+                    BaseDir             = $anc.BaseDir
+                    DisplayFolder       = $displayFolder
+                    EntryFullName       = $it.EntryFullName
+                    NormalizedEntryPath = $it.NormalizedEntryPath
+                    EntryDir            = $it.EntryDir
+                    FileName            = $it.FileName
+                    Phase               = $it.Phase
+                    PhaseRank           = $it.PhaseRank
+                    SourceType          = $it.SourceType
+                    SourceTypeRank      = $it.SourceTypeRank
+                    TimestampRaw        = $it.TimestampRaw
+                    TimestampUtc        = $it.TimestampUtc
+                    UncompressedBytes   = $it.UncompressedBytes
+                    CompressedBytes     = $it.CompressedBytes
+                })
+            }
+
+            $layoutKind = if ($anc.HasHprofSubfolder -and $anc.HasDirectHprof) { 'Mixed' }
+            elseif ($anc.HasHprofSubfolder) { 'HprofSubfolder' }
+            else { 'SameFolder' }
+
+            $groupList.Add([PSCustomObject]@{
+                BaseDir                = $anc.BaseDir
+                DisplayFolder          = $displayFolder
+                LayoutKind             = $layoutKind
+                HprofCount             = $hprofCount
+                HistogramCount         = $histoCount
+                BeforeCount            = $beforeCount
+                AfterCount             = $afterCount
+                TotalUncompressedBytes = $totalBytes
+                Items                  = $enrichedItems.ToArray()
+            })
+        }
+
+        $allItems = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($g in $groupList) {
+            foreach ($it in $g.Items) { $allItems.Add($it) }
+        }
+
+        return [PSCustomObject]@{
+            ZipPath     = $fullZipPath
+            ZipFileName = [System.IO.Path]::GetFileName($fullZipPath)
+            Groups      = $groupList.ToArray()
+            AllItems    = $allItems.ToArray()
+        }
+    }
+    finally {
+        if ($null -ne $zip) { $zip.Dispose() }
+    }
+}
+
+function Get-DefaultZipSelectedItems {
+    <#
+    .SYNOPSIS
+        既定の選択対象 (最初に検出された起点フォルダの全対象ファイル) を返す。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $DiscoveryResult
+    )
+    if ($null -eq $DiscoveryResult -or $null -eq $DiscoveryResult.Groups -or @($DiscoveryResult.Groups).Count -eq 0) {
+        return @()
+    }
+    return @($DiscoveryResult.Groups[0].Items)
+}
+
+function Invoke-OnStaThread {
+    param(
+        [Parameter(Mandatory = $true)]
+        [scriptblock]$ScriptBlock,
+        [object[]]$ArgumentList = @()
+    )
+    if ([System.Threading.Thread]::CurrentThread.ApartmentState -eq [System.Threading.ApartmentState]::STA) {
+        return (& $ScriptBlock @ArgumentList)
+    }
+
+    $box = @{ Result = $null; Error = $null; Script = $ScriptBlock; Args = $ArgumentList }
+    $ts = [System.Threading.ThreadStart]{
+        try {
+            $box.Result = & $box.Script @($box.Args)
+        }
+        catch {
+            $box.Error = $_
+        }
+    }.GetNewClosure()
+    $thread = New-Object System.Threading.Thread($ts)
+    $thread.SetApartmentState([System.Threading.ApartmentState]::STA)
+    $thread.Start()
+    $thread.Join()
+
+    if ($null -ne $box.Error) {
+        throw $box.Error
+    }
+    return $box.Result
+}
+
+function Show-ZipFileOpenDialog {
+    <#
+    .SYNOPSIS
+        Windows Forms のファイル選択ダイアログを開き、解析対象の ZIP ファイルパスを返す。
+        キャンセル時は $null を返す。
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$InitialDirectory = ''
+    )
+
+    return (Invoke-OnStaThread -ArgumentList @($InitialDirectory) -ScriptBlock {
+        param([string]$InitDir)
+        Add-Type -AssemblyName System.Windows.Forms
+        [System.Windows.Forms.Application]::EnableVisualStyles()
+
+        $owner = New-Object System.Windows.Forms.Form
+        $owner.TopMost = $true
+        $owner.ShowInTaskbar = $false
+        $owner.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+        $owner.Size = New-Object System.Drawing.Size(1, 1)
+
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        try {
+            $dlg.Title = '解析対象の ZIP ファイルを選択してください'
+            $dlg.Filter = 'ZIP アーカイブ (*.zip)|*.zip|すべてのファイル (*.*)|*.*'
+            $dlg.CheckFileExists = $true
+            $dlg.CheckPathExists = $true
+            $dlg.Multiselect = $false
+            if (-not [string]::IsNullOrEmpty($InitDir) -and (Test-Path -LiteralPath $InitDir -PathType Container)) {
+                $dlg.InitialDirectory = [System.IO.Path]::GetFullPath($InitDir)
+            }
+            $result = $dlg.ShowDialog($owner)
+            if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
+                return $dlg.FileName
+            }
+            return $null
+        }
+        finally {
+            $dlg.Dispose()
+            $owner.Dispose()
+        }
+    })
+}
+
+function New-ZipTargetSelectionForm {
+    <#
+    .SYNOPSIS
+        ZIP 内で自動認識されたヒープダンプ / ヒストグラム一覧をチェックボックスで選択する
+        Windows Forms ダイアログ (Form オブジェクト) を構築して返す。
+        GUI 表示および自動テストの双方から利用可能。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $DiscoveryResult
+    )
+
+    Add-Type -AssemblyName System.Windows.Forms
+    Add-Type -AssemblyName System.Drawing
+    [System.Windows.Forms.Application]::EnableVisualStyles()
+
+    $groups = @($DiscoveryResult.Groups)
+    $allItems = @($DiscoveryResult.AllItems)
+
+    $form = New-Object System.Windows.Forms.Form
+    $form.Text = 'ZIP 解析対象の選択 - Java Heap Dump Analyzer'
+    $form.Size = New-Object System.Drawing.Size(960, 580)
+    $form.MinimumSize = New-Object System.Drawing.Size(760, 440)
+    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
+    $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
+    $form.Font = New-Object System.Drawing.Font('Meiryo UI', 9)
+    $form.TopMost = $true
+
+    $toolTip = New-Object System.Windows.Forms.ToolTip
+
+    # --- Header panel ---
+    $pnlHeader = New-Object System.Windows.Forms.Panel
+    $pnlHeader.Dock = [System.Windows.Forms.DockStyle]::Top
+    $pnlHeader.Height = 56
+    $pnlHeader.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 4)
+
+    $lblZip = New-Object System.Windows.Forms.Label
+    $lblZip.Text = ('ZIP ファイル: {0}' -f $DiscoveryResult.ZipFileName)
+    $lblZip.Font = New-Object System.Drawing.Font('Meiryo UI', 9.5, [System.Drawing.FontStyle]::Bold)
+    $lblZip.AutoSize = $true
+    $lblZip.Location = New-Object System.Drawing.Point(12, 8)
+    $toolTip.SetToolTip($lblZip, $DiscoveryResult.ZipPath)
+
+    $lblInfo = New-Object System.Windows.Forms.Label
+    $lblInfo.Text = ('検出結果: {0} フォルダ / {1} ファイル  (解析したいファイルにチェックを入れて「解析開始」をクリックしてください)' -f $groups.Count, $allItems.Count)
+    $lblInfo.ForeColor = [System.Drawing.Color]::DimGray
+    $lblInfo.AutoSize = $true
+    $lblInfo.Location = New-Object System.Drawing.Point(12, 32)
+
+    $pnlHeader.Controls.Add($lblZip)
+    $pnlHeader.Controls.Add($lblInfo)
+
+    # --- Toolbar panel (Folder filter + Quick selection buttons) ---
+    $pnlToolbar = New-Object System.Windows.Forms.Panel
+    $pnlToolbar.Dock = [System.Windows.Forms.DockStyle]::Top
+    $pnlToolbar.Height = 42
+    $pnlToolbar.Padding = New-Object System.Windows.Forms.Padding(12, 6, 12, 6)
+
+    $lblFolder = New-Object System.Windows.Forms.Label
+    $lblFolder.Text = '対象フォルダ:'
+    $lblFolder.AutoSize = $true
+    $lblFolder.Location = New-Object System.Drawing.Point(12, 11)
+
+    $cmbFolder = New-Object System.Windows.Forms.ComboBox
+    $cmbFolder.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
+    $cmbFolder.Location = New-Object System.Drawing.Point(100, 7)
+    $cmbFolder.Width = 340
+    $cmbFolder.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left)
+
+    $folderFilterKeys = New-Object 'System.Collections.Generic.List[string]'
+    if ($groups.Count -gt 1) {
+        [void]$cmbFolder.Items.Add(('すべてのフォルダ ({0} 件)' -f $groups.Count))
+        $folderFilterKeys.Add('__ALL__')
+    }
+    foreach ($g in $groups) {
+        [void]$cmbFolder.Items.Add(('{0}  (HPROF:{1}, Histogram:{2})' -f $g.DisplayFolder, $g.HprofCount, $g.HistogramCount))
+        $folderFilterKeys.Add($g.BaseDir)
+    }
+
+    $btnSelectAll = New-Object System.Windows.Forms.Button
+    $btnSelectAll.Text = 'すべて選択'
+    $btnSelectAll.Size = New-Object System.Drawing.Size(92, 27)
+    $btnSelectAll.Location = New-Object System.Drawing.Point(454, 6)
+
+    $btnClearAll = New-Object System.Windows.Forms.Button
+    $btnClearAll.Text = 'すべて解除'
+    $btnClearAll.Size = New-Object System.Drawing.Size(92, 27)
+    $btnClearAll.Location = New-Object System.Drawing.Point(552, 6)
+
+    $btnHprofOnly = New-Object System.Windows.Forms.Button
+    $btnHprofOnly.Text = 'HPROF のみ'
+    $btnHprofOnly.Size = New-Object System.Drawing.Size(102, 27)
+    $btnHprofOnly.Location = New-Object System.Drawing.Point(650, 6)
+
+    $btnHistoOnly = New-Object System.Windows.Forms.Button
+    $btnHistoOnly.Text = 'Histogram のみ'
+    $btnHistoOnly.Size = New-Object System.Drawing.Size(116, 27)
+    $btnHistoOnly.Location = New-Object System.Drawing.Point(758, 6)
+
+    $pnlToolbar.Controls.AddRange(@($lblFolder, $cmbFolder, $btnSelectAll, $btnClearAll, $btnHprofOnly, $btnHistoOnly))
+
+    # --- Main ListView (grouped by anchor folder, with checkboxes) ---
+    $pnlList = New-Object System.Windows.Forms.Panel
+    $pnlList.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $pnlList.Padding = New-Object System.Windows.Forms.Padding(12, 4, 12, 4)
+
+    $listView = New-Object System.Windows.Forms.ListView
+    $listView.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $listView.View = [System.Windows.Forms.View]::Details
+    $listView.CheckBoxes = $true
+    $listView.FullRowSelect = $true
+    $listView.GridLines = $true
+    $listView.ShowGroups = $true
+    $listView.HideSelection = $false
+
+    [void]$listView.Columns.Add('ファイル名', 290)
+    [void]$listView.Columns.Add('フェーズ', 72)
+    [void]$listView.Columns.Add('種別', 96)
+    [void]$listView.Columns.Add('タイムスタンプ', 142)
+    $colSize = $listView.Columns.Add('サイズ', 92)
+    $colSize.TextAlign = [System.Windows.Forms.HorizontalAlignment]::Right
+    [void]$listView.Columns.Add('ZIP 内パス', 220)
+
+    $pnlList.Controls.Add($listView)
+
+    # --- Bottom panel (Selection summary + OK/Cancel) ---
+    $pnlBottom = New-Object System.Windows.Forms.Panel
+    $pnlBottom.Dock = [System.Windows.Forms.DockStyle]::Bottom
+    $pnlBottom.Height = 56
+    $pnlBottom.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 8)
+
+    $lblSummary = New-Object System.Windows.Forms.Label
+    $lblSummary.AutoSize = $false
+    $lblSummary.AutoEllipsis = $true
+    $lblSummary.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
+    $lblSummary.Location = New-Object System.Drawing.Point(12, 10)
+    $lblSummary.Size = New-Object System.Drawing.Size(692, 36)
+    $lblSummary.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+
+    $btnOk = New-Object System.Windows.Forms.Button
+    $btnOk.Text = '解析開始'
+    $btnOk.Size = New-Object System.Drawing.Size(110, 32)
+    $btnOk.Location = New-Object System.Drawing.Point(716, 12)
+    $btnOk.Anchor = ([System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
+
+    $btnCancel = New-Object System.Windows.Forms.Button
+    $btnCancel.Text = 'キャンセル'
+    $btnCancel.Size = New-Object System.Drawing.Size(100, 32)
+    $btnCancel.Location = New-Object System.Drawing.Point(834, 12)
+    $btnCancel.Anchor = ([System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+
+    $pnlBottom.Controls.AddRange(@($lblSummary, $btnOk, $btnCancel))
+
+    # Dock 順序: Fill を先に追加し、Top / Bottom を追加すると正しくレイアウトされる
+    $form.Controls.Add($pnlList)
+    $form.Controls.Add($pnlToolbar)
+    $form.Controls.Add($pnlHeader)
+    $form.Controls.Add($pnlBottom)
+
+    $form.AcceptButton = $btnOk
+    $form.CancelButton = $btnCancel
+
+    # 状態オブジェクトを Form.Tag および各コントロールの Tag に共有
+    $state = [PSCustomObject]@{
+        DiscoveryResult      = $DiscoveryResult
+        Groups               = $groups
+        FolderFilterKeys     = $folderFilterKeys.ToArray()
+        IsUpdating           = $false
+        IsShown              = $false
+        ListView             = $listView
+        FolderCombo          = $cmbFolder
+        SelectAllButton      = $btnSelectAll
+        ClearAllButton       = $btnClearAll
+        HprofOnlyButton      = $btnHprofOnly
+        HistogramOnlyButton  = $btnHistoOnly
+        SummaryLabel         = $lblSummary
+        OkButton             = $btnOk
+        CancelButton         = $btnCancel
+        ToolTip              = $toolTip
+        UpdateSummary        = $null
+        PopulateList         = $null
+    }
+
+    $updateSummary = {
+        param($st)
+        $checked = New-Object 'System.Collections.Generic.List[object]'
+        foreach ($lvi in $st.ListView.Items) {
+            if ($null -eq $lvi -or $null -eq $lvi.Tag) { continue }
+            if ($lvi.Checked) { $checked.Add($lvi) }
+        }
+        $cnt = $checked.Count
+        if ($cnt -eq 0) {
+            $st.SummaryLabel.Text = '解析対象を 1 件以上選択してください'
+            $st.SummaryLabel.ForeColor = [System.Drawing.Color]::Firebrick
+            $st.OkButton.Enabled = $false
+            return
+        }
+
+        $bCnt = 0
+        $aCnt = 0
+        $hCnt = 0
+        $tCnt = 0
+        $totalBytes = [long]0
+        $folderSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+
+        foreach ($lvi in $checked) {
+            $it = $lvi.Tag
+            if ($it.Phase -eq 'Before') { $bCnt++ } else { $aCnt++ }
+            if ($it.SourceType -eq 'HPROF') { $hCnt++ } else { $tCnt++ }
+            $totalBytes += [long]$it.UncompressedBytes
+            [void]$folderSet.Add($it.BaseDir)
+        }
+
+        $sizeText = Format-ZipByteSize -Bytes $totalBytes
+        $msg = '選択中: {0} 件 (Before: {1} / After: {2} | HPROF: {3}, Histogram: {4} | 展開サイズ: {5})' -f $cnt, $bCnt, $aCnt, $hCnt, $tCnt, $sizeText
+        if ($folderSet.Count -gt 1) {
+            $msg += '  ※ 複数フォルダが選択されています'
+            $st.SummaryLabel.ForeColor = [System.Drawing.Color]::DarkOrange
+        }
+        else {
+            $st.SummaryLabel.ForeColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
+        }
+        $st.SummaryLabel.Text = $msg
+        $st.OkButton.Enabled = $true
+    }
+
+    $populateList = {
+        param($st, [string]$FilterKey, [string]$DefaultCheckedBaseDir)
+        $st.IsUpdating = $true
+        $st.ListView.BeginUpdate()
+        try {
+            $st.ListView.Items.Clear()
+            $st.ListView.Groups.Clear()
+
+            foreach ($g in $st.Groups) {
+                if ($FilterKey -ne '__ALL__' -and (-not $g.BaseDir.Equals($FilterKey, [System.StringComparison]::OrdinalIgnoreCase))) {
+                    continue
+                }
+                $hdr = 'フォルダ: {0}   (HPROF: {1} 件, Histogram: {2} 件)' -f $g.DisplayFolder, $g.HprofCount, $g.HistogramCount
+                $lvGroup = New-Object System.Windows.Forms.ListViewGroup($g.BaseDir, $hdr)
+                [void]$st.ListView.Groups.Add($lvGroup)
+
+                $shouldCheckGroup = ($FilterKey -ne '__ALL__') -or ($null -ne $DefaultCheckedBaseDir -and $g.BaseDir.Equals($DefaultCheckedBaseDir, [System.StringComparison]::OrdinalIgnoreCase))
+
+                foreach ($it in $g.Items) {
+                    $lvi = New-Object System.Windows.Forms.ListViewItem($it.FileName)
+                    [void]$lvi.SubItems.Add($it.Phase)
+                    [void]$lvi.SubItems.Add($(if ($it.SourceType -eq 'HPROF') { 'HPROF' } else { 'Histogram' }))
+                    $tsDisplay = if ($null -ne $it.TimestampUtc) { ([DateTime]$it.TimestampUtc).ToString('yyyy-MM-dd HH:mm:ss') } else { $it.TimestampRaw }
+                    [void]$lvi.SubItems.Add($tsDisplay)
+                    [void]$lvi.SubItems.Add((Format-ZipByteSize -Bytes $it.UncompressedBytes))
+                    [void]$lvi.SubItems.Add($it.NormalizedEntryPath)
+                    $lvi.Group = $lvGroup
+                    $lvi.Tag = $it
+                    $lvi.Checked = $shouldCheckGroup
+                    [void]$st.ListView.Items.Add($lvi)
+                }
+            }
+        }
+        finally {
+            $st.ListView.EndUpdate()
+            $st.IsUpdating = $false
+        }
+        & $st.UpdateSummary $st
+    }
+
+    $state.UpdateSummary = $updateSummary
+    $state.PopulateList = $populateList
+    $form.Tag = $state
+    $listView.Tag = $state
+    $cmbFolder.Tag = $state
+    $btnSelectAll.Tag = $state
+    $btnClearAll.Tag = $state
+    $btnHprofOnly.Tag = $state
+    $btnHistoOnly.Tag = $state
+
+    # イベントハンドラ (.Tag 経由で状態参照するため PS 5.1 で安全に動作)
+    $listView.Add_ItemChecked({
+        param($sender, $e)
+        $st = $sender.Tag
+        if ((-not $st.IsUpdating) -and $st.IsShown) {
+            & $st.UpdateSummary $st
+        }
+    })
+
+    $cmbFolder.Add_SelectedIndexChanged({
+        param($sender, $e)
+        $st = $sender.Tag
+        if ($st.IsUpdating) { return }
+        $idx = $sender.SelectedIndex
+        if ($idx -lt 0 -or $idx -ge $st.FolderFilterKeys.Length) { return }
+        $key = $st.FolderFilterKeys[$idx]
+        $defBase = if ($st.Groups.Count -gt 0) { $st.Groups[0].BaseDir } else { '' }
+        & $st.PopulateList $st $key $defBase
+    })
+
+    $btnSelectAll.Add_Click({
+        param($sender, $e)
+        $st = $sender.Tag
+        $st.IsUpdating = $true
+        try {
+            foreach ($lvi in $st.ListView.Items) {
+                if ($null -ne $lvi) { $lvi.Checked = $true }
+            }
+        }
+        finally { $st.IsUpdating = $false }
+        & $st.UpdateSummary $st
+    })
+
+    $btnClearAll.Add_Click({
+        param($sender, $e)
+        $st = $sender.Tag
+        $st.IsUpdating = $true
+        try {
+            foreach ($lvi in $st.ListView.Items) {
+                if ($null -ne $lvi) { $lvi.Checked = $false }
+            }
+        }
+        finally { $st.IsUpdating = $false }
+        & $st.UpdateSummary $st
+    })
+
+    $selectBySourceType = {
+        param($st, [string]$TargetSourceType)
+        # すでに単一フォルダの項目だけが選択されている場合、そのフォルダ内だけで種別を絞り込む
+        $checkedDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        foreach ($lvi in $st.ListView.Items) {
+            if ($null -eq $lvi -or $null -eq $lvi.Tag) { continue }
+            if ($lvi.Checked) { [void]$checkedDirs.Add($lvi.Tag.BaseDir) }
+        }
+        $scopeDir = $null
+        if ($checkedDirs.Count -eq 1) {
+            foreach ($d in $checkedDirs) { $scopeDir = $d }
+            $hasTargetInScope = $false
+            foreach ($lvi in $st.ListView.Items) {
+                if ($null -eq $lvi -or $null -eq $lvi.Tag) { continue }
+                if ($lvi.Tag.BaseDir.Equals($scopeDir, [System.StringComparison]::OrdinalIgnoreCase) -and $lvi.Tag.SourceType -eq $TargetSourceType) {
+                    $hasTargetInScope = $true
+                    break
+                }
+            }
+            if (-not $hasTargetInScope) { $scopeDir = $null }
+        }
+
+        $st.IsUpdating = $true
+        try {
+            foreach ($lvi in $st.ListView.Items) {
+                if ($null -eq $lvi -or $null -eq $lvi.Tag) { continue }
+                $matchType = ($lvi.Tag.SourceType -eq $TargetSourceType)
+                if ($null -ne $scopeDir) {
+                    $lvi.Checked = ($matchType -and $lvi.Tag.BaseDir.Equals($scopeDir, [System.StringComparison]::OrdinalIgnoreCase))
+                }
+                else {
+                    $lvi.Checked = $matchType
+                }
+            }
+        }
+        finally { $st.IsUpdating = $false }
+        & $st.UpdateSummary $st
+    }
+    $state | Add-Member -NotePropertyName 'SelectBySourceType' -NotePropertyValue $selectBySourceType
+
+    $btnHprofOnly.Add_Click({
+        param($sender, $e)
+        $st = $sender.Tag
+        & $st.SelectBySourceType $st 'HPROF'
+    })
+
+    $btnHistoOnly.Add_Click({
+        param($sender, $e)
+        $st = $sender.Tag
+        & $st.SelectBySourceType $st 'HISTOGRAM'
+    })
+
+    # 初期表示: すべてのフォルダを表示しつつ、先頭フォルダのファイル群を既定選択
+    $state.IsUpdating = $true
+    if ($cmbFolder.Items.Count -gt 0) { $cmbFolder.SelectedIndex = 0 }
+    $state.IsUpdating = $false
+
+    $initialFilter = if ($state.FolderFilterKeys.Length -gt 0) { $state.FolderFilterKeys[0] } else { '__ALL__' }
+    $firstBase = if ($groups.Count -gt 0) { $groups[0].BaseDir } else { $null }
+    & $populateList $state $initialFilter $firstBase
+
+    $form.Add_Shown({
+        param($sender, $e)
+        $st = $sender.Tag
+        $st.IsShown = $true
+        & $st.UpdateSummary $st
+        $sender.Activate()
+        $sender.TopMost = $false
+    })
+
+    return $form
+}
+
+function Get-ZipSelectionFormSelectedItems {
+    <#
+    .SYNOPSIS
+        New-ZipTargetSelectionForm で作成したフォームから現在チェックされている解析対象オブジェクト配列を返す。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $Form
+    )
+    $st = $Form.Tag
+    $result = New-Object 'System.Collections.Generic.List[object]'
+    foreach ($lvi in $st.ListView.Items) {
+        if ($null -eq $lvi -or $null -eq $lvi.Tag) { continue }
+        if ($lvi.Checked) {
+            $result.Add($lvi.Tag)
+        }
+    }
+    return $result.ToArray()
+}
+
+function Show-ZipTargetSelectionDialog {
+    <#
+    .SYNOPSIS
+        解析対象選択ダイアログをモーダル表示し、選択された解析対象オブジェクト配列を返す。
+        キャンセル時は $null を返す。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        $DiscoveryResult
+    )
+
+    return (Invoke-OnStaThread -ArgumentList @($DiscoveryResult) -ScriptBlock {
+        param($Disc)
+        $form = New-ZipTargetSelectionForm -DiscoveryResult $Disc
+        try {
+            $res = $form.ShowDialog()
+            if ($res -eq [System.Windows.Forms.DialogResult]::OK) {
+                return @(Get-ZipSelectionFormSelectedItems -Form $form)
+            }
+            return $null
+        }
+        finally {
+            if ($null -ne $form.Tag -and $null -ne $form.Tag.ToolTip) {
+                $form.Tag.ToolTip.Dispose()
+            }
+            $form.Dispose()
+        }
+    })
+}
+
+function Expand-ZipSelectedTargets {
+    <#
+    .SYNOPSIS
+        選択された ZIP エントリのみを一時作業ディレクトリへ安全にストリーミング展開する。
+        ZipSlip・MAX_PATH・異なるフォルダ間の同名ファイル衝突を回避し、元のファイル名を維持する。
+    #>
+    [CmdletBinding()]
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$ZipPath,
+
+        [Parameter(Mandatory = $true)]
+        [object[]]$SelectedTargets,
+
+        [string]$DestinationRoot = ''
+    )
+
+    $targets = @($SelectedTargets)
+    if ($targets.Count -eq 0) {
+        throw '展開する解析対象が選択されていません。'
+    }
+
+    $createdRoot = $false
+    if ([string]::IsNullOrEmpty($DestinationRoot)) {
+        $dirName = 'JavaHeapDumpTool_Zip_{0}_{1}' -f (Get-Date -Format 'yyyyMMdd_HHmmss'), ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+        $DestinationRoot = Join-Path ([System.IO.Path]::GetTempPath()) $dirName
+    }
+    if (-not (Test-Path -LiteralPath $DestinationRoot)) {
+        New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
+        $createdRoot = $true
+    }
+    $destRootFull = [System.IO.Path]::GetFullPath($DestinationRoot).TrimEnd('\', '/')
+    $destRootPrefix = $destRootFull + [System.IO.Path]::DirectorySeparatorChar
+
+    $zip = Open-ZipArchiveForRead -ZipPath $ZipPath
+    $extracted = New-Object 'System.Collections.Generic.List[object]'
+    $beforeFiles = New-Object 'System.Collections.Generic.List[string]'
+    $afterFiles = New-Object 'System.Collections.Generic.List[string]'
+
+    try {
+        # エントリを FullName でインデックス化 (重複名がある場合は最初のエントリを保持)
+        $entryMap = New-Object 'System.Collections.Generic.Dictionary[string, System.IO.Compression.ZipArchiveEntry]' ([System.StringComparer]::Ordinal)
+        foreach ($e in $zip.Entries) {
+            if (-not $entryMap.ContainsKey($e.FullName)) {
+                $entryMap[$e.FullName] = $e
+            }
+        }
+
+        $invalidChars = [System.IO.Path]::GetInvalidFileNameChars()
+        $idx = 0
+        foreach ($t in $targets) {
+            $idx++
+            if (-not $entryMap.ContainsKey($t.EntryFullName)) {
+                throw ("ZIP 内にエントリが見つかりません: {0}" -f $t.EntryFullName)
+            }
+            $entry = $entryMap[$t.EntryFullName]
+
+            $safeName = [System.IO.Path]::GetFileName([string]$t.FileName)
+            if ([string]::IsNullOrEmpty($safeName) -or $safeName -eq '.' -or $safeName -eq '..' -or $safeName.IndexOfAny($invalidChars) -ge 0) {
+                throw ("不正なファイル名のため展開を中止しました: {0}" -f $t.EntryFullName)
+            }
+
+            $itemDir = Join-Path $destRootFull ('{0:D3}' -f $idx)
+            New-Item -ItemType Directory -Path $itemDir -Force | Out-Null
+            $outPath = [System.IO.Path]::GetFullPath((Join-Path $itemDir $safeName))
+            if (-not $outPath.StartsWith($destRootPrefix, [System.StringComparison]::OrdinalIgnoreCase)) {
+                throw ("展開先パスが作業ディレクトリ外を指しているため中止しました: {0}" -f $t.EntryFullName)
+            }
+
+            $inStream = $entry.Open()
+            try {
+                $outStream = New-Object System.IO.FileStream($outPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
+                try {
+                    $inStream.CopyTo($outStream, 1048576)
+                }
+                finally {
+                    $outStream.Dispose()
+                }
+            }
+            finally {
+                $inStream.Dispose()
+            }
+
+            if ($null -ne $t.TimestampUtc) {
+                try { [System.IO.File]::SetLastWriteTimeUtc($outPath, [DateTime]$t.TimestampUtc) } catch {}
+            }
+
+            $extracted.Add([PSCustomObject]@{
+                FilePath      = $outPath
+                FileName      = $safeName
+                Phase         = $t.Phase
+                SourceType    = $t.SourceType
+                BaseDir       = $t.BaseDir
+                EntryFullName = $t.EntryFullName
+            })
+
+            if ($t.Phase -eq 'Before') {
+                $beforeFiles.Add($outPath)
+            }
+            else {
+                $afterFiles.Add($outPath)
+            }
+        }
+
+        return [PSCustomObject]@{
+            TempRoot       = $destRootFull
+            ExtractedFiles = $extracted.ToArray()
+            BeforeFiles    = $beforeFiles.ToArray()
+            AfterFiles     = $afterFiles.ToArray()
+        }
+    }
+    catch {
+        if ($createdRoot -and (Test-Path -LiteralPath $destRootFull)) {
+            Remove-Item -LiteralPath $destRootFull -Recurse -Force -ErrorAction SilentlyContinue
+        }
+        throw
+    }
+    finally {
+        if ($null -ne $zip) { $zip.Dispose() }
+    }
+}
+
+Export-ModuleMember -Function `
+    Resolve-ZipHeapDumpFileName, `
+    Find-ZipHeapDumpTargets, `
+    Get-DefaultZipSelectedItems, `
+    Show-ZipFileOpenDialog, `
+    New-ZipTargetSelectionForm, `
+    Get-ZipSelectionFormSelectedItems, `
+    Show-ZipTargetSelectionDialog, `
+    Expand-ZipSelectedTargets

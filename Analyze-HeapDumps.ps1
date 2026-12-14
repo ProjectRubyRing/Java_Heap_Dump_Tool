@@ -32,6 +32,21 @@
 .PARAMETER ManifestPath
     スナップショット順序・フェーズを明示定義する JSON マニフェストのパス。
 
+.PARAMETER ZipPath
+    ヒープダンプ (.hprof) / クラスヒストグラム (.txt) を含む ZIP アーカイブのパス。
+    ZIP 内の .hprof ファイル / hprof フォルダを起点に、同一起点フォルダ内の
+    heap_before_*.hprof / heap_after_*.hprof / heap_histogram_before_*.txt / heap_histogram_after_*.txt を
+    自動認識し、ダイアログで解析対象を選択できます。
+
+.PARAMETER Interactive
+    ダイアログによる対話モードを明示起動します。-ZipPath 未指定時は ZIP ファイル選択ダイアログから開始します。
+    (-ZipPath / -InputDir / -BeforeFiles / -DuringFiles / -AfterFiles / -ManifestPath をすべて省略した場合も
+     対話環境では自動的に ZIP ファイル選択ダイアログを起動します。)
+
+.PARAMETER NoDialog
+    -ZipPath 指定時に GUI 選択ダイアログを表示せず、最初に検出された起点フォルダの全対象ファイルを
+    自動選択して解析します (バッチ実行・自動テスト向け)。
+
 .PARAMETER OutputPath
     出力する Excel (.xlsx) ファイルパス。省略時は .\output\HeapLeakReport_<日時>.xlsx。
 
@@ -62,6 +77,12 @@
 
 .EXAMPLE
     .\Analyze-HeapDumps.ps1 -BeforeFiles .\before.hprof,.\before_histo.txt -DuringFiles .\during_histo.txt -AfterFiles .\after.hprof,.\after_histo.txt -OutputPath .\report.xlsx
+
+.EXAMPLE
+    .\Analyze-HeapDumps.ps1 -ZipPath .\perf_dumps_20261215.zip -AppPackagePrefixes "com.example." -OpenReport
+
+.EXAMPLE
+    .\Analyze-HeapDumps.ps1 -Interactive
 #>
 [CmdletBinding()]
 param(
@@ -70,6 +91,9 @@ param(
     [string[]]$DuringFiles = @(),
     [string[]]$AfterFiles = @(),
     [string]$ManifestPath = '',
+    [string]$ZipPath = '',
+    [switch]$Interactive,
+    [switch]$NoDialog,
     [switch]$Recurse,
     [string]$OutputPath = '',
     [string]$ConfigPath = '',
@@ -105,52 +129,119 @@ if (-not [string]::IsNullOrEmpty($ConfigPath) -and (Test-Path -LiteralPath $Conf
 }
 
 # モジュールロード
-Import-Module (Join-Path $psModDir 'EngineLoader.psm1')   -Force
-Import-Module (Join-Path $psModDir 'InputDiscovery.psm1') -Force
-Import-Module (Join-Path $psModDir 'ExcelComReport.psm1') -Force
-Import-Module (Join-Path $psModDir 'OpenXmlReport.psm1')  -Force
+Import-Module (Join-Path $psModDir 'EngineLoader.psm1')      -Force
+Import-Module (Join-Path $psModDir 'InputDiscovery.psm1')    -Force
+Import-Module (Join-Path $psModDir 'ZipInputDiscovery.psm1') -Force
+Import-Module (Join-Path $psModDir 'ExcelComReport.psm1')    -Force
+Import-Module (Join-Path $psModDir 'OpenXmlReport.psm1')     -Force
 
 Write-Host '========================================================================' -ForegroundColor Cyan
 Write-Host ' Java Heap Dump & Leak Analyzer (OpenJDK 21 / JBoss EAP 8.1.9 / ECS)' -ForegroundColor Cyan
 Write-Host '========================================================================' -ForegroundColor Cyan
 
-# 同じファイルをマニフェスト・-BeforeFiles/-DuringFiles/-AfterFiles で 2 回以上指定した場合は、件数に関係なく止める
-# (例: マニフェストの Before と After に同じ path、マニフェストの Before と -AfterFiles に同じファイル、
-#  -BeforeFiles B -AfterFiles B に別のファイルを含む -InputDir を加えた場合。黙って片方を無視しない)
-$dupFile = Find-DuplicateSnapshotPath `
-    -BeforeFiles $BeforeFiles `
-    -DuringFiles $DuringFiles `
-    -AfterFiles $AfterFiles `
-    -ManifestPath $ManifestPath
-if ($null -ne $dupFile) {
-    throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $dupFile)
-}
+$effectiveBeforeFiles = @($BeforeFiles)
+$effectiveDuringFiles = @($DuringFiles)
+$effectiveAfterFiles  = @($AfterFiles)
+$zipTempRoot = ''
 
-# 入力ファイル探索
-$phaseCfg = if ($null -ne $cfg) { $cfg.phaseDetection } else { $null }
-$inputs = @(Get-SnapshotInputs `
-    -InputDir $InputDir `
-    -BeforeFiles $BeforeFiles `
-    -DuringFiles $DuringFiles `
-    -AfterFiles $AfterFiles `
-    -ManifestPath $ManifestPath `
-    -Recurse:$Recurse `
-    -PhaseConfig $phaseCfg)
+try {
+    # ZIP 入力 / 対話ダイアログによる解析対象選択
+    $hasExplicitInput = (-not [string]::IsNullOrEmpty($InputDir)) -or
+        ($effectiveBeforeFiles.Count -gt 0) -or
+        ($effectiveDuringFiles.Count -gt 0) -or
+        ($effectiveAfterFiles.Count -gt 0) -or
+        (-not [string]::IsNullOrEmpty($ManifestPath)) -or
+        (-not [string]::IsNullOrEmpty($ZipPath))
 
-if ($inputs.Count -eq 0) {
-    throw '解析対象の .hprof / .hprof.gz または GC.class_histogram (.txt) ファイルが見つかりませんでした。-InputDir または -BeforeFiles/-DuringFiles/-AfterFiles を指定してください。'
-}
+    $isWindowsDesktop = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) -and [Environment]::UserInteractive
 
-# 解析候補を 2 件以上指定 (-BeforeFiles/-DuringFiles/-AfterFiles・-ManifestPath・-InputDir 内の候補ファイル) したのに
-# 有効な入力が 1 件しか残らない場合は、比較できない理由を示して中止する
-# (従来は単一スナップショット解析に黙って切り替わり、Before だけの結果が試験後の結果のように出力されていた)
-$requestedFiles = @(Get-SnapshotCandidatePaths `
-    -InputDir $InputDir `
-    -BeforeFiles $BeforeFiles `
-    -DuringFiles $DuringFiles `
-    -AfterFiles $AfterFiles `
-    -ManifestPath $ManifestPath `
-    -Recurse:$Recurse)
+    if ((-not $NoDialog) -and [string]::IsNullOrEmpty($ZipPath) -and ($Interactive -or (-not $hasExplicitInput))) {
+        if ($isWindowsDesktop) {
+            Write-Host 'ZIP ファイル選択ダイアログを表示しています...' -ForegroundColor Cyan
+            $pickedZip = Show-ZipFileOpenDialog -InitialDirectory (Get-Location).Path
+            if ([string]::IsNullOrEmpty($pickedZip)) {
+                Write-Host 'ZIP ファイルの選択がキャンセルされました。処理を終了します。' -ForegroundColor Yellow
+                return
+            }
+            $ZipPath = $pickedZip
+        }
+        elseif ($Interactive) {
+            throw '非対話環境のため ZIP 選択ダイアログを表示できません。-ZipPath と -NoDialog、または -InputDir / -BeforeFiles / -AfterFiles を指定してください。'
+        }
+    }
+
+    if (-not [string]::IsNullOrEmpty($ZipPath)) {
+        Write-Host ("ZIP アーカイブを走査しています: {0}" -f $ZipPath) -ForegroundColor Cyan
+        $zipDiscovery = Find-ZipHeapDumpTargets -ZipPath $ZipPath
+        if (@($zipDiscovery.AllItems).Count -eq 0) {
+            throw ("ZIP 内に解析対象ファイルが見つかりませんでした: {0}。対象パターン: heap_before_YYYYMMDD_HHMMSS.hprof / heap_after_YYYYMMDD_HHMMSS.hprof および同一起点フォルダ内の heap_histogram_before_YYYYMMDD_HHMMSS.txt / heap_histogram_after_YYYYMMDD_HHMMSS.txt" -f $zipDiscovery.ZipPath)
+        }
+
+        Write-Host ("ZIP 内から {0} フォルダ / {1} ファイルを自動認識しました。" -f @($zipDiscovery.Groups).Count, @($zipDiscovery.AllItems).Count) -ForegroundColor Green
+
+        $selectedZipItems = $null
+        if ($NoDialog) {
+            $selectedZipItems = @(Get-DefaultZipSelectedItems -DiscoveryResult $zipDiscovery)
+        }
+        else {
+            if (-not $isWindowsDesktop) {
+                throw '非対話環境のため解析対象選択ダイアログを表示できません。バッチ実行時は -NoDialog を指定してください。'
+            }
+            $selectedZipItems = Show-ZipTargetSelectionDialog -DiscoveryResult $zipDiscovery
+            if ($null -eq $selectedZipItems -or @($selectedZipItems).Count -eq 0) {
+                Write-Host '解析対象の選択がキャンセルされました。処理を終了します。' -ForegroundColor Yellow
+                return
+            }
+        }
+
+        Write-Host ("選択された {0} 件を ZIP から一時展開しています..." -f @($selectedZipItems).Count) -ForegroundColor Cyan
+        $zipExtract = Expand-ZipSelectedTargets -ZipPath $zipDiscovery.ZipPath -SelectedTargets @($selectedZipItems)
+        $zipTempRoot = $zipExtract.TempRoot
+        if (@($zipExtract.BeforeFiles).Count -gt 0) {
+            $effectiveBeforeFiles = @($effectiveBeforeFiles + @($zipExtract.BeforeFiles))
+        }
+        if (@($zipExtract.AfterFiles).Count -gt 0) {
+            $effectiveAfterFiles = @($effectiveAfterFiles + @($zipExtract.AfterFiles))
+        }
+    }
+
+    # 同じファイルをマニフェスト・-BeforeFiles/-DuringFiles/-AfterFiles で 2 回以上指定した場合は、件数に関係なく止める
+    # (例: マニフェストの Before と After に同じ path、マニフェストの Before と -AfterFiles に同じファイル、
+    #  -BeforeFiles B -AfterFiles B に別のファイルを含む -InputDir を加えた場合。黙って片方を無視しない)
+    $dupFile = Find-DuplicateSnapshotPath `
+        -BeforeFiles $effectiveBeforeFiles `
+        -DuringFiles $effectiveDuringFiles `
+        -AfterFiles $effectiveAfterFiles `
+        -ManifestPath $ManifestPath
+    if ($null -ne $dupFile) {
+        throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $dupFile)
+    }
+
+    # 入力ファイル探索
+    $phaseCfg = if ($null -ne $cfg) { $cfg.phaseDetection } else { $null }
+    $inputs = @(Get-SnapshotInputs `
+        -InputDir $InputDir `
+        -BeforeFiles $effectiveBeforeFiles `
+        -DuringFiles $effectiveDuringFiles `
+        -AfterFiles $effectiveAfterFiles `
+        -ManifestPath $ManifestPath `
+        -Recurse:$Recurse `
+        -PhaseConfig $phaseCfg)
+
+    if ($inputs.Count -eq 0) {
+        throw '解析対象の .hprof / .hprof.gz または GC.class_histogram (.txt) ファイルが見つかりませんでした。-ZipPath / -InputDir または -BeforeFiles/-DuringFiles/-AfterFiles を指定してください。'
+    }
+
+    # 解析候補を 2 件以上指定 (-BeforeFiles/-DuringFiles/-AfterFiles・-ManifestPath・-InputDir 内の候補ファイル) したのに
+    # 有効な入力が 1 件しか残らない場合は、比較できない理由を示して中止する
+    # (従来は単一スナップショット解析に黙って切り替わり、Before だけの結果が試験後の結果のように出力されていた)
+    $requestedFiles = @(Get-SnapshotCandidatePaths `
+        -InputDir $InputDir `
+        -BeforeFiles $effectiveBeforeFiles `
+        -DuringFiles $effectiveDuringFiles `
+        -AfterFiles $effectiveAfterFiles `
+        -ManifestPath $ManifestPath `
+        -Recurse:$Recurse)
 # マニフェスト・明示指定どうしの重複は冒頭の Find-DuplicateSnapshotPath で止めている。
 # $requestedFiles は -InputDir 由来の重複だけ除去済み (同じファイルを明示指定と -InputDir の両方で指定しても 1 件)
 if ($requestedFiles.Count -ge 2 -and $inputs.Count -lt 2) {
@@ -373,4 +464,10 @@ if ($report.Findings.Count -gt 0) {
 
 if ($OpenReport) {
     Start-Process -FilePath $finalExcelPath
+}
+}
+finally {
+    if (-not [string]::IsNullOrEmpty($zipTempRoot) -and (Test-Path -LiteralPath $zipTempRoot)) {
+        Remove-Item -LiteralPath $zipTempRoot -Recurse -Force -ErrorAction SilentlyContinue
+    }
 }
