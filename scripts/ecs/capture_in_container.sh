@@ -16,7 +16,22 @@ OUT_DIR="${3:-/tmp/heapdump}"
 S3_PREFIX="${4:-}"         # 任意: s3://bucket/prefix
 RUN_GC="${5:-}"            # 任意: --gc
 
-MIN_FREE_MB="${MIN_FREE_MB:-2048}"
+# 引数バリデーション: 未対応の値は「何も取得しないまま正常終了 (exit 0)」になる
+# 事故を防ぐため、即エラーにする。
+case "${PHASE}" in
+    before|during|after) ;;
+    *) echo "[ERROR] PHASE が不正です: '${PHASE}' (before | during | after のいずれかを指定してください)" >&2; exit 2 ;;
+esac
+case "${MODE}" in
+    histogram|hprof|both) ;;
+    *) echo "[ERROR] MODE が不正です: '${MODE}' (histogram | hprof | both のいずれかを指定してください)" >&2; exit 2 ;;
+esac
+case "${RUN_GC}" in
+    ""|--gc) ;;
+    *) echo "[ERROR] 第5引数が不正です: '${RUN_GC}' (--gc または省略のみ可)" >&2; exit 2 ;;
+esac
+
+MIN_FREE_MB="${MIN_FREE_MB:-4096}"
 TS="$(date -u +%Y%m%d_%H%M%S)"
 HOST_SHORT="$(hostname | cut -c1-12)"
 BASE="${TS}_${PHASE}_${HOST_SHORT}"
@@ -60,9 +75,17 @@ fi
 
 if [[ "${MODE}" == "hprof" || "${MODE}" == "both" ]]; then
     FREE_MB="$(df -Pm "${OUT_DIR}" | tail -1 | awk '{print $4}')"
-    echo "[INFO] ${OUT_DIR} 空き容量: ${FREE_MB} MB (必要下限: ${MIN_FREE_MB} MB)"
-    if [[ "${FREE_MB}" -lt "${MIN_FREE_MB}" ]]; then
-        echo "[ERROR] ディスク空き容量不足のため GC.heap_dump を中止します (${FREE_MB}MB < ${MIN_FREE_MB}MB)。" >&2
+    # 必要量は固定下限と対象 JVM の最大ヒープ (-Xmx = MaxHeapSize) の大きい方とする。
+    # 生 hprof は最大でヒープ実サイズ近くになるため、固定値だけのチェックでは不足し得る。
+    HEAP_BYTES="$(jcmd "${PID}" VM.flags -all 2>/dev/null | grep -o 'MaxHeapSize *:= *[0-9]*' | grep -o '[0-9]*$' || true)"
+    HEAP_MB=$(( ${HEAP_BYTES:-0} / 1048576 ))
+    REQUIRED_MB="${MIN_FREE_MB}"
+    if [[ "${HEAP_MB}" -gt "${REQUIRED_MB}" ]]; then
+        REQUIRED_MB="${HEAP_MB}"
+    fi
+    echo "[INFO] ${OUT_DIR} 空き容量: ${FREE_MB} MB (必要量: ${REQUIRED_MB} MB = max(下限 ${MIN_FREE_MB} MB, 最大ヒープ ${HEAP_MB} MB))"
+    if [[ "${FREE_MB}" -lt "${REQUIRED_MB}" ]]; then
+        echo "[ERROR] ディスク空き容量不足のため GC.heap_dump を中止します (${FREE_MB}MB < ${REQUIRED_MB}MB)。" >&2
         exit 3
     fi
 

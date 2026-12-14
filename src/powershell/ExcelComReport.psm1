@@ -87,31 +87,43 @@ function Set-ExcelBanner {
     $whiteFg = ConvertTo-ExcelBgrColor '#FFFFFF'
     $subFg   = ConvertTo-ExcelBgrColor '#D9E1F2'
 
-    $r1 = $Sheet.Range($Sheet.Cells.Item(1, 1), $Sheet.Cells.Item(1, $SpanCols))
-    $r1.Merge()
-    $r1.Value2 = $Title
-    $r1.Interior.Color = $navyBg
-    $r1.Font.Name = $FontName
-    $r1.Font.Size = 15
-    $r1.Font.Bold = $true
-    $r1.Font.Color = $whiteFg
-    $r1.HorizontalAlignment = $script:XL_HALIGN_LEFT
-    $r1.VerticalAlignment = $script:XL_VALIGN_CENTER
-    $Sheet.Rows.Item(1).RowHeight = 28
+    # 中間 COM オブジェクト (Cells / Font / Interior / Rows 等) も変数に保持して解放する。
+    # 解放しない RCW は Excel プロセスへの参照を保持し続けるため、共有ヘルパーでは徹底する。
+    $cells = $null; $c1a = $null; $c1b = $null; $c2a = $null; $c2b = $null
+    $r1 = $null; $r2 = $null; $f1 = $null; $i1 = $null; $f2 = $null; $i2 = $null
+    $rows = $null; $row1 = $null; $row2 = $null
+    try {
+        $cells = $Sheet.Cells
+        $c1a = $cells.Item(1, 1); $c1b = $cells.Item(1, $SpanCols)
+        $r1 = $Sheet.Range($c1a, $c1b)
+        $r1.Merge()
+        $r1.Value2 = Protect-ExcelCellText $Title
+        $i1 = $r1.Interior; $i1.Color = $navyBg
+        $f1 = $r1.Font; $f1.Name = $FontName; $f1.Size = 15; $f1.Bold = $true; $f1.Color = $whiteFg
+        $r1.HorizontalAlignment = $script:XL_HALIGN_LEFT
+        $r1.VerticalAlignment = $script:XL_VALIGN_CENTER
 
-    $r2 = $Sheet.Range($Sheet.Cells.Item(2, 1), $Sheet.Cells.Item(2, $SpanCols))
-    $r2.Merge()
-    $r2.Value2 = $Subtitle
-    $r2.Interior.Color = $navyBg
-    $r2.Font.Name = $FontName
-    $r2.Font.Size = 9.5
-    $r2.Font.Color = $subFg
-    $r2.HorizontalAlignment = $script:XL_HALIGN_LEFT
-    $r2.VerticalAlignment = $script:XL_VALIGN_CENTER
-    $Sheet.Rows.Item(2).RowHeight = 19
+        $c2a = $cells.Item(2, 1); $c2b = $cells.Item(2, $SpanCols)
+        $r2 = $Sheet.Range($c2a, $c2b)
+        $r2.Merge()
+        # Subtitle には環境名・検出WAR名 (ファイル名由来) が含まれるため数式インジェクション対策を適用する
+        $r2.Value2 = Protect-ExcelCellText $Subtitle
+        $i2 = $r2.Interior; $i2.Color = $navyBg
+        $f2 = $r2.Font; $f2.Name = $FontName; $f2.Size = 9.5; $f2.Color = $subFg
+        $r2.HorizontalAlignment = $script:XL_HALIGN_LEFT
+        $r2.VerticalAlignment = $script:XL_VALIGN_CENTER
 
-    Release-ComObjectSafe $r1
-    Release-ComObjectSafe $r2
+        $rows = $Sheet.Rows
+        $row1 = $rows.Item(1); $row1.RowHeight = 28
+        $row2 = $rows.Item(2); $row2.RowHeight = 19
+    }
+    finally {
+        Release-ComObjectSafe $row2; Release-ComObjectSafe $row1; Release-ComObjectSafe $rows
+        Release-ComObjectSafe $f2; Release-ComObjectSafe $i2; Release-ComObjectSafe $r2
+        Release-ComObjectSafe $c2b; Release-ComObjectSafe $c2a
+        Release-ComObjectSafe $f1; Release-ComObjectSafe $i1; Release-ComObjectSafe $r1
+        Release-ComObjectSafe $c1b; Release-ComObjectSafe $c1a; Release-ComObjectSafe $cells
+    }
 }
 
 function Set-ExcelSectionBar {
@@ -122,21 +134,26 @@ function Set-ExcelSectionBar {
         [int]$SpanCols,
         [string]$FontName
     )
-    $rng = $Sheet.Range($Sheet.Cells.Item($Row, 1), $Sheet.Cells.Item($Row, $SpanCols))
-    $rng.Merge()
-    $rng.Value2 = $Title
-    $rng.Interior.Color = ConvertTo-ExcelBgrColor '#D9E1F2'
-    $rng.Font.Name = $FontName
-    $rng.Font.Size = 11
-    $rng.Font.Bold = $true
-    $rng.Font.Color = ConvertTo-ExcelBgrColor '#1F4E79'
-    $rng.HorizontalAlignment = $script:XL_HALIGN_LEFT
-    $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
-    $rng.Borders.LineStyle = $script:XL_CONTINUOUS
-    $rng.Borders.Weight = $script:XL_THIN
-    $rng.Borders.Color = ConvertTo-ExcelBgrColor '#B4C6E7'
-    $Sheet.Rows.Item($Row).RowHeight = 22
-    Release-ComObjectSafe $rng
+    $cells = $null; $ca = $null; $cb = $null; $rng = $null
+    $font = $null; $interior = $null; $borders = $null; $rows = $null; $rowObj = $null
+    try {
+        $cells = $Sheet.Cells
+        $ca = $cells.Item($Row, 1); $cb = $cells.Item($Row, $SpanCols)
+        $rng = $Sheet.Range($ca, $cb)
+        $rng.Merge()
+        $rng.Value2 = Protect-ExcelCellText $Title
+        $interior = $rng.Interior; $interior.Color = ConvertTo-ExcelBgrColor '#D9E1F2'
+        $font = $rng.Font; $font.Name = $FontName; $font.Size = 11; $font.Bold = $true; $font.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+        $rng.HorizontalAlignment = $script:XL_HALIGN_LEFT
+        $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
+        $borders = $rng.Borders; $borders.LineStyle = $script:XL_CONTINUOUS; $borders.Weight = $script:XL_THIN; $borders.Color = ConvertTo-ExcelBgrColor '#B4C6E7'
+        $rows = $Sheet.Rows; $rowObj = $rows.Item($Row); $rowObj.RowHeight = 22
+    }
+    finally {
+        Release-ComObjectSafe $rowObj; Release-ComObjectSafe $rows; Release-ComObjectSafe $borders
+        Release-ComObjectSafe $font; Release-ComObjectSafe $interior; Release-ComObjectSafe $rng
+        Release-ComObjectSafe $cb; Release-ComObjectSafe $ca; Release-ComObjectSafe $cells
+    }
 }
 
 function Set-ExcelTableHeader {
@@ -152,21 +169,26 @@ function Set-ExcelTableHeader {
     for ($c = 0; $c -lt $cols; $c++) {
         $matrix[0, $c] = $Headers[$c]
     }
-    $rng = $Sheet.Range($Sheet.Cells.Item($Row, 1), $Sheet.Cells.Item($Row, $cols))
-    $rng.Value2 = $matrix
-    $rng.Interior.Color = ConvertTo-ExcelBgrColor '#1F4E79'
-    $rng.Font.Name = $FontName
-    $rng.Font.Size = 9.5
-    $rng.Font.Bold = $true
-    $rng.Font.Color = ConvertTo-ExcelBgrColor '#FFFFFF'
-    $rng.HorizontalAlignment = $script:XL_HALIGN_CENTER
-    $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
-    $rng.WrapText = $true
-    $rng.Borders.LineStyle = $script:XL_CONTINUOUS
-    $rng.Borders.Weight = $script:XL_THIN
-    $rng.Borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
-    $Sheet.Rows.Item($Row).RowHeight = $RowHeight
-    Release-ComObjectSafe $rng
+    $cells = $null; $ca = $null; $cb = $null; $rng = $null
+    $font = $null; $interior = $null; $borders = $null; $rows = $null; $rowObj = $null
+    try {
+        $cells = $Sheet.Cells
+        $ca = $cells.Item($Row, 1); $cb = $cells.Item($Row, $cols)
+        $rng = $Sheet.Range($ca, $cb)
+        $rng.Value2 = $matrix
+        $interior = $rng.Interior; $interior.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+        $font = $rng.Font; $font.Name = $FontName; $font.Size = 9.5; $font.Bold = $true; $font.Color = ConvertTo-ExcelBgrColor '#FFFFFF'
+        $rng.HorizontalAlignment = $script:XL_HALIGN_CENTER
+        $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
+        $rng.WrapText = $true
+        $borders = $rng.Borders; $borders.LineStyle = $script:XL_CONTINUOUS; $borders.Weight = $script:XL_THIN; $borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+        $rows = $Sheet.Rows; $rowObj = $rows.Item($Row); $rowObj.RowHeight = $RowHeight
+    }
+    finally {
+        Release-ComObjectSafe $rowObj; Release-ComObjectSafe $rows; Release-ComObjectSafe $borders
+        Release-ComObjectSafe $font; Release-ComObjectSafe $interior; Release-ComObjectSafe $rng
+        Release-ComObjectSafe $cb; Release-ComObjectSafe $ca; Release-ComObjectSafe $cells
+    }
 }
 
 function Write-ExcelBulkMatrix {
@@ -181,18 +203,25 @@ function Write-ExcelBulkMatrix {
     $cols = $Matrix.GetLength(1)
     if ($rows -le 0 -or $cols -le 0) { return $null }
 
-    $rng = $Sheet.Range(
-        $Sheet.Cells.Item($StartRow, $StartCol),
-        $Sheet.Cells.Item($StartRow + $rows - 1, $StartCol + $cols - 1)
-    )
+    $cells = $Sheet.Cells
+    $ca = $cells.Item($StartRow, $StartCol)
+    $cb = $cells.Item($StartRow + $rows - 1, $StartCol + $cols - 1)
+    $rng = $Sheet.Range($ca, $cb)
     $rng.Value2 = $Matrix
-    $rng.Font.Name = $FontName
-    $rng.Font.Size = 9.5
-    $rng.Font.Color = ConvertTo-ExcelBgrColor '#1F2937'
+    $font = $rng.Font
+    $font.Name = $FontName
+    $font.Size = 9.5
+    $font.Color = ConvertTo-ExcelBgrColor '#1F2937'
     $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
-    $rng.Borders.LineStyle = $script:XL_CONTINUOUS
-    $rng.Borders.Weight = $script:XL_THIN
-    $rng.Borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+    $borders = $rng.Borders
+    $borders.LineStyle = $script:XL_CONTINUOUS
+    $borders.Weight = $script:XL_THIN
+    $borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+    Release-ComObjectSafe $borders
+    Release-ComObjectSafe $font
+    Release-ComObjectSafe $cb
+    Release-ComObjectSafe $ca
+    Release-ComObjectSafe $cells
     return $rng
 }
 
@@ -204,8 +233,15 @@ function Add-ExcelRiskConditionalFormatting {
         [int]$EndRow
     )
     if ($EndRow -lt $StartRow) { return }
-    $rng = $Sheet.Range($Sheet.Cells.Item($StartRow, $Col), $Sheet.Cells.Item($EndRow, $Col))
+    $cells = $Sheet.Cells
+    $ca = $cells.Item($StartRow, $Col)
+    $cb = $cells.Item($EndRow, $Col)
+    $rng = $Sheet.Range($ca, $cb)
+    Release-ComObjectSafe $cb
+    Release-ComObjectSafe $ca
+    Release-ComObjectSafe $cells
     $rng.HorizontalAlignment = $script:XL_HALIGN_CENTER
+    $fcs = $rng.FormatConditions
 
     $rules = @(
         @{ Text = '="CRITICAL"'; Bg = '#FFC7CE'; Fg = '#9C0006' },
@@ -214,12 +250,17 @@ function Add-ExcelRiskConditionalFormatting {
         @{ Text = '="LOW"';      Bg = '#C6EFCE'; Fg = '#006100' }
     )
     foreach ($rule in $rules) {
-        $fc = $rng.FormatConditions.Add($script:XL_CELL_VALUE, $script:XL_EQUAL, $rule.Text)
-        $fc.Interior.Color = ConvertTo-ExcelBgrColor $rule.Bg
-        $fc.Font.Color = ConvertTo-ExcelBgrColor $rule.Fg
-        $fc.Font.Bold = $true
+        $fc = $fcs.Add($script:XL_CELL_VALUE, $script:XL_EQUAL, $rule.Text)
+        $fcInterior = $fc.Interior
+        $fcInterior.Color = ConvertTo-ExcelBgrColor $rule.Bg
+        $fcFont = $fc.Font
+        $fcFont.Color = ConvertTo-ExcelBgrColor $rule.Fg
+        $fcFont.Bold = $true
+        Release-ComObjectSafe $fcFont
+        Release-ComObjectSafe $fcInterior
         Release-ComObjectSafe $fc
     }
+    Release-ComObjectSafe $fcs
     Release-ComObjectSafe $rng
 }
 
@@ -234,24 +275,43 @@ function Add-ExcelDataBarSafe {
     if ($EndRow -le $StartRow) { return }
     $rng = $null
     $db = $null
+    $fcs = $null
     try {
-        $rng = $Sheet.Range($Sheet.Cells.Item($StartRow, $Col), $Sheet.Cells.Item($EndRow, $Col))
-        $db = $rng.FormatConditions.AddDatabar()
-        $db.BarColor.Color = ConvertTo-ExcelBgrColor $BarHexColor
+        $cells = $Sheet.Cells
+        $ca = $cells.Item($StartRow, $Col)
+        $cb = $cells.Item($EndRow, $Col)
+        $rng = $Sheet.Range($ca, $cb)
+        Release-ComObjectSafe $cb
+        Release-ComObjectSafe $ca
+        Release-ComObjectSafe $cells
+        $fcs = $rng.FormatConditions
+        $db = $fcs.AddDatabar()
+        $dbc = $db.BarColor
+        $dbc.Color = ConvertTo-ExcelBgrColor $BarHexColor
+        Release-ComObjectSafe $dbc
     }
     catch {
         # Some older Office configurations restrict AddDatabar; ignore gracefully
     }
     finally {
         Release-ComObjectSafe $db
+        Release-ComObjectSafe $fcs
         Release-ComObjectSafe $rng
     }
 }
 
 function Set-ExcelColumnWidths {
     param([object]$Sheet, [double[]]$Widths)
-    for ($c = 0; $c -lt $Widths.Length; $c++) {
-        $Sheet.Columns.Item($c + 1).ColumnWidth = $Widths[$c]
+    $colsObj = $Sheet.Columns
+    try {
+        for ($c = 0; $c -lt $Widths.Length; $c++) {
+            $colObj = $colsObj.Item($c + 1)
+            $colObj.ColumnWidth = $Widths[$c]
+            Release-ComObjectSafe $colObj
+        }
+    }
+    finally {
+        Release-ComObjectSafe $colsObj
     }
 }
 
@@ -260,24 +320,42 @@ function Set-ExcelZebraShading {
     if ($EndRow -lt $StartRow) { return }
     $zebraColor = ConvertTo-ExcelBgrColor '#F5F7FA'
     # 行数が多い場合は条件付き書式 (=MOD(ROW(),2)=0) で一括ストライプ適用 (高速!)
-    $rng = $Sheet.Range($Sheet.Cells.Item($StartRow, 1), $Sheet.Cells.Item($EndRow, $LastCol))
+    $cells = $Sheet.Cells
+    $ca = $cells.Item($StartRow, 1)
+    $cb = $cells.Item($EndRow, $LastCol)
+    $rng = $Sheet.Range($ca, $cb)
+    Release-ComObjectSafe $cb
+    Release-ComObjectSafe $ca
+    Release-ComObjectSafe $cells
+    $fcs = $rng.FormatConditions
     $fc = $null
     try {
-        $fc = $rng.FormatConditions.Add(2, [System.Reflection.Missing]::Value, '=MOD(ROW(),2)=0') # xlExpression = 2
-        $fc.Interior.Color = $zebraColor
+        $fc = $fcs.Add(2, [System.Reflection.Missing]::Value, '=MOD(ROW(),2)=0') # xlExpression = 2
+        $fcInterior = $fc.Interior
+        $fcInterior.Color = $zebraColor
+        Release-ComObjectSafe $fcInterior
     }
     catch {
         # Fallback: direct row fill for small tables
         if (($EndRow - $StartRow) -le 200) {
             for ($r = $StartRow + 1; $r -le $EndRow; $r += 2) {
-                $rr = $Sheet.Range($Sheet.Cells.Item($r, 1), $Sheet.Cells.Item($r, $LastCol))
-                $rr.Interior.Color = $zebraColor
+                $rcells = $Sheet.Cells
+                $ra = $rcells.Item($r, 1)
+                $rb = $rcells.Item($r, $LastCol)
+                $rr = $Sheet.Range($ra, $rb)
+                $rrInterior = $rr.Interior
+                $rrInterior.Color = $zebraColor
+                Release-ComObjectSafe $rrInterior
                 Release-ComObjectSafe $rr
+                Release-ComObjectSafe $rb
+                Release-ComObjectSafe $ra
+                Release-ComObjectSafe $rcells
             }
         }
     }
     finally {
         Release-ComObjectSafe $fc
+        Release-ComObjectSafe $fcs
         Release-ComObjectSafe $rng
     }
 }
@@ -294,35 +372,46 @@ function Set-ExcelSheetPrintAndView {
         [int]$FilterLastRow = 0
     )
     if (-not [string]::IsNullOrEmpty($TabColorHex)) {
-        try { $Sheet.Tab.Color = ConvertTo-ExcelBgrColor $TabColorHex } catch {}
+        $tab = $null
+        try { $tab = $Sheet.Tab; $tab.Color = ConvertTo-ExcelBgrColor $TabColorHex } catch {}
+        finally { Release-ComObjectSafe $tab }
     }
 
     if ($FilterHeaderRow -gt 0 -and $FilterLastRow -ge $FilterHeaderRow -and $FilterLastCol -gt 0) {
-        $fr = $Sheet.Range(
-            $Sheet.Cells.Item($FilterHeaderRow, 1),
-            $Sheet.Cells.Item($FilterLastRow, $FilterLastCol)
-        )
+        $fcells = $Sheet.Cells
+        $fa = $fcells.Item($FilterHeaderRow, 1)
+        $fb = $fcells.Item($FilterLastRow, $FilterLastCol)
+        $fr = $Sheet.Range($fa, $fb)
+        Release-ComObjectSafe $fb
+        Release-ComObjectSafe $fa
+        Release-ComObjectSafe $fcells
         try { [void]$fr.AutoFilter() } catch {}
         Release-ComObjectSafe $fr
     }
 
     if ($FreezeRow -gt 0 -or $FreezeCol -gt 0) {
+        $win = $null
         try {
             $Sheet.Activate()
-            $Excel.ActiveWindow.SplitRow = $FreezeRow
-            $Excel.ActiveWindow.SplitColumn = $FreezeCol
-            $Excel.ActiveWindow.FreezePanes = $true
+            $win = $Excel.ActiveWindow
+            $win.SplitRow = $FreezeRow
+            $win.SplitColumn = $FreezeCol
+            $win.FreezePanes = $true
         }
         catch {}
+        finally { Release-ComObjectSafe $win }
     }
 
+    $ps = $null
     try {
-        $Sheet.PageSetup.Orientation = $script:XL_LANDSCAPE
-        $Sheet.PageSetup.Zoom = $false
-        $Sheet.PageSetup.FitToPagesWide = 1
-        $Sheet.PageSetup.FitToPagesTall = $false
+        $ps = $Sheet.PageSetup
+        $ps.Orientation = $script:XL_LANDSCAPE
+        $ps.Zoom = $false
+        $ps.FitToPagesWide = 1
+        $ps.FitToPagesTall = $false
     }
     catch {}
+    finally { Release-ComObjectSafe $ps }
 }
 
 # ---------------------------------------------------------------------------
@@ -347,7 +436,7 @@ function New-ComTopSuspectMatrix {
         $mat2[$i, 6] = ConvertTo-MbValue $x.BeforeBytes
         $mat2[$i, 7] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $x.PeakDuringBytes } else { 'N/A' }
         $mat2[$i, 8] = ConvertTo-MbValue $x.AfterBytes
-        $mat2[$i, 9] = if ($Report.HasDuringPhase) { $x.UnreclaimedRatio } else { 'N/A' }
+        $mat2[$i, 9] = if ($Report.HasDuringPhase -and $x.HasUnreclaimedRatio) { $x.UnreclaimedRatio } else { 'N/A' }
     }
     return ,$mat2
 }
@@ -371,7 +460,7 @@ function New-ComSuspectRankingMatrix {
         $mat[$i, 9]  = ConvertTo-MbValue $s.NetGrowthBytes
         $mat[$i, 10] = [double]$s.NetGrowthInstances
         $mat[$i, 11] = if ($s.IsNewClass) { 'NEW' } else { $s.GrowthPercent / 100.0 }
-        $mat[$i, 12] = if ($Report.HasDuringPhase) { $s.UnreclaimedRatio } else { 'N/A' }
+        $mat[$i, 12] = if ($Report.HasDuringPhase -and $s.HasUnreclaimedRatio) { $s.UnreclaimedRatio } else { 'N/A' }
         $mat[$i, 13] = if ($Report.HasTrendMetrics) { $s.MonotonicityRatio } else { 'N/A' }
         $mat[$i, 14] = ConvertTo-MbValue $s.LatestRetainedBytes
         $mat[$i, 15] = $s.LatestRetainedPercent / 100.0
@@ -405,7 +494,7 @@ function New-ComTimeSeriesMatrix {
         $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaBeforeToDuringBytes } else { 'N/A' }
         $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaDuringToAfterBytes } else { 'N/A' }
         $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.NetGrowthBytes
-        $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { $t.UnreclaimedRatio } else { 'N/A' }
+        $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase -and $t.HasUnreclaimedRatio) { $t.UnreclaimedRatio } else { 'N/A' }
         $mat3[$i, $colIdx++] = if ($Report.HasTrendMetrics) { $t.MonotonicityRatio } else { 'N/A' }
     }
     return ,$mat3
@@ -683,65 +772,97 @@ function Export-HeapAnalysisExcelCom {
 
         # Native Excel Charts on Summary Sheet
         if ($IncludeCharts) {
-            $chartTopPt = $ws01.Rows.Item($r01 + 1).Top
+            $rowsObj = $ws01.Rows
+            $rowObj = $rowsObj.Item($r01 + 1)
+            $chartTopPt = $rowObj.Top
+            Release-ComObjectSafe $rowObj
+            Release-ComObjectSafe $rowsObj
             if ($trendEnd -ge $trendStart) {
-                $chObj1 = $null
+                $chObj1 = $null; $chartObjs1 = $null; $ch1 = $null; $ct1 = $null; $lg1 = $null; $sc1 = $null
+                $s1 = $null; $s2 = $null; $s3 = $null
                 try {
-                    $chObj1 = $ws01.ChartObjects().Add(10, $chartTopPt, 460, 270)
+                    $chartObjs1 = $ws01.ChartObjects()
+                    $chObj1 = $chartObjs1.Add(10, $chartTopPt, 460, 270)
                     $ch1 = $chObj1.Chart
                     $ch1.ChartType = $script:XL_LINE_MARKERS
                     $ch1.HasTitle = $true
-                    $ch1.ChartTitle.Text = 'スナップショット別 ヒープ使用量推移 (MB)'
+                    $ct1 = $ch1.ChartTitle
+                    $ct1.Text = 'スナップショット別 ヒープ使用量推移 (MB)'
                     $ch1.HasLegend = $true
-                    $ch1.Legend.Position = $script:XL_LEGEND_BOTTOM
+                    $lg1 = $ch1.Legend
+                    $lg1.Position = $script:XL_LEGEND_BOTTOM
+                    $sc1 = $ch1.SeriesCollection()
 
-                    $s1 = $ch1.SeriesCollection().NewSeries()
+                    $s1 = $sc1.NewSeries()
                     $s1.Name = '総ヒープ(MB)'
-                    $s1.XValues = $ws01.Range("A${trendStart}:A${trendEnd}")
-                    $s1.Values  = $ws01.Range("D${trendStart}:D${trendEnd}")
-                    $s1.Format.Line.ForeColor.RGB = ConvertTo-ExcelBgrColor '#1F4E79'
+                    $xr = $ws01.Range("A${trendStart}:A${trendEnd}"); $s1.XValues = $xr; Release-ComObjectSafe $xr
+                    $vr = $ws01.Range("D${trendStart}:D${trendEnd}"); $s1.Values = $vr; Release-ComObjectSafe $vr
+                    $fmt = $s1.Format; $ln = $fmt.Line; $fcObj = $ln.ForeColor
+                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#1F4E79'
+                    Release-ComObjectSafe $fcObj; Release-ComObjectSafe $ln; Release-ComObjectSafe $fmt
 
-                    $s2 = $ch1.SeriesCollection().NewSeries()
+                    $s2 = $sc1.NewSeries()
                     $s2.Name = 'WAR/APP(MB)'
-                    $s2.XValues = $ws01.Range("A${trendStart}:A${trendEnd}")
-                    $s2.Values  = $ws01.Range("E${trendStart}:E${trendEnd}")
-                    $s2.Format.Line.ForeColor.RGB = ConvertTo-ExcelBgrColor '#C00000'
+                    $xr = $ws01.Range("A${trendStart}:A${trendEnd}"); $s2.XValues = $xr; Release-ComObjectSafe $xr
+                    $vr = $ws01.Range("E${trendStart}:E${trendEnd}"); $s2.Values = $vr; Release-ComObjectSafe $vr
+                    $fmt = $s2.Format; $ln = $fmt.Line; $fcObj = $ln.ForeColor
+                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#C00000'
+                    Release-ComObjectSafe $fcObj; Release-ComObjectSafe $ln; Release-ComObjectSafe $fmt
 
-                    $s3 = $ch1.SeriesCollection().NewSeries()
+                    $s3 = $sc1.NewSeries()
                     $s3.Name = 'JDK(MB)'
-                    $s3.XValues = $ws01.Range("A${trendStart}:A${trendEnd}")
-                    $s3.Values  = $ws01.Range("H${trendStart}:H${trendEnd}")
-                    $s3.Format.Line.ForeColor.RGB = ConvertTo-ExcelBgrColor '#70AD47'
+                    $xr = $ws01.Range("A${trendStart}:A${trendEnd}"); $s3.XValues = $xr; Release-ComObjectSafe $xr
+                    $vr = $ws01.Range("H${trendStart}:H${trendEnd}"); $s3.Values = $vr; Release-ComObjectSafe $vr
+                    $fmt = $s3.Format; $ln = $fmt.Line; $fcObj = $ln.ForeColor
+                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#70AD47'
+                    Release-ComObjectSafe $fcObj; Release-ComObjectSafe $ln; Release-ComObjectSafe $fmt
                 }
                 catch {}
-                finally { Release-ComObjectSafe $chObj1 }
+                finally {
+                    Release-ComObjectSafe $s3; Release-ComObjectSafe $s2; Release-ComObjectSafe $s1
+                    Release-ComObjectSafe $sc1; Release-ComObjectSafe $lg1; Release-ComObjectSafe $ct1
+                    Release-ComObjectSafe $ch1; Release-ComObjectSafe $chObj1; Release-ComObjectSafe $chartObjs1
+                }
             }
 
             if ($topEnd -ge $topStart) {
-                $chObj2 = $null
+                $chObj2 = $null; $chartObjs2 = $null; $ch2 = $null; $ct2 = $null; $lg2 = $null; $sc2 = $null
+                $b1 = $null; $b2 = $null
                 try {
-                    $chObj2 = $ws01.ChartObjects().Add(485, $chartTopPt, 470, 270)
+                    $chartObjs2 = $ws01.ChartObjects()
+                    $chObj2 = $chartObjs2.Add(485, $chartTopPt, 470, 270)
                     $ch2 = $chObj2.Chart
                     $ch2.ChartType = $script:XL_BAR_CLUSTERED
                     $ch2.HasTitle = $true
-                    $ch2.ChartTitle.Text = 'リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)'
+                    $ct2 = $ch2.ChartTitle
+                    $ct2.Text = 'リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)'
                     $ch2.HasLegend = $true
-                    $ch2.Legend.Position = $script:XL_LEGEND_BOTTOM
+                    $lg2 = $ch2.Legend
+                    $lg2.Position = $script:XL_LEGEND_BOTTOM
+                    $sc2 = $ch2.SeriesCollection()
 
-                    $b1 = $ch2.SeriesCollection().NewSeries()
+                    $b1 = $sc2.NewSeries()
                     $b1.Name = '純増(MB)'
-                    $b1.XValues = $ws01.Range("A${topStart}:A${topEnd}")
-                    $b1.Values  = $ws01.Range("E${topStart}:E${topEnd}")
-                    $b1.Format.Fill.ForeColor.RGB = ConvertTo-ExcelBgrColor '#C00000'
+                    $xr = $ws01.Range("A${topStart}:A${topEnd}"); $b1.XValues = $xr; Release-ComObjectSafe $xr
+                    $vr = $ws01.Range("E${topStart}:E${topEnd}"); $b1.Values = $vr; Release-ComObjectSafe $vr
+                    $fmt = $b1.Format; $fl = $fmt.Fill; $fcObj = $fl.ForeColor
+                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#C00000'
+                    Release-ComObjectSafe $fcObj; Release-ComObjectSafe $fl; Release-ComObjectSafe $fmt
 
-                    $b2 = $ch2.SeriesCollection().NewSeries()
+                    $b2 = $sc2.NewSeries()
                     $b2.Name = 'Retained(MB)'
-                    $b2.XValues = $ws01.Range("A${topStart}:A${topEnd}")
-                    $b2.Values  = $ws01.Range("F${topStart}:F${topEnd}")
-                    $b2.Format.Fill.ForeColor.RGB = ConvertTo-ExcelBgrColor '#2E75B6'
+                    $xr = $ws01.Range("A${topStart}:A${topEnd}"); $b2.XValues = $xr; Release-ComObjectSafe $xr
+                    $vr = $ws01.Range("F${topStart}:F${topEnd}"); $b2.Values = $vr; Release-ComObjectSafe $vr
+                    $fmt = $b2.Format; $fl = $fmt.Fill; $fcObj = $fl.ForeColor
+                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#2E75B6'
+                    Release-ComObjectSafe $fcObj; Release-ComObjectSafe $fl; Release-ComObjectSafe $fmt
                 }
                 catch {}
-                finally { Release-ComObjectSafe $chObj2 }
+                finally {
+                    Release-ComObjectSafe $b2; Release-ComObjectSafe $b1
+                    Release-ComObjectSafe $sc2; Release-ComObjectSafe $lg2; Release-ComObjectSafe $ct2
+                    Release-ComObjectSafe $ch2; Release-ComObjectSafe $chObj2; Release-ComObjectSafe $chartObjs2
+                }
             }
         }
 
