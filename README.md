@@ -151,9 +151,14 @@ powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   #
 |---|---|
 | `-BeforeFiles` / `-AfterFiles` | 指定したとおり（推奨） |
 | `-InputDir` | ファイル名の `before` / `after` 等のキーワード → ファイル名の日時 (`20261214_103045` 等) → 更新日時 の順に判定し、古い方が Before |
-| `-ManifestPath` | `phase` の指定に従う。After → Before の順に書かれていても Before → After に並べ替えます |
+| `-ManifestPath` | `phase` の指定に従う。After → Before の順に書かれていても Before → After に並べ替えます。片方だけに `Before` / `After` が指定されている場合（もう片方は `phase` 省略・`During` 等）は、指定された側のラベルを優先し、もう片方を反対側として扱います |
 
-入力が 2 件のときは、フェーズ名が `during` / `t1` / 判定不能などであっても、**古い方を Before、新しい方を After** として比較します（警告を表示）。実行時のコンソールと JSON サマリーに、比較に使ったファイル名 (`Before :` / `After :`) が表示されます。
+入力が 2 件のときは、次の順で Before / After を決めます。ラベルを付け替えたり順序を入れ替えたりした場合は、必ず警告を表示します。
+
+1. 片方だけが `Before` / `After` と判定できる（明示指定またはファイル名から判定）場合は、そのラベルを優先し、もう片方を反対側にします（例: `[phase なし, Before]` → phase なしの方が After）。
+2. どちらも `Before` / `After` と判定できない（`during` / `t1` / 判定不能など）、または同じフェーズが 2 件の場合は、**古い方（並び順で先の方）を Before、新しい方を After** として比較します。
+
+実行時のコンソールと JSON サマリーに、比較に使ったファイル名 (`Before :` / `After :`) が表示されます。
 
 **2時点比較モードで出力される指標**
 
@@ -167,14 +172,24 @@ powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   #
 - Excel の `01_エグゼクティブサマリー` 6 行目に「分析モード注記」を表示し、`02` / `03` シートの該当列は `N/A` になります。
 - JSON サマリー (`-ExportJsonSummary`) には `comparisonMode` (`BEFORE_AFTER` / `TIME_SERIES` / `SINGLE`)、`hasDuringPhase`、`hasTrendMetrics`、`beforeSnapshot` / `afterSnapshot`（ファイル名・フェーズ・種別）、`analysisNotes` を追加しています。2時点比較では `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は `null` です。
 - Before / After をそれぞれ HPROF とヒストグラムの両方で取得した場合 (4 ファイル・2 フェーズ) も、During がないため 2時点比較モードになります（従来は After 側のファイルを During と誤って扱い、残存率を算出していました）。
-- 一過性の負荷とリークを確実に分離したい場合は、試験中のヒストグラム (`-DuringFiles`) を 1 点以上追加してください。3 時点以上の入力の分析結果は従来と同じです。
+- 一過性の負荷とリークを確実に分離したい場合は、試験中のヒストグラム (`-DuringFiles`) を 1 点以上追加してください。**During を含む 3 時点以上** の入力の分析結果は従来と同じです（During を含まない 3 件以上の入力は、下記「従来版からの挙動変更」のとおり 2時点比較になります）。
 
 **比較できない入力はエラーで停止します**（従来は単一スナップショット解析に黙って切り替わっていました）
 
 - `-BeforeFiles` と `-AfterFiles` に同じファイルを指定した場合
-- 指定したファイルが空・未対応形式・ヒストグラムヘッダなしでスキップされ、有効な入力が 1 件になった場合
-- Before / After のヒストグラムにクラス行が 1 件もない場合
+- 指定したファイル（`-BeforeFiles` / `-DuringFiles` / `-AfterFiles`、`-ManifestPath` の各エントリ、`-InputDir` 内の `.hprof` / `.hprof.gz` / `.txt` / `.txt.gz` / `.histo` ファイル）が 2 件以上あるのに、空・未対応形式・ヒストグラムヘッダなしでスキップされ、有効な入力が 1 件になった場合
+- Before / After のヒストグラムにクラス行が 1 件もない場合（3 時点以上の入力でも同じ）
 - HPROF が空・破損している場合（ファイル名付きのエラーを表示）
+
+**従来版 (main 6b383af) からの挙動変更**
+
+| 対象 | 従来 | 本版 |
+|---|---|---|
+| During を含まない 3 件以上の入力（例: Before×2 / After×2 の 4 ファイル、`[Before, After, After]`） | 中間の Before / After を During と推定し、残存率・単調増加率を算出 | 2時点比較 (`BEFORE_AFTER`) として扱い、残存率・単調増加率は N/A。単調増加のスコア加点がなくなるため、スコア・所見が変わります（例: Before×2 / After×2 の合成データで所見 11 件 → 6 件、WarOrderDto のスコア 76 → 64） |
+| 3 件以上の入力で、Before / After のスナップショットのクラス行が 0 件 | そのまま解析 | エラーで停止 |
+| `-InputDir` / `-ManifestPath` で候補ファイルが 2 件以上あるのに有効な入力が 1 件 | 単一スナップショット解析（終了コード 0） | エラーで停止（`-BeforeFiles` / `-AfterFiles` 指定時と同じ）。ダンプ以外の `.txt`（メモ等）を同じフォルダに置いている場合も候補に数えるため、移動するか `-BeforeFiles` / `-AfterFiles` で指定してください |
+| 入力 1 件（単一スナップショット解析） | 残存率・During Peak 等も数値で出力 | Excel は N/A、JSON の `unreclaimedRatio` / `topSuspects[].UnreclaimedRatio` は `null` |
+| `09_分析ガイド・凡例` シート | — | 「2時点比較モード」の行を 1 行追加したため、それ以降の行が 1 行ずつ下にずれます（行番号で参照している場合は注意） |
 
 ---
 

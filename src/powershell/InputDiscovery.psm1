@@ -113,6 +113,54 @@ function Get-OptionalJsonValue {
     return $prop.Value
 }
 
+function Test-IsSnapshotCandidateName {
+    # -InputDir 探索で解析候補とするファイル名 (拡張子) か
+    param([string]$FileName)
+    $low = $FileName.ToLowerInvariant()
+    return ($low.EndsWith('.hprof') -or $low.EndsWith('.hprof.gz') -or
+        $low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or $low.EndsWith('.histo'))
+}
+
+function Get-SnapshotCandidatePaths {
+    <#
+    .SYNOPSIS
+        マニフェスト・明示指定ファイル群・-InputDir から、解析候補として要求されたファイルのフルパス一覧を返す (重複除去前)。
+        空ファイル・未対応形式などで有効な入力が減った場合に、要求件数と比較してエラーにするために使う。
+    #>
+    [CmdletBinding()]
+    param(
+        [string]$InputDir = '',
+        [string[]]$BeforeFiles = @(),
+        [string[]]$DuringFiles = @(),
+        [string[]]$AfterFiles = @(),
+        [string]$ManifestPath = '',
+        [switch]$Recurse
+    )
+    $paths = New-Object System.Collections.Generic.List[string]
+    if (-not [string]::IsNullOrEmpty($ManifestPath) -and (Test-Path -LiteralPath $ManifestPath)) {
+        $manifestDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ManifestPath))
+        $json = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        foreach ($entry in @(Get-OptionalJsonValue -Object $json -Name 'snapshots')) {
+            $p = [string](Get-OptionalJsonValue -Object $entry -Name 'path')
+            if ([string]::IsNullOrEmpty($p)) { continue }
+            if (-not [System.IO.Path]::IsPathRooted($p)) { $p = Join-Path $manifestDir $p }
+            $paths.Add([System.IO.Path]::GetFullPath($p))
+        }
+    }
+    foreach ($f in @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles))) {
+        if (-not [string]::IsNullOrEmpty($f)) { $paths.Add([System.IO.Path]::GetFullPath($f)) }
+    }
+    if (-not [string]::IsNullOrEmpty($InputDir) -and (Test-Path -LiteralPath $InputDir)) {
+        $gciParams = @{ LiteralPath = $InputDir; File = $true }
+        if ($Recurse) { $gciParams['Recurse'] = $true }
+        foreach ($fi in @(Get-ChildItem @gciParams)) {
+            if (Test-IsSnapshotCandidateName -FileName $fi.Name) { $paths.Add($fi.FullName) }
+        }
+    }
+    # 呼び出し側は @(...) で受ける (0 件・1 件でも配列になる)
+    return $paths.ToArray()
+}
+
 function Get-SnapshotInputs {
     <#
     .SYNOPSIS
@@ -161,7 +209,7 @@ function Get-SnapshotInputs {
             }
             $base
         }
-        $ts = if ($null -ne $ExplicitTs) { $ExplicitTs.Value } else { Resolve-TimestampFromName -FilePath $full }
+        $ts = if ($null -ne $ExplicitTs) { [DateTime]$ExplicitTs } else { Resolve-TimestampFromName -FilePath $full }
 
         [void]$items.Add([PSCustomObject]@{
             FilePath      = $full
@@ -197,8 +245,13 @@ function Get-SnapshotInputs {
             }
             $tsRaw = Get-OptionalJsonValue -Object $entry -Name 'timestampUtc'
             $tsObj = $null
-            if ($null -ne $tsRaw -and -not [string]::IsNullOrEmpty([string]$tsRaw)) {
-                $tsObj = [DateTime]::Parse([string]$tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, [System.Globalization.DateTimeStyles]::AdjustToUniversal)
+            if ($tsRaw -is [DateTime]) {
+                # PowerShell 7 の ConvertFrom-Json は ISO 8601 文字列を DateTime に変換済みのことがある
+                $tsObj = $tsRaw.ToUniversalTime()
+            }
+            elseif ($null -ne $tsRaw -and -not [string]::IsNullOrEmpty([string]$tsRaw)) {
+                $tsParsed = [DateTime]::Parse([string]$tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
+                $tsObj = [DateTime]::SpecifyKind($tsParsed, [System.DateTimeKind]::Utc)
             }
             $phRaw = Get-OptionalJsonValue -Object $entry -Name 'phase'
             $sidRaw = Get-OptionalJsonValue -Object $entry -Name 'snapshotId'
@@ -230,9 +283,7 @@ function Get-SnapshotInputs {
         if ($Recurse) { $gciParams['Recurse'] = $true }
         $candidates = Get-ChildItem @gciParams | Sort-Object Name
         foreach ($fi in $candidates) {
-            $low = $fi.Name.ToLowerInvariant()
-            if ($low.EndsWith('.hprof') -or $low.EndsWith('.hprof.gz') -or
-                $low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or $low.EndsWith('.histo')) {
+            if (Test-IsSnapshotCandidateName -FileName $fi.Name) {
                 & $addEntry $fi.FullName '' '' $null 1000
             }
         }
@@ -247,15 +298,38 @@ function Get-SnapshotInputs {
 
     # 2 snapshots only (試験前・試験後の2ファイル比較): always Before -> After.
     #  - manifest order After -> Before is swapped back by phase label
-    #  - Unknown / During / duplicated phase labels: earlier = Before, later = After
+    #  - only one side labelled Before/After: keep that label, the other side becomes the opposite
+    #  - no Before/After label (Unknown / During) or duplicated labels: earlier = Before, later = After
+    #  - a warning is written whenever a phase is relabelled or the order is changed
     if ($sorted.Count -eq 2) {
         $p0 = [string]$sorted[0].Phase
         $p1 = [string]$sorted[1].Phase
+        $isBA0 = ($p0 -eq 'Before' -or $p0 -eq 'After')
+        $isBA1 = ($p1 -eq 'Before' -or $p1 -eq 'After')
         if ($p0 -eq 'After' -and $p1 -eq 'Before') {
             Write-Warning ("入力順序が After → Before になっているため、フェーズラベルに従って Before={0} / After={1} の順に並べ替えます。" -f $sorted[1].FileName, $sorted[0].FileName)
             $tmpItem = $sorted[0]
             $sorted[0] = $sorted[1]
             $sorted[1] = $tmpItem
+        }
+        elseif ($isBA0 -xor $isBA1) {
+            # 片方だけに Before / After のラベル (マニフェスト・-BeforeFiles 等の明示指定、またはファイル名から判定) がある:
+            # そのラベルを優先し、もう片方を反対側として扱う (位置で付け替えると Before/After が逆転し、リークを見逃すため)
+            if ($isBA0) { $labeled = $sorted[0]; $other = $sorted[1] } else { $labeled = $sorted[1]; $other = $sorted[0] }
+            $otherPhase = [string]$other.Phase
+            if ([string]$labeled.Phase -eq 'Before') {
+                $labeled.Phase = 'Before'
+                $other.Phase = 'After'
+                $sorted[0] = $labeled
+                $sorted[1] = $other
+            }
+            else {
+                $labeled.Phase = 'After'
+                $other.Phase = 'Before'
+                $sorted[0] = $other
+                $sorted[1] = $labeled
+            }
+            Write-Warning ("入力が 2 件のため、フェーズ {0} が指定された {1} を優先し、{2} (判定フェーズ: {3}) を {4} として比較します (Before={5} / After={6})。" -f $labeled.Phase, $labeled.FileName, $other.FileName, $otherPhase, $other.Phase, $sorted[0].FileName, $sorted[1].FileName)
         }
         elseif (-not ($p0 -eq 'Before' -and $p1 -eq 'After')) {
             if ($p0 -ne 'Unknown' -or $p1 -ne 'Unknown') {
@@ -286,4 +360,4 @@ function Get-SnapshotInputs {
     return $sorted
 }
 
-Export-ModuleMember -Function Get-SnapshotInputs, Resolve-SnapshotPhase, Test-IsHistogramTextFile
+Export-ModuleMember -Function Get-SnapshotInputs, Get-SnapshotCandidatePaths, Resolve-SnapshotPhase, Test-IsHistogramTextFile

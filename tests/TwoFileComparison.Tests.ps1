@@ -346,6 +346,131 @@ $j3Path = [System.IO.Path]::ChangeExtension($x3, '.summary.json')
 if (Test-Path -LiteralPath $j3Path) { $j3 = Get-Content -LiteralPath $j3Path -Raw -Encoding UTF8 | ConvertFrom-Json }
 Test-Case '3時点 E2E: TIME_SERIES・残存率は数値' { $res3.ExitCode -eq 0 -and $null -ne $j3 -and $j3.comparisonMode -eq 'TIME_SERIES' -and $null -ne $j3.unreclaimedRatio }
 
+Write-Section '=== 9. 再レビュー指摘 (RJ-01 / RJ-02 / RJ-03 / RJ-05) ==='
+function New-ManifestFile {
+    param([string]$Path, [object[]]$Entries)
+    [System.IO.File]::WriteAllText($Path, (@{ snapshots = $Entries } | ConvertTo-Json -Depth 4), (New-Object System.Text.UTF8Encoding($false)))
+}
+function Get-ManifestInputs {
+    param([string]$Path)
+    $wv = $null
+    $res = @(Get-SnapshotInputs -ManifestPath $Path -WarningVariable wv -WarningAction SilentlyContinue)
+    return [PSCustomObject]@{ Inputs = $res; Warnings = @($wv) }
+}
+# RJ-01: 片方だけに明示ラベルがあるマニフェストでも、明示ラベルを優先する
+# ファイル名からフェーズを推定できない名前 (snap_p = 試験後の内容, snap_q = 試験前の内容) で再現する
+Copy-Item -LiteralPath (Join-Path $dRev '1_after_histo.txt') -Destination (Join-Path $dRev 'snap_p.txt') -Force
+Copy-Item -LiteralPath (Join-Path $dRev '2_before_histo.txt') -Destination (Join-Path $dRev 'snap_q.txt') -Force
+$mfCases = @(
+    @{ Name = '[phase なし(after), Before(before)]'; Entries = @(@{ path = 'snap_p.txt' }, @{ path = 'snap_q.txt'; phase = 'Before' }) },
+    @{ Name = '[During(after), Before(before)]'; Entries = @(@{ path = 'snap_p.txt'; phase = 'During' }, @{ path = 'snap_q.txt'; phase = 'Before' }) },
+    @{ Name = '[After(after), phase なし(before)]'; Entries = @(@{ path = 'snap_p.txt'; phase = 'After' }, @{ path = 'snap_q.txt' }) },
+    @{ Name = '[phase なし(before), After(after)]'; Entries = @(@{ path = 'snap_q.txt' }, @{ path = 'snap_p.txt'; phase = 'After' }) },
+    @{ Name = '[Before(before), During(after)]'; Entries = @(@{ path = 'snap_q.txt'; phase = 'Before' }, @{ path = 'snap_p.txt'; phase = 'During' }) },
+    @{ Name = '[Before(before), Before(after)] (同一ラベル → 位置で判定)'; Entries = @(@{ path = 'snap_q.txt'; phase = 'Before' }, @{ path = 'snap_p.txt'; phase = 'Before' }) },
+    @{ Name = '[During(before), During(after)] (Before/After ラベルなし → 位置で判定)'; Entries = @(@{ path = 'snap_q.txt'; phase = 'During' }, @{ path = 'snap_p.txt'; phase = 'During' }) }
+)
+$mfNo = 0
+foreach ($mc in $mfCases) {
+    $mfNo++
+    $mfPath = Join-Path $dRev ("manifest_rj01_{0}.json" -f $mfNo)
+    New-ManifestFile -Path $mfPath -Entries $mc.Entries
+    $mr = $null
+    $mErr = ''
+    try { $mr = Get-ManifestInputs -Path $mfPath } catch { $mErr = $_.Exception.Message }
+    Test-Case ("RJ-01 マニフェスト {0}: before ファイルが Before・after ファイルが After" -f $mc.Name) { $mErr -eq '' -and $mr.Inputs.Count -eq 2 -and $mr.Inputs[0].FileName -eq 'snap_q.txt' -and $mr.Inputs[0].Phase -eq 'Before' -and $mr.Inputs[1].FileName -eq 'snap_p.txt' -and $mr.Inputs[1].Phase -eq 'After' }
+    Test-Case ("RJ-01 マニフェスト {0}: 純増が正 (+8,985,000 bytes) でリークを見逃さない" -f $mc.Name) { $rr = Invoke-Core -Inputs $mr.Inputs; $rr.NetTotalHeapGrowthBytes -eq 8985000 -and $rr.BeforeSnapshotIndex -eq 0 -and $rr.AfterSnapshotIndex -eq 1 }
+    Test-Case ("RJ-01 マニフェスト {0}: ラベルの付け替え・並べ替えで警告を出す" -f $mc.Name) { $null -ne $mr -and $mr.Warnings.Count -ge 1 }
+}
+$mfOk = Join-Path $dRev 'manifest_rj01_ok.json'
+New-ManifestFile -Path $mfOk -Entries @(@{ path = '2_before_histo.txt'; phase = 'Before' }, @{ path = '1_after_histo.txt'; phase = 'After' })
+$mrOk = $null
+try { $mrOk = Get-ManifestInputs -Path $mfOk } catch { Write-Host ("  (マニフェスト読み込み失敗: {0})" -f $_.Exception.Message) -ForegroundColor Yellow }
+Test-Case 'RJ-01 マニフェスト [Before, After]: そのまま・警告なし' { $null -ne $mrOk -and $mrOk.Inputs[0].FileName -eq '2_before_histo.txt' -and $mrOk.Warnings.Count -eq 0 }
+
+# RJ-02: timestampUtc / snapshotId / phase をすべて書いたマニフェスト (README の「日時を明示」)
+$mfTs = Join-Path $dRev 'manifest_rj02.json'
+New-ManifestFile -Path $mfTs -Entries @(
+    @{ path = '2_before_histo.txt'; phase = 'Before'; snapshotId = 'B0'; timestampUtc = '2026-12-14T09:00:00Z' },
+    @{ path = '1_after_histo.txt'; phase = 'After'; snapshotId = 'A1'; timestampUtc = '2026-12-14T18:30:00Z' }
+)
+$mrTs = $null
+$tsErr = ''
+try { $mrTs = Get-ManifestInputs -Path $mfTs } catch { $tsErr = $_.Exception.Message }
+Test-Case 'RJ-02 timestampUtc 付きマニフェストを読み込める' { $tsErr -eq '' -and $null -ne $mrTs -and $mrTs.Inputs.Count -eq 2 }
+Test-Case 'RJ-02 timestampUtc / snapshotId がそのまま使われる (UTC)' {
+    $t0 = [DateTime]$mrTs.Inputs[0].TimestampUtc
+    $t1 = [DateTime]$mrTs.Inputs[1].TimestampUtc
+    $t0.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') -eq '2026-12-14T09:00:00' -and $t1.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') -eq '2026-12-14T18:30:00' -and $mrTs.Inputs[0].SnapshotId -eq 'B0' -and $mrTs.Inputs[1].SnapshotId -eq 'A1'
+}
+$xTs = Join-Path $tmpRoot 'e2e_manifest_ts.xlsx'
+$resTs = Invoke-Analyzer -Arguments @('-ManifestPath', $mfTs, '-ExcelEngine', 'OpenXml', '-OutputPath', $xTs)
+Test-Case 'RJ-02 timestampUtc 付きマニフェストで E2E が終了コード 0' { $resTs.ExitCode -eq 0 -and (Test-Path -LiteralPath $xTs) }
+
+# RJ-03: -InputDir で 2 ファイルの片方が使えない場合も、明示指定と同じくエラーで止める
+$dDirEmpty = Join-Path $tmpRoot 'dir_empty_after'
+New-Item -ItemType Directory -Path $dDirEmpty -Force | Out-Null
+New-HistogramFile -Path (Join-Path $dDirEmpty 'x_before.txt') -Rows $beforeRows
+[System.IO.File]::WriteAllText((Join-Path $dDirEmpty 'x_after.txt'), '')
+$xDE = Join-Path $tmpRoot 'e2e_dir_empty.xlsx'
+$resDE = Invoke-Analyzer -Arguments @('-InputDir', $dDirEmpty, '-ExcelEngine', 'OpenXml', '-OutputPath', $xDE)
+Test-Case 'RJ-03 InputDir の After が空: 0 以外の終了コードで比較できない理由を表示' { $resDE.ExitCode -ne 0 -and $resDE.Output -match '比較' -and -not (Test-Path -LiteralPath $xDE) }
+$dDirOne = Join-Path $tmpRoot 'dir_single'
+New-Item -ItemType Directory -Path $dDirOne -Force | Out-Null
+New-HistogramFile -Path (Join-Path $dDirOne 'x_after.txt') -Rows $afterRows
+$xD1 = Join-Path $tmpRoot 'e2e_dir_single.xlsx'
+$resD1 = Invoke-Analyzer -Arguments @('-InputDir', $dDirOne, '-ExcelEngine', 'OpenXml', '-OutputPath', $xD1)
+Test-Case 'RJ-03 InputDir に有効なファイルが 1 件だけ (候補も 1 件): 従来どおり単一解析で終了コード 0' { $resD1.ExitCode -eq 0 -and (Test-Path -LiteralPath $xD1) }
+
+# RJ-05 (1): 4 ファイル・2 フェーズのスコアは 2 時点の加点 (+6) を使う (単調増加率による加点ではない)
+$dto4 = Get-RowByName -Report $rep4 -ClassName 'com.example.orderapp.WarOrderDto'
+Test-Case 'RJ-05 4 ファイル入力の WarOrderDto スコア = 2 ファイル入力と同じ (2時点の加点)' { $null -ne $dto4 -and $null -ne $dto -and $dto4.LeakScore -eq $dto.LeakScore -and $dto4.NetGrowthBytes -eq 5990000 }
+
+# RJ-05 (2): COM 出力の値行列 (Excel 不要で検証できる部分)
+Import-Module (Join-Path $psModDir 'ExcelComReport.psm1') -Force
+$comMod = Get-Module ExcelComReport
+function Invoke-ComMatrix {
+    param([string]$FunctionName, $Report)
+    return ,(& $comMod { param($fn, $rp) & $fn -Report $rp } $FunctionName $Report)
+}
+$cTop2 = $null; $cSus2 = $null; $cTs2 = $null; $cTop3 = $null; $cSus3 = $null; $cTs3 = $null
+try {
+    $cTop2 = Invoke-ComMatrix 'New-ComTopSuspectMatrix' $rep2
+    $cSus2 = Invoke-ComMatrix 'New-ComSuspectRankingMatrix' $rep2
+    $cTs2  = Invoke-ComMatrix 'New-ComTimeSeriesMatrix' $rep2
+    $cTop3 = Invoke-ComMatrix 'New-ComTopSuspectMatrix' $rep3
+    $cSus3 = Invoke-ComMatrix 'New-ComSuspectRankingMatrix' $rep3
+    $cTs3  = Invoke-ComMatrix 'New-ComTimeSeriesMatrix' $rep3
+}
+catch { Write-Host ("  (COM 行列関数の呼び出しに失敗: {0})" -f $_.Exception.Message) -ForegroundColor Yellow }
+Test-Case 'RJ-05 COM 01 TOP10 行列 (2ファイル): During Peak[7] / 残存率[9] = N/A, 純増[4] は数値' { $null -ne $cTop2 -and $cTop2[0, 7] -eq 'N/A' -and $cTop2[0, 9] -eq 'N/A' -and $cTop2[0, 4] -is [double] }
+Test-Case 'RJ-05 COM 02 ランキング行列 (2ファイル): During Peak[7] / 残存率[12] / 単調増加率[13] = N/A' { $null -ne $cSus2 -and $cSus2[0, 7] -eq 'N/A' -and $cSus2[0, 12] -eq 'N/A' -and $cSus2[0, 13] -eq 'N/A' -and $cSus2[0, 9] -is [double] }
+Test-Case 'RJ-05 COM 03 時系列行列 (2ファイル): Before→During / During→After / 残存率 / 単調増加率 = N/A, 純増は数値' { $null -ne $cTs2 -and $cTs2[0, 10] -eq 'N/A' -and $cTs2[0, 11] -eq 'N/A' -and $cTs2[0, 12] -is [double] -and $cTs2[0, 13] -eq 'N/A' -and $cTs2[0, 14] -eq 'N/A' }
+Test-Case 'RJ-05 COM 行列 (3時点): N/A ではなく数値' { $null -ne $cTop3 -and $cTop3[0, 7] -is [double] -and $cTop3[0, 9] -is [double] -and $cSus3[0, 12] -is [double] -and $cSus3[0, 13] -is [double] -and $cTs3[0, 12] -is [double] -and $cTs3[0, 15] -is [double] -and $cTs3[0, 16] -is [double] }
+
+# RJ-05 (3): OpenXml 01 シート TOP10 の During Peak (H) / 残存率 (J)
+function Get-Top10FirstRow {
+    param([string]$SheetXml)
+    $m = [regex]::Match($SheetXml, '<c r="H(\d+)"[^>]*t="inlineStr"><is><t[^>]*>During Peak\(MB\)</t>')
+    if (-not $m.Success) { return -1 }
+    return ([int]$m.Groups[1].Value + 1)
+}
+if (Test-Path -LiteralPath $x2) {
+    $s1x2 = Get-XlsxSheetXml -XlsxPath $x2 -SheetNo 1
+    $tr2 = Get-Top10FirstRow $s1x2
+    Test-Case 'RJ-05 Excel 01 TOP10 (2ファイル): H / J 列 = N/A, E 列は数値' { $tr2 -gt 0 -and (Get-XlsxCellText $s1x2 ("H{0}" -f $tr2)) -eq 'N/A' -and (Get-XlsxCellText $s1x2 ("J{0}" -f $tr2)) -eq 'N/A' -and (Get-XlsxCellText $s1x2 ("E{0}" -f $tr2)) -ne 'N/A' }
+}
+else { Test-Case 'RJ-05 Excel 01 TOP10 (2ファイル) (Excel 未生成)' { $false } }
+if (Test-Path -LiteralPath $x3) {
+    $s1x3 = Get-XlsxSheetXml -XlsxPath $x3 -SheetNo 1
+    $tr3 = Get-Top10FirstRow $s1x3
+    Test-Case 'RJ-05 Excel 01 TOP10 (3時点): H / J 列は数値' { $tr3 -gt 0 -and (Get-XlsxCellText $s1x3 ("H{0}" -f $tr3)) -ne 'N/A' -and (Get-XlsxCellText $s1x3 ("J{0}" -f $tr3)) -ne 'N/A' -and $null -ne (Get-XlsxCellText $s1x3 ("J{0}" -f $tr3)) }
+}
+else { Test-Case 'RJ-05 Excel 01 TOP10 (3時点) (Excel 未生成)' { $false } }
+
+# RJ-08: 解析失敗時に元の例外を InnerException として保持するよう変更したため、表示メッセージが劣化していないことを確認する
+Test-Case 'RJ-08 空 HPROF のエラー表示にファイル名と元の例外メッセージ (EOF) が残る' { $resEh.Output -match 'empty_after\.hprof' -and $resEh.Output -match 'EOF' }
+
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" 2ファイル比較テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })

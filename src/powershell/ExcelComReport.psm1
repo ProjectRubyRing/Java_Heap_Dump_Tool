@@ -325,6 +325,92 @@ function Set-ExcelSheetPrintAndView {
     catch {}
 }
 
+# ---------------------------------------------------------------------------
+# 値行列の組み立て (Excel COM に依存しない部分。Excel なしでテストできるよう関数化)
+#  During (試験中) がない場合は During Peak / 残存率 / Before→During / During→After を 'N/A'、
+#  トレンド指標がない場合 (HasTrendMetrics=false) は単調増加率を 'N/A' にする
+# ---------------------------------------------------------------------------
+function New-ComTopSuspectMatrix {
+    param([Parameter(Mandatory = $true)]$Report)
+    $topN = [Math]::Min(10, $Report.LeakSuspects.Count)
+    if ($topN -le 0) { return $null }
+    $mat2 = New-Object 'object[,]' $topN, 10
+    for ($i = 0; $i -lt $topN; $i++) {
+        $x = $Report.LeakSuspects[$i]
+        $sn = if ($x.ClassName.Length -gt 42) { '...' + $x.ClassName.Substring($x.ClassName.Length - 39) } else { $x.ClassName }
+        $mat2[$i, 0] = Protect-ExcelCellText $sn
+        $mat2[$i, 1] = $x.Layer
+        $mat2[$i, 2] = $x.LeakScore
+        $mat2[$i, 3] = $x.RiskLevel
+        $mat2[$i, 4] = ConvertTo-MbValue $x.NetGrowthBytes
+        $mat2[$i, 5] = ConvertTo-MbValue $x.LatestRetainedBytes
+        $mat2[$i, 6] = ConvertTo-MbValue $x.BeforeBytes
+        $mat2[$i, 7] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $x.PeakDuringBytes } else { 'N/A' }
+        $mat2[$i, 8] = ConvertTo-MbValue $x.AfterBytes
+        $mat2[$i, 9] = if ($Report.HasDuringPhase) { $x.UnreclaimedRatio } else { 'N/A' }
+    }
+    return ,$mat2
+}
+
+function New-ComSuspectRankingMatrix {
+    param([Parameter(Mandatory = $true)]$Report)
+    $susCnt = $Report.LeakSuspects.Count
+    if ($susCnt -le 0) { return $null }
+    $mat = New-Object 'object[,]' $susCnt, 18
+    for ($i = 0; $i -lt $susCnt; $i++) {
+        $s = $Report.LeakSuspects[$i]
+        $mat[$i, 0]  = $s.Rank
+        $mat[$i, 1]  = $s.RiskLevel
+        $mat[$i, 2]  = $s.LeakScore
+        $mat[$i, 3]  = Protect-ExcelCellText $s.Layer
+        $mat[$i, 4]  = Protect-ExcelCellText $s.ClassName
+        $mat[$i, 5]  = Protect-ExcelCellText $s.ClassLoaderName
+        $mat[$i, 6]  = ConvertTo-MbValue $s.BeforeBytes
+        $mat[$i, 7]  = if ($Report.HasDuringPhase) { ConvertTo-MbValue $s.PeakDuringBytes } else { 'N/A' }
+        $mat[$i, 8]  = ConvertTo-MbValue $s.AfterBytes
+        $mat[$i, 9]  = ConvertTo-MbValue $s.NetGrowthBytes
+        $mat[$i, 10] = [double]$s.NetGrowthInstances
+        $mat[$i, 11] = if ($s.IsNewClass) { 'NEW' } else { $s.GrowthPercent / 100.0 }
+        $mat[$i, 12] = if ($Report.HasDuringPhase) { $s.UnreclaimedRatio } else { 'N/A' }
+        $mat[$i, 13] = if ($Report.HasTrendMetrics) { $s.MonotonicityRatio } else { 'N/A' }
+        $mat[$i, 14] = ConvertTo-MbValue $s.LatestRetainedBytes
+        $mat[$i, 15] = $s.LatestRetainedPercent / 100.0
+        $mat[$i, 16] = Protect-ExcelCellText $(if ([string]::IsNullOrEmpty($s.SuspectedHolder)) { '-' } else { $s.SuspectedHolder })
+        $detail = if ([string]::IsNullOrEmpty($s.ShortestPathToGcRoot)) { $s.Diagnosis } else { $s.Diagnosis + "`n[GC Root] " + $s.ShortestPathToGcRoot }
+        $mat[$i, 17] = Protect-ExcelCellText $detail
+    }
+    return ,$mat
+}
+
+function New-ComTimeSeriesMatrix {
+    param([Parameter(Mandatory = $true)]$Report)
+    $sCount = $Report.Snapshots.Count
+    $tsCnt = $Report.TimeSeriesRows.Count
+    if ($tsCnt -le 0) { return $null }
+    $tsTotalCols = 6 + ($sCount * 2) + 5
+    $mat3 = New-Object 'object[,]' $tsCnt, $tsTotalCols
+    for ($i = 0; $i -lt $tsCnt; $i++) {
+        $t = $Report.TimeSeriesRows[$i]
+        $mat3[$i, 0] = $t.RiskLevel
+        $mat3[$i, 1] = $t.LeakScore
+        $mat3[$i, 2] = Protect-ExcelCellText $t.Layer
+        $mat3[$i, 3] = Protect-ExcelCellText $t.ClassName
+        $mat3[$i, 4] = Protect-ExcelCellText $t.PackagePrefix
+        $mat3[$i, 5] = Protect-ExcelCellText $t.ClassLoaderName
+        $colIdx = 6
+        for ($s = 0; $s -lt $sCount; $s++) {
+            $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.SnapshotBytes[$s]
+            $mat3[$i, $colIdx++] = [double]$t.SnapshotInstances[$s]
+        }
+        $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaBeforeToDuringBytes } else { 'N/A' }
+        $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaDuringToAfterBytes } else { 'N/A' }
+        $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.NetGrowthBytes
+        $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { $t.UnreclaimedRatio } else { 'N/A' }
+        $mat3[$i, $colIdx++] = if ($Report.HasTrendMetrics) { $t.MonotonicityRatio } else { 'N/A' }
+    }
+    return ,$mat3
+}
+
 function Export-HeapAnalysisExcelCom {
     <#
     .SYNOPSIS
@@ -581,21 +667,7 @@ function Export-HeapAnalysisExcelCom {
         $topStart = $r01
         $topN = [Math]::Min(10, $Report.LeakSuspects.Count)
         if ($topN -gt 0) {
-            $mat2 = New-Object 'object[,]' $topN, 10
-            for ($i = 0; $i -lt $topN; $i++) {
-                $x = $Report.LeakSuspects[$i]
-                $sn = if ($x.ClassName.Length -gt 42) { '...' + $x.ClassName.Substring($x.ClassName.Length - 39) } else { $x.ClassName }
-                $mat2[$i, 0] = Protect-ExcelCellText $sn
-                $mat2[$i, 1] = $x.Layer
-                $mat2[$i, 2] = $x.LeakScore
-                $mat2[$i, 3] = $x.RiskLevel
-                $mat2[$i, 4] = ConvertTo-MbValue $x.NetGrowthBytes
-                $mat2[$i, 5] = ConvertTo-MbValue $x.LatestRetainedBytes
-                $mat2[$i, 6] = ConvertTo-MbValue $x.BeforeBytes
-                $mat2[$i, 7] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $x.PeakDuringBytes } else { 'N/A' }
-                $mat2[$i, 8] = ConvertTo-MbValue $x.AfterBytes
-                $mat2[$i, 9] = if ($Report.HasDuringPhase) { $x.UnreclaimedRatio } else { 'N/A' }
-            }
+            $mat2 = New-ComTopSuspectMatrix -Report $Report
             $tr2 = Write-ExcelBulkMatrix -Sheet $ws01 -StartRow $topStart -StartCol 1 -Matrix $mat2 -FontName $FontName
             Release-ComObjectSafe $tr2
             $topEnd = $topStart + $topN - 1
@@ -693,29 +765,7 @@ function Export-HeapAnalysisExcelCom {
 
         $susCnt = $Report.LeakSuspects.Count
         if ($susCnt -gt 0) {
-            $mat = New-Object 'object[,]' $susCnt, 18
-            for ($i = 0; $i -lt $susCnt; $i++) {
-                $s = $Report.LeakSuspects[$i]
-                $mat[$i, 0]  = $s.Rank
-                $mat[$i, 1]  = $s.RiskLevel
-                $mat[$i, 2]  = $s.LeakScore
-                $mat[$i, 3]  = Protect-ExcelCellText $s.Layer
-                $mat[$i, 4]  = Protect-ExcelCellText $s.ClassName
-                $mat[$i, 5]  = Protect-ExcelCellText $s.ClassLoaderName
-                $mat[$i, 6]  = ConvertTo-MbValue $s.BeforeBytes
-                $mat[$i, 7]  = if ($Report.HasDuringPhase) { ConvertTo-MbValue $s.PeakDuringBytes } else { 'N/A' }
-                $mat[$i, 8]  = ConvertTo-MbValue $s.AfterBytes
-                $mat[$i, 9]  = ConvertTo-MbValue $s.NetGrowthBytes
-                $mat[$i, 10] = [double]$s.NetGrowthInstances
-                $mat[$i, 11] = if ($s.IsNewClass) { 'NEW' } else { $s.GrowthPercent / 100.0 }
-                $mat[$i, 12] = if ($Report.HasDuringPhase) { $s.UnreclaimedRatio } else { 'N/A' }
-                $mat[$i, 13] = if ($Report.HasTrendMetrics) { $s.MonotonicityRatio } else { 'N/A' }
-                $mat[$i, 14] = ConvertTo-MbValue $s.LatestRetainedBytes
-                $mat[$i, 15] = $s.LatestRetainedPercent / 100.0
-                $mat[$i, 16] = Protect-ExcelCellText $(if ([string]::IsNullOrEmpty($s.SuspectedHolder)) { '-' } else { $s.SuspectedHolder })
-                $detail = if ([string]::IsNullOrEmpty($s.ShortestPathToGcRoot)) { $s.Diagnosis } else { $s.Diagnosis + "`n[GC Root] " + $s.ShortestPathToGcRoot }
-                $mat[$i, 17] = Protect-ExcelCellText $detail
-            }
+            $mat = New-ComSuspectRankingMatrix -Report $Report
             $r02End = 4 + $susCnt
             $rng02 = Write-ExcelBulkMatrix -Sheet $ws02 -StartRow 5 -StartCol 1 -Matrix $mat -FontName $FontName
             Release-ComObjectSafe $rng02
@@ -762,26 +812,7 @@ function Export-HeapAnalysisExcelCom {
 
         $tsCnt = $Report.TimeSeriesRows.Count
         if ($tsCnt -gt 0) {
-            $mat3 = New-Object 'object[,]' $tsCnt, $tsTotalCols
-            for ($i = 0; $i -lt $tsCnt; $i++) {
-                $t = $Report.TimeSeriesRows[$i]
-                $mat3[$i, 0] = $t.RiskLevel
-                $mat3[$i, 1] = $t.LeakScore
-                $mat3[$i, 2] = Protect-ExcelCellText $t.Layer
-                $mat3[$i, 3] = Protect-ExcelCellText $t.ClassName
-                $mat3[$i, 4] = Protect-ExcelCellText $t.PackagePrefix
-                $mat3[$i, 5] = Protect-ExcelCellText $t.ClassLoaderName
-                $colIdx = 6
-                for ($s = 0; $s -lt $sCount; $s++) {
-                    $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.SnapshotBytes[$s]
-                    $mat3[$i, $colIdx++] = [double]$t.SnapshotInstances[$s]
-                }
-                $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaBeforeToDuringBytes } else { 'N/A' }
-                $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaDuringToAfterBytes } else { 'N/A' }
-                $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.NetGrowthBytes
-                $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { $t.UnreclaimedRatio } else { 'N/A' }
-                $mat3[$i, $colIdx++] = if ($Report.HasTrendMetrics) { $t.MonotonicityRatio } else { 'N/A' }
-            }
+            $mat3 = New-ComTimeSeriesMatrix -Report $Report
             $r03End = 4 + $tsCnt
             $rng03 = Write-ExcelBulkMatrix -Sheet $ws03 -StartRow 5 -StartCol 1 -Matrix $mat3 -FontName $FontName
             Release-ComObjectSafe $rng03

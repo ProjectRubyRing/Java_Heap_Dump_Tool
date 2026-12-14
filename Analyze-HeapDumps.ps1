@@ -129,12 +129,19 @@ if ($inputs.Count -eq 0) {
     throw '解析対象の .hprof / .hprof.gz または GC.class_histogram (.txt) ファイルが見つかりませんでした。-InputDir または -BeforeFiles/-DuringFiles/-AfterFiles を指定してください。'
 }
 
-# Before/After 等を明示的に 2 件以上指定したのに有効な入力が 1 件しか残らない場合は、比較できない理由を示して中止する
+# 解析候補を 2 件以上指定 (-BeforeFiles/-DuringFiles/-AfterFiles・-ManifestPath・-InputDir 内の候補ファイル) したのに
+# 有効な入力が 1 件しか残らない場合は、比較できない理由を示して中止する
 # (従来は単一スナップショット解析に黙って切り替わり、Before だけの結果が試験後の結果のように出力されていた)
-$requestedFiles = @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles) | Where-Object { -not [string]::IsNullOrEmpty($_) })
+$requestedFiles = @(Get-SnapshotCandidatePaths `
+    -InputDir $InputDir `
+    -BeforeFiles $BeforeFiles `
+    -DuringFiles $DuringFiles `
+    -AfterFiles $AfterFiles `
+    -ManifestPath $ManifestPath `
+    -Recurse:$Recurse)
 if ($requestedFiles.Count -ge 2 -and $inputs.Count -lt 2) {
     $distinctRequested = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($rf in $requestedFiles) { [void]$distinctRequested.Add([System.IO.Path]::GetFullPath($rf)) }
+    foreach ($rf in $requestedFiles) { [void]$distinctRequested.Add($rf) }
     if ($distinctRequested.Count -lt 2) {
         throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $requestedFiles[0])
     }
@@ -189,7 +196,8 @@ for ($i = 0; $i -lt $inputs.Count; $i++) {
             $hRes = $hprofAnalyzer.Analyze($it.FilePath, $it.Phase, $it.SnapshotId)
         }
         catch {
-            throw ("HPROF の解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message)
+            # 元の例外 (スタックトレース・型) を InnerException として保持する
+            throw (New-Object System.Exception(("HPROF の解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message), $_.Exception))
         }
         $snap = [JavaHeapDumpTool.HistogramParser]::FromHprofResult($hRes)
         $snap.SequenceOrder = $i + 1
@@ -203,7 +211,7 @@ for ($i = 0; $i -lt $inputs.Count; $i++) {
             $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $it.Phase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
         }
         catch {
-            throw ("ヒストグラムの解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message)
+            throw (New-Object System.Exception(("ヒストグラムの解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message), $_.Exception))
         }
         $snap.SequenceOrder = $i + 1
         $snapshotList.Add($snap)
