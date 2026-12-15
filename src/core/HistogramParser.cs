@@ -1044,19 +1044,20 @@ namespace JavaHeapDumpTool
         private static int FindEndpoint(List<SnapshotData> ordered, string phase, string kind, bool earliest)
         {
             int sequence = -1, reliable = -1;
-            bool allReliable = true;
             for (int i = 0; i < ordered.Count; i++)
             {
                 SnapshotData point = ordered[i];
                 if (!string.Equals(point.Phase, phase, StringComparison.OrdinalIgnoreCase) ||
                     (kind != null && !string.Equals(point.SourceType, kind, StringComparison.OrdinalIgnoreCase))) continue;
                 if (sequence < 0 || !earliest) sequence = i;
-                allReliable &= point.HasReliableTimestamp;
                 if (point.HasReliableTimestamp && (reliable < 0 ||
                     (earliest ? point.TimestampUtc < ordered[reliable].TimestampUtc : point.TimestampUtc > ordered[reliable].TimestampUtc)))
                     reliable = i;
             }
-            return allReliable ? reliable : sequence;
+            // Prefer the reliable acquisition time whenever this phase/kind group
+            // has any timestamped point; sequence order is only the fallback for
+            // groups with no reliable timestamps at all.
+            return reliable >= 0 ? reliable : sequence;
         }
 
         private static SnapshotData FindHprofForEndpoint(List<SnapshotData> ordered, int endpoint, string phase, SnapshotData opposite)
