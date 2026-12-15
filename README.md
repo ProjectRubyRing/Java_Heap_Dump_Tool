@@ -363,3 +363,5 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
   - 本リポジトリ内の全 `.ps1` / `.psm1` ファイルは Windows PowerShell 5.1 向けに **UTF-8 (BOM 付き) + CRLF** で保存されています。編集時も UTF-8 BOM を維持してください。
 - **ECS コンテナ内で `GC.heap_dump` 実行時の注意点:**
   - `GC.heap_dump` はヒープ使用量と同程度のディスク空き容量を一時消費し、数秒〜数十秒の STW が発生します。本番トラフィックのない性能試験環境・またはターゲットグループから切り離したタスクで実行し、`ephemeralStorage` の余裕を確保してください。
+- **`.hprof.gz` の読み込みで "heap dump end record (0x2C) is missing" 等の EOF エラーになる場合:**
+  - `jcmd GC.heap_dump -gz` の出力は複数の gzip メンバーを連結した形式（マルチメンバー）になることがあり、Windows PowerShell 5.1（.NET Framework）の `GZipStream` は先頭メンバーしか展開できません。末尾メンバーの CRC / サイズ検証で弾かれるか、途中で EOF になります。採取は `-gz` なし（非圧縮）にするか、外部で展開してから `.hprof` を渡してください。

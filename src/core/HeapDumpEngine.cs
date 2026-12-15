@@ -1568,9 +1568,14 @@ namespace JavaHeapDumpTool
                                     }
                                     break;
                                 default:
-                                    throw new InvalidDataException(string.Format(
-                                        "Unsupported HPROF heap sub-record 0x{0:X2} at offset {1}; incomplete statistics will not be used.",
-                                        subTag, reader.Position - 1));
+                                    // Unknown sub-record: its length is not knowable, so the
+                                    // rest of this segment cannot be parsed. Skip to the segment
+                                    // end and continue with the remaining segments (the graph
+                                    // pass does the same); the warning discloses that this
+                                    // segment's statistics are partial.
+                                    result.Warnings.Add(string.Format("Unknown heap sub-record 0x{0:X2} at offset {1}; skipped remainder of segment.", subTag, reader.Position - 1));
+                                    if (endPos > reader.Position) reader.Skip(endPos - reader.Position);
+                                    break;
                             }
                         }
                     }
@@ -1581,7 +1586,9 @@ namespace JavaHeapDumpTool
                     reader.EndRecord();
                 }
                 if (segmented && !ended)
-                    throw new EndOfStreamException("Unexpected EOF: HPROF heap dump end record (0x2C) is missing.");
+                    throw new EndOfStreamException(gzip != null
+                        ? "Unexpected EOF: HPROF heap dump end record (0x2C) is missing. For .gz input this can also mean the runtime inflated only the first member of a multi-member gzip (e.g. a jcmd -gz dump), which .NET Framework cannot chain; decompress externally or re-capture without -gz."
+                        : "Unexpected EOF: HPROF heap dump end record (0x2C) is missing.");
                 if ((!segmented && !monolithic) || classDumpCount + instanceDumpCount + objArrayDumpCount + primArrayDumpCount == 0)
                     throw new InvalidDataException("HPROF does not contain heap objects.");
                 if (gzip != null) gzip.Verify();
