@@ -431,7 +431,7 @@ function New-ComTopSuspectMatrix {
         $mat2[$i, 1] = $x.Layer
         $mat2[$i, 2] = $x.LeakScore
         $mat2[$i, 3] = $x.RiskLevel
-        $mat2[$i, 4] = ConvertTo-MbValue $x.NetGrowthBytes
+        $mat2[$i, 4] = if ($Report.HasComparableShallow) { ConvertTo-MbValue $x.NetGrowthBytes } else { 'N/A' }
         $mat2[$i, 5] = if ($x.HasLatestRetained) { ConvertTo-MbValue $x.LatestRetainedBytes } else { 'N/A' }
         $mat2[$i, 6] = ConvertTo-MbValue $x.BeforeBytes
         $mat2[$i, 7] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $x.PeakDuringBytes } else { 'N/A' }
@@ -457,9 +457,9 @@ function New-ComSuspectRankingMatrix {
         $mat[$i, 6]  = ConvertTo-MbValue $s.BeforeBytes
         $mat[$i, 7]  = if ($Report.HasDuringPhase) { ConvertTo-MbValue $s.PeakDuringBytes } else { 'N/A' }
         $mat[$i, 8]  = ConvertTo-MbValue $s.AfterBytes
-        $mat[$i, 9]  = ConvertTo-MbValue $s.NetGrowthBytes
-        $mat[$i, 10] = [double]$s.NetGrowthInstances
-        $mat[$i, 11] = if ($s.IsNewClass) { 'NEW' } else { $s.GrowthPercent / 100.0 }
+        $mat[$i, 9]  = if ($Report.HasComparableShallow) { ConvertTo-MbValue $s.NetGrowthBytes } else { 'N/A' }
+        $mat[$i, 10] = if ($Report.HasComparableShallow) { [double]$s.NetGrowthInstances } else { 'N/A' }
+        $mat[$i, 11] = if (-not $Report.HasComparableShallow) { 'N/A' } elseif ($s.IsNewClass) { 'NEW' } else { $s.GrowthPercent / 100.0 }
         $mat[$i, 12] = if ($Report.HasDuringPhase -and $s.HasUnreclaimedRatio) { $s.UnreclaimedRatio } else { 'N/A' }
         $mat[$i, 13] = if ($Report.HasTrendMetrics) { $s.MonotonicityRatio } else { 'N/A' }
         $mat[$i, 14] = if ($s.HasLatestRetained) { ConvertTo-MbValue $s.LatestRetainedBytes } else { 'N/A' }
@@ -493,7 +493,7 @@ function New-ComTimeSeriesMatrix {
         }
         $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaBeforeToDuringBytes } else { 'N/A' }
         $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase) { ConvertTo-MbValue $t.DeltaDuringToAfterBytes } else { 'N/A' }
-        $mat3[$i, $colIdx++] = ConvertTo-MbValue $t.NetGrowthBytes
+        $mat3[$i, $colIdx++] = if ($Report.HasComparableShallow) { ConvertTo-MbValue $t.NetGrowthBytes } else { 'N/A' }
         $mat3[$i, $colIdx++] = if ($Report.HasDuringPhase -and $t.HasUnreclaimedRatio) { $t.UnreclaimedRatio } else { 'N/A' }
         $mat3[$i, $colIdx++] = if ($Report.HasTrendMetrics) { $t.MonotonicityRatio } else { 'N/A' }
     }
@@ -599,9 +599,9 @@ function Export-HeapAnalysisExcelCom {
         # KPI カード (Rows 4-5)
         $kpiDefs = @(
             @{ C1 = 1; C2 = 2; Label = '総合判定'; Value = $Report.OverallVerdictJa; Verdict = $Report.OverallVerdict },
-            @{ C1 = 3; C2 = 4; Label = '総ヒープ純増 (Before→After)'; Value = ("{0:+0.00;-0.00;0.00} MB ({1:0.0}→{2:0.0} MB)" -f (ConvertTo-MbValue $Report.NetTotalHeapGrowthBytes), (ConvertTo-MbValue $Report.BaselineTotalBytes), (ConvertTo-MbValue $Report.FinalTotalBytes)); Verdict = '' },
+            @{ C1 = 3; C2 = 4; Label = '総ヒープ純増 (Before→After)'; Value = $(if ($Report.HasComparableShallow) { ("{0:+0.00;-0.00;0.00} MB ({1:0.0}→{2:0.0} MB)" -f (ConvertTo-MbValue $Report.NetTotalHeapGrowthBytes), (ConvertTo-MbValue $Report.BaselineTotalBytes), (ConvertTo-MbValue $Report.FinalTotalBytes)) } else { 'N/A' }); Verdict = '' },
             @{ C1 = 5; C2 = 6; Label = '試験後 残存率 (Unreclaimed)'; Value = $(if ($Report.HasTotalUnreclaimedRatio) { "{0:0.0}%" -f ($Report.TotalUnreclaimedRatio * 100.0) } else { 'N/A (2時点/単一)' }); Verdict = $(if ($Report.HasTotalUnreclaimedRatio -and $Report.TotalUnreclaimedRatio -ge 0.70) { 'CRITICAL' } else { '' }) },
-            @{ C1 = 7; C2 = 8; Label = 'WAR/APP領域 純増'; Value = ("{0:+0.00;-0.00;0.00} MB (最終 {1:0.00} MB)" -f (ConvertTo-MbValue $Report.NetWarGrowthBytes), (ConvertTo-MbValue $Report.FinalWarBytes)); Verdict = '' },
+            @{ C1 = 7; C2 = 8; Label = 'WAR/APP領域 純増'; Value = $(if ($Report.HasComparableShallow) { ("{0:+0.00;-0.00;0.00} MB (最終 {1:0.00} MB)" -f (ConvertTo-MbValue $Report.NetWarGrowthBytes), (ConvertTo-MbValue $Report.FinalWarBytes)) } else { 'N/A' }); Verdict = '' },
             @{ C1 = 9; C2 = 10; Label = '検出された主要リスク件数'; Value = ("{0} 件 (分析スナップショット: {1})" -f $Report.Findings.Count, $Report.Snapshots.Count); Verdict = '' }
         )
         $ws01.Rows.Item(4).RowHeight = 20
@@ -716,7 +716,7 @@ function Export-HeapAnalysisExcelCom {
 
         # Section 2: Snapshot Heap Trend Table (Chart 1 source)
         $r01++
-        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title '2. スナップショット別 ヒープ推移サマリー (グラフ元データ)' -SpanCols 10 -FontName $FontName
+        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title '2. スナップショット別 ヒープ集計 (種別を個別に参照)' -SpanCols 10 -FontName $FontName
         $r01++
         Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('スナップショット', 'フェーズ', '種別', '総ヒープ(MB)', 'WAR/APP(MB)', 'JBoss EAP(MB)', '3rdParty(MB)', 'JDK(MB)', 'インスタンス数', '取得日時(UTC)') -FontName $FontName -RowHeight 24
         $r01++
@@ -777,7 +777,7 @@ function Export-HeapAnalysisExcelCom {
             $chartTopPt = $rowObj.Top
             Release-ComObjectSafe $rowObj
             Release-ComObjectSafe $rowsObj
-            if ($trendEnd -ge $trendStart) {
+            if ($Report.CanChartShallowTrend -and $trendEnd -ge $trendStart) {
                 $chObj1 = $null; $chartObjs1 = $null; $ch1 = $null; $ct1 = $null; $lg1 = $null; $sc1 = $null
                 $s1 = $null; $s2 = $null; $s3 = $null
                 try {

@@ -276,7 +276,7 @@ $b3 = Get-RowByName -Report $rep3 -ClassName 'byte[]'
 Test-Case 'byte[] は一過性 (残存率 0%, 単調増加率 50%)' { $null -ne $b3 -and $b3.UnreclaimedRatio -eq 0.0 -and $b3.MonotonicityRatio -eq 0.5 }
 $dto3 = Get-RowByName -Report $rep3 -ClassName 'com.example.orderapp.WarOrderDto'
 Test-Case 'WarOrderDto 残存率 = 200% (上限), 単調増加率 = 100%' { $null -ne $dto3 -and $dto3.UnreclaimedRatio -eq 2.0 -and $dto3.MonotonicityRatio -eq 1.0 }
-Test-Case '3時点では 2時点比較の注記を出さない' { $rep3.AnalysisNotes.Count -eq 0 }
+Test-Case '3時点では 2時点比較の注記を出さない' { @($rep3.AnalysisNotes | Where-Object { $_ -match '2時点比較モード' }).Count -eq 0 }
 
 Write-Section '=== 7. クラス行がないスナップショットを拒否 (コア API) ==='
 $hdrOnly = Join-Path $tmpRoot 'header_only.txt'
@@ -427,9 +427,9 @@ $xD1 = Join-Path $tmpRoot 'e2e_dir_single.xlsx'
 $resD1 = Invoke-Analyzer -Arguments @('-InputDir', $dDirOne, '-ExcelEngine', 'OpenXml', '-OutputPath', $xD1)
 Test-Case 'RJ-03 InputDir に有効なファイルが 1 件だけ (候補も 1 件): 従来どおり単一解析で終了コード 0' { $resD1.ExitCode -eq 0 -and (Test-Path -LiteralPath $xD1) }
 
-# RJ-05 (1): 4 ファイル・2 フェーズのスコアは 2 時点の加点 (+6) を使う (単調増加率による加点ではない)
+# RJ-05 (1): +6 の簡易加点は入力が厳密に 2 ファイルの場合のみ。4 ファイル・2 フェーズは加点なし。
 $dto4 = Get-RowByName -Report $rep4 -ClassName 'com.example.orderapp.WarOrderDto'
-Test-Case 'RJ-05 4 ファイル入力の WarOrderDto スコア = 2 ファイル入力と同じ (2時点の加点)' { $null -ne $dto4 -and $null -ne $dto -and $dto4.LeakScore -eq $dto.LeakScore -and $dto4.NetGrowthBytes -eq 5990000 }
+Test-Case 'RJ-05 4 ファイル入力は 2 ファイル専用の +6 加点なし（純増は同じ）' { $null -ne $dto4 -and $null -ne $dto -and $dto4.LeakScore -eq ($dto.LeakScore - 6) -and $dto4.NetGrowthBytes -eq 5990000 }
 
 # RJ-05 (2): COM 出力の値行列 (Excel 不要で検証できる部分)
 Import-Module (Join-Path $psModDir 'ExcelComReport.psm1') -Force

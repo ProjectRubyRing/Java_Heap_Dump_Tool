@@ -19,9 +19,14 @@ jobs:
           .\tests\LeakEvidence.Tests.ps1
           .\tests\GraphRetention.Tests.ps1
           .\tests\CaptureCommand.Tests.ps1
+          .\tests\HprofIntegrity.Tests.ps1
+          .\tests\MixedShallowSource.Tests.ps1
+          .\tests\Chronology.Tests.ps1
       - name: PowerShell 5.1 existing comparison suite
         shell: powershell
-        run: .\tests\TwoFileComparison.Tests.ps1
+        run: |
+          .\tests\TwoFileComparison.Tests.ps1
+          .\tests\HeapDumpTool.Tests.ps1 -ExcelEngine OpenXml
 
   powershell-core:
     runs-on: windows-latest
@@ -33,3 +38,16 @@ jobs:
           .\tests\LeakEvidence.Tests.ps1
           .\tests\GraphRetention.Tests.ps1
           .\tests\CaptureCommand.Tests.ps1
+          .\tests\HprofIntegrity.Tests.ps1
+          .\tests\MixedShallowSource.Tests.ps1
+          .\tests\Chronology.Tests.ps1
+
+  linux-capture-disk:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: Bash disk preflight and PowerShell remote command
+        shell: bash
+        run: |
+          bash tests/CaptureDiskGuard.Tests.sh
+          pwsh -NoProfile -File tests/CaptureCommand.Tests.ps1

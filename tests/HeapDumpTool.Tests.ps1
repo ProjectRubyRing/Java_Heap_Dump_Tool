@@ -88,10 +88,30 @@ $sampleDir = Join-Path $tmpRoot 'samples'
 $excelOut  = Join-Path $tmpRoot 'Test_HeapLeakReport.xlsx'
 & (Join-Path $repoRoot 'scripts\test\Generate-SampleData.ps1') `
     -OutputDir $sampleDir `
-    -SyntheticOnly `
-    -RunAnalysis `
-    -ExcelEngine $ExcelEngine `
-    -ReportOutputPath $excelOut
+    -SyntheticOnly
+# The generator created these six files from the same synthetic snapshots.
+# Record that provenance explicitly and use the HPROF header times for the paired histograms.
+$entries = @()
+foreach ($spec in @(@('01_before','Before'),@('02_during','During'),@('03_after','After'))) {
+    $hprof = Join-Path $sampleDir ($spec[0] + '.hprof')
+    $stream = [IO.File]::OpenRead($hprof)
+    try {
+        while (($next = $stream.ReadByte()) -gt 0) {}
+        if ($next -lt 0) { throw 'Synthetic HPROF header was incomplete.' }
+        [void]$stream.Seek(4, [IO.SeekOrigin]::Current)
+        $bytes = [byte[]]::new(8)
+        if ($stream.Read($bytes, 0, 8) -ne 8) { throw 'Synthetic HPROF timestamp was incomplete.' }
+    } finally { $stream.Dispose() }
+    if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($bytes) }
+    $stamp = [DateTimeOffset]::FromUnixTimeMilliseconds([BitConverter]::ToInt64($bytes, 0)).UtcDateTime.ToString('o')
+    foreach ($suffix in '.hprof','_histogram.txt') {
+        $entries += @{ path = ($spec[0] + $suffix); phase = $spec[1]; timestampUtc = $stamp; captureGroup = 'synthetic-one-jvm' }
+    }
+}
+$manifest = Join-Path $sampleDir 'paired-snapshots.json'
+@{ snapshots = $entries } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifest -Encoding UTF8
+& (Join-Path $repoRoot 'Analyze-HeapDumps.ps1') -ManifestPath $manifest -NoDialog `
+    -AppPackagePrefixes 'com.example.orderapp.' -ExcelEngine $ExcelEngine -OutputPath $excelOut -ExportJsonSummary
 
 Assert-True (Test-Path -LiteralPath $excelOut) 'Excel レポート (.xlsx) が生成された'
 $jsonSummary = [System.IO.Path]::ChangeExtension($excelOut, '.summary.json')

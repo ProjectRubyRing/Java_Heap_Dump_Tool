@@ -55,6 +55,49 @@ find_jboss_pid() {
 PID="$(find_jboss_pid)"
 echo "[INFO] Target JBoss EAP JVM PID: ${PID} | Phase: ${PHASE} | Mode: ${MODE}"
 
+# GC やダンプを開始する前に検査する。値が確認できなければ安全側で中止。
+check_heap_dump_space() {
+    local flags heap_bytes disk free_bytes required_bytes minimum_bytes
+    if [[ ! "$MIN_FREE_MB" =~ ^[1-9][0-9]{0,8}$ ]]; then
+        echo "[ERROR] MIN_FREE_MB は 1 ～ 999999999 の整数 (MiB) を指定してください。" >&2
+        return 3
+    fi
+    if ! flags="$(jcmd "$PID" VM.flags -all)" ||
+       ! heap_bytes="$(awk '
+           $2 == "MaxHeapSize" {
+               seen++
+               if (($3 == "=" || $3 == ":=") && $4 ~ /^[1-9][0-9]*$/ && length($4) <= 18) value=$4
+           }
+           END { if (seen != 1 || value == "") exit 1; print value }
+       ' <<< "$flags")"; then
+        echo "[ERROR] VM.flags -all から MaxHeapSize を確認できないためダンプを中止します。" >&2
+        return 3
+    fi
+
+    # gzip が完了するまで同じファイルシステムに raw と gzip が共存する。
+    # ヒープの 2 倍 + 256 MiB を目安にする (HPROF の各種オーバーヘッド・圧縮率は可変)。
+    minimum_bytes=$(( MIN_FREE_MB * 1048576 ))
+    required_bytes=$(( heap_bytes * 2 + 256 * 1048576 ))
+    if (( required_bytes < minimum_bytes )); then
+        required_bytes="$minimum_bytes"
+    fi
+    if ! disk="$(LC_ALL=C df -B1 --output=avail -- "$OUT_DIR")" ||
+       ! free_bytes="$(awk 'NR == 2 && NF == 1 && $1 ~ /^[0-9]+$/ && length($1) <= 18 {value=$1}
+                            END {if (NR != 2 || value == "") exit 1; print value}' <<< "$disk")"; then
+        echo "[ERROR] 空き容量を確認できないためダンプを中止します: $OUT_DIR" >&2
+        return 3
+    fi
+    echo "[INFO] $OUT_DIR 空き容量: $free_bytes bytes (必要量の目安: $required_bytes bytes)"
+    if (( 10#$free_bytes < required_bytes )); then
+        echo "[ERROR] 空き容量不足のため GC.heap_dump を中止します。" >&2
+        return 3
+    fi
+}
+
+if [[ "$MODE" == "hprof" || "$MODE" == "both" ]]; then
+    check_heap_dump_space || exit $?
+fi
+
 if [[ "${RUN_GC}" == "--gc" ]]; then
     echo "[INFO] Full GC (jcmd GC.run) を実行中..."
     jcmd "${PID}" GC.run
@@ -74,19 +117,9 @@ if [[ "${MODE}" == "histogram" || "${MODE}" == "both" ]]; then
 fi
 
 if [[ "${MODE}" == "hprof" || "${MODE}" == "both" ]]; then
-    FREE_MB="$(df -Pm "${OUT_DIR}" | tail -1 | awk '{print $4}')"
-    # 必要量は固定下限と対象 JVM の最大ヒープ (-Xmx = MaxHeapSize) の大きい方とする。
-    # 生 hprof は最大でヒープ実サイズ近くになるため、固定値だけのチェックでは不足し得る。
-    HEAP_BYTES="$(jcmd "${PID}" VM.flags -all 2>/dev/null | grep -o 'MaxHeapSize *:= *[0-9]*' | grep -o '[0-9]*$' || true)"
-    HEAP_MB=$(( ${HEAP_BYTES:-0} / 1048576 ))
-    REQUIRED_MB="${MIN_FREE_MB}"
-    if [[ "${HEAP_MB}" -gt "${REQUIRED_MB}" ]]; then
-        REQUIRED_MB="${HEAP_MB}"
-    fi
-    echo "[INFO] ${OUT_DIR} 空き容量: ${FREE_MB} MB (必要量: ${REQUIRED_MB} MB = max(下限 ${MIN_FREE_MB} MB, 最大ヒープ ${HEAP_MB} MB))"
-    if [[ "${FREE_MB}" -lt "${REQUIRED_MB}" ]]; then
-        echo "[ERROR] ディスク空き容量不足のため GC.heap_dump を中止します (${FREE_MB}MB < ${REQUIRED_MB}MB)。" >&2
-        exit 3
+    # GC・ヒストグラム取得を挟んだ場合はダンプ直前の状態も確認する。
+    if [[ "$MODE" == "both" || "$RUN_GC" == "--gc" ]]; then
+        check_heap_dump_space || exit $?
     fi
 
     HPROF_RAW="${OUT_DIR}/${BASE}.hprof"

@@ -371,6 +371,14 @@ for ($i = 0; $i -lt $inputs.Count; $i++) {
             throw (New-Object System.Exception(("HPROF の解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message), $_.Exception))
         }
         $snap = [JavaHeapDumpTool.HistogramParser]::FromHprofResult($hRes)
+        $snap.CaptureGroup = [string]$it.CaptureGroup
+        $snap.HasReliableTimestamp = $snap.TimestampUtc -gt [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+        if ($it.HasManifestTimestamp -and
+            [Math]::Abs(($snap.TimestampUtc - $it.TimestampUtc).TotalMinutes) -gt 5) {
+            $snap.CaptureGroup = ''
+            $snap.Warnings.Add('HPROF ヘッダー時刻とマニフェスト時刻が一致しないため、別ファイルの根拠との統合を行いません。')
+            Write-Warning ("HPROF ヘッダーとマニフェストの採取時刻に矛盾があります: {0}" -f $it.FileName)
+        }
         $snap.SequenceOrder = $i + 1
         $snapshotList.Add($snap)
         Write-Host ("     完了: {0:0.00}s | Objects={1:N0} | Heap={2:0.00} MB | Mode={3} | WARs=[{4}]" -f `
@@ -384,6 +392,8 @@ for ($i = 0; $i -lt $inputs.Count; $i++) {
         catch {
             throw (New-Object System.Exception(("ヒストグラムの解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message), $_.Exception))
         }
+        $snap.CaptureGroup = [string]$it.CaptureGroup
+        $snap.HasReliableTimestamp = [bool]$it.HasManifestTimestamp
         $snap.SequenceOrder = $i + 1
         $snapshotList.Add($snap)
         Write-Host ("     完了: {0:0.00}s | Classes={1:N0} | Instances={2:N0} | Heap={3:0.00} MB" -f `
@@ -473,17 +483,18 @@ if ($effectiveExportJsonSummary) {
         detectedWars       = @($report.DetectedWars)
         baselineTotalMB    = [Math]::Round($report.BaselineTotalBytes / 1MB, 2)
         finalTotalMB       = [Math]::Round($report.FinalTotalBytes / 1MB, 2)
-        netHeapGrowthMB    = [Math]::Round($report.NetTotalHeapGrowthBytes / 1MB, 2)
+        netHeapGrowthMB    = $(if ($report.HasComparableShallow) { [Math]::Round($report.NetTotalHeapGrowthBytes / 1MB, 2) } else { $null })
         unreclaimedRatio   = $(if ($report.HasTotalUnreclaimedRatio) { [Math]::Round($report.TotalUnreclaimedRatio * 100.0, 1) } else { $null })
         retentionEvidenceSnapshot = $(if ($null -ne $report.PrimaryHprof) {
             [PSCustomObject]@{ fileName = $report.PrimaryHprof.FileName; phase = $report.PrimaryHprof.Phase; mode = $report.PrimaryHprof.AnalysisModeUsed }
         } else { $null })
         findingsCount      = $report.Findings.Count
         topFindings        = @($report.Findings | Select-Object -First 10)
-        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, NetGrowthBytes, @{ Name = 'LatestRetainedBytes'; Expression = { if ($_.HasLatestRetained) { $_.LatestRetainedBytes } else { $null } } }, @{ Name = 'UnreclaimedRatio'; Expression = { if ($_.HasUnreclaimedRatio) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
+        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, @{ Name = 'NetGrowthBytes'; Expression = { if ($report.HasComparableShallow) { $_.NetGrowthBytes } else { $null } } }, @{ Name = 'LatestRetainedBytes'; Expression = { if ($_.HasLatestRetained) { $_.LatestRetainedBytes } else { $null } } }, @{ Name = 'UnreclaimedRatio'; Expression = { if ($_.HasUnreclaimedRatio) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
         comparisonMode     = $report.ComparisonMode
         hasDuringPhase     = $report.HasDuringPhase
         hasTrendMetrics    = $report.HasTrendMetrics
+        hasComparableShallow = $report.HasComparableShallow
         beforeSnapshot     = $(if ($report.Snapshots.Count -gt 0) { $bs = $report.Snapshots[$report.BeforeSnapshotIndex]; [PSCustomObject]@{ fileName = $bs.FileName; phase = $bs.Phase; sourceType = $bs.SourceType } } else { $null })
         afterSnapshot      = $(if ($report.Snapshots.Count -gt 0) { $as = $report.Snapshots[$report.AfterSnapshotIndex]; [PSCustomObject]@{ fileName = $as.FileName; phase = $as.Phase; sourceType = $as.SourceType } } else { $null })
         analysisNotes      = @($report.AnalysisNotes)
@@ -503,6 +514,7 @@ $vColor = switch ($report.OverallVerdict) {
 Write-Host (" 総合判定        : {0}" -f $report.OverallVerdictJa) -ForegroundColor $vColor
 $modeJa = switch ($report.ComparisonMode) {
     'BEFORE_AFTER' { '2時点比較 (Before → After)' }
+    'REFERENCE_ONLY' { '参考表示 (同種の前後データなし)' }
     'TIME_SERIES'  { '時系列比較 (Before → During → After)' }
     default        { '単一スナップショット解析' }
 }
@@ -511,7 +523,11 @@ if ($report.Snapshots.Count -ge 2) {
     Write-Host (" Before          : {0}" -f $report.Snapshots[$report.BeforeSnapshotIndex].FileName)
     Write-Host (" After           : {0}" -f $report.Snapshots[$report.AfterSnapshotIndex].FileName)
 }
-Write-Host (" 総ヒープ推移    : {0:0.00} MB -> {1:0.00} MB (純増 {2:+0.00;-0.00;0.00} MB)" -f ($report.BaselineTotalBytes / 1MB), ($report.FinalTotalBytes / 1MB), ($report.NetTotalHeapGrowthBytes / 1MB))
+if ($report.HasComparableShallow) {
+    Write-Host (" 総ヒープ推移    : {0:0.00} MB -> {1:0.00} MB (純増 {2:+0.00;-0.00;0.00} MB)" -f ($report.BaselineTotalBytes / 1MB), ($report.FinalTotalBytes / 1MB), ($report.NetTotalHeapGrowthBytes / 1MB))
+} else {
+    Write-Host ' 総ヒープ純増    : N/A (比較可能な前後データなし)'
+}
 if ($report.HasTotalUnreclaimedRatio) {
     Write-Host (" 試験後 残存率   : {0:0.0}%" -f ($report.TotalUnreclaimedRatio * 100.0))
 }

@@ -92,14 +92,16 @@ fi
 case "$2" in
     GC.run) [ "$MODE" != fail-gc ] || exit 7 ;;
     GC.class_histogram) printf '%s\n' 'num #instances #bytes class name' '1: 1 16 example.Test' 'Total 1 16' ;;
-    VM.flags) printf '%s\n' '   size_t MaxHeapSize = 5725224960 {product} {command line}' ;;
+    VM.flags)
+        printf '%s\n' '   size_t MaxHeapSize = 5725224960 {product} {command line}'
+        if [ "$MODE" = duplicate ]; then printf '%s\n' 'size_t MaxHeapSize := 10'; fi ;;
     GC.heap_dump) printf 'stub dump' > "$3" ;;
     *) exit 98 ;;
 esac
 '@
             df = @'
 #!/bin/sh
-printf 'Filesystem 1048576-blocks Used Available Capacity Mounted on\n/tmp 10000 1 %s 1%% /tmp\n' "$DISK_FREE"
+printf 'Avail\n%s\n' "$DISK_FREE"
 '@
             sleep = "#!/bin/sh`nexit 0"
             aws = @'
@@ -131,13 +133,21 @@ printf '<%s>\n' "$@" >> "$TRACE_FILE"
             Assert-True ($LASTEXITCODE -eq 0 -and $result -contains '__CAPTURE_EXIT__=0') 'actual POSIX histogram command succeeds'
             Assert-True ((Get-Content -LiteralPath $env:TRACE_FILE -Raw).Contains('<123><GC.class_histogram><-all>')) 'JVM PID and -all survive transport'
 
-            $env:DISK_FREE = '5000'
+            $env:DISK_FREE = '6000000000'
             $result = @(& /bin/sh -c $commands[2] 2>&1)
             $diskError = $LASTEXITCODE
-            Assert-True ($diskError -eq 3 -and $result -contains '__CAPTURE_EXIT__=3') 'MaxHeapSize with = raises required disk space before dump'
+            Assert-True ($diskError -eq 3 -and $result -contains '__CAPTURE_EXIT__=3') 'available space for raw alone is rejected before dump'
             Assert-True ((Get-Content -LiteralPath $env:TRACE_FILE -Raw) -notmatch 'GC\.heap_dump') 'no dump when disk space is insufficient'
 
-            $env:DISK_FREE = '10000'
+            $env:DISK_FREE = 'unknown'
+            $result = @(& /bin/sh -c $commands[2] 2>&1)
+            Assert-True ($LASTEXITCODE -eq 3 -and $result -contains '__CAPTURE_EXIT__=3') 'untrustworthy df is rejected'
+            $env:DISK_FREE = '12000000000'
+            $env:MODE = 'duplicate'
+            $result = @(& /bin/sh -c $commands[2] 2>&1)
+            Assert-True ($LASTEXITCODE -eq 3 -and $result -contains '__CAPTURE_EXIT__=3') 'duplicate MaxHeapSize is rejected'
+            Assert-True ((Get-Content -LiteralPath $env:TRACE_FILE -Raw) -notmatch 'GC\.heap_dump') 'invalid disk and flag output prevented actual dump'
+            $env:MODE = 'success'
             $result = @(& /bin/sh -c $commands[2] 2>&1)
             Assert-True ($LASTEXITCODE -eq 0 -and $result -contains '__CAPTURE_EXIT__=0') 'actual POSIX heap dump and S3 upload succeed under stubs'
             Assert-True ((Get-Content -LiteralPath $env:TRACE_FILE -Raw).Contains("<s3://test-bucket/result's 日本語/")) 'S3 key apostrophe, whitespace and UTF-8 survive as one argument'
