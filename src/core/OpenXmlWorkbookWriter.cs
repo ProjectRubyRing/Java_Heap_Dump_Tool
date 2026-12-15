@@ -177,15 +177,34 @@ namespace JavaHeapDumpTool
         private static string CleanXmlString(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            if (s.Length > 32000) s = s.Substring(0, 32000) + "...";
             StringBuilder sb = new StringBuilder(s.Length);
             for (int i = 0; i < s.Length; i++)
             {
                 char ch = s[i];
                 if (ch == 0x9 || ch == 0xA || ch == 0xD || (ch >= 0x20 && ch <= 0xD7FF) || (ch >= 0xE000 && ch <= 0xFFFD))
+                {
                     sb.Append(ch);
+                }
+                else if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < s.Length && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF)
+                {
+                    // Valid surrogate pair (supplementary-plane character, e.g. rare kanji or
+                    // emoji in file/environment names): keep both halves. Judging each char
+                    // independently would silently delete such characters from the report.
+                    sb.Append(ch);
+                    sb.Append(s[i + 1]);
+                    i++;
+                }
+                // Lone surrogates and other XML-1.0-invalid characters are dropped.
             }
-            return sb.ToString();
+            string cleaned = sb.ToString();
+            if (cleaned.Length > 32000)
+            {
+                int cut = 32000;
+                // Do not split a surrogate pair at the truncation boundary.
+                if (cleaned[cut - 1] >= 0xD800 && cleaned[cut - 1] <= 0xDBFF) cut--;
+                cleaned = cleaned.Substring(0, cut) + "...";
+            }
+            return cleaned;
         }
 
         public void Save(string outputPath)

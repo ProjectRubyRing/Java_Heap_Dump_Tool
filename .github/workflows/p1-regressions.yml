@@ -1,0 +1,35 @@
+name: Heap analysis regression tests
+
+on:
+  pull_request:
+  push:
+    branches: [main]
+
+permissions:
+  contents: read
+
+jobs:
+  windows-powershell:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PowerShell 5.1 leak and capture regressions
+        shell: powershell
+        run: |
+          .\tests\LeakEvidence.Tests.ps1
+          .\tests\GraphRetention.Tests.ps1
+          .\tests\CaptureCommand.Tests.ps1
+      - name: PowerShell 5.1 existing comparison suite
+        shell: powershell
+        run: .\tests\TwoFileComparison.Tests.ps1
+
+  powershell-core:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - name: PowerShell 7 leak and capture regressions
+        shell: pwsh
+        run: |
+          .\tests\LeakEvidence.Tests.ps1
+          .\tests\GraphRetention.Tests.ps1
+          .\tests\CaptureCommand.Tests.ps1

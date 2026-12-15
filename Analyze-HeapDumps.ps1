@@ -227,7 +227,14 @@ try {
         if (Test-Path -LiteralPath $defaultCfg) { $resolvedConfigPath = $defaultCfg }
     }
     $cfg = $null
-    if (-not [string]::IsNullOrEmpty($resolvedConfigPath) -and (Test-Path -LiteralPath $resolvedConfigPath)) {
+    if (-not [string]::IsNullOrEmpty($resolvedConfigPath)) {
+        if (-not (Test-Path -LiteralPath $resolvedConfigPath)) {
+            # この時点で $resolvedConfigPath が空でないのは「明示指定された」場合のみ
+            # (既定パスは存在する場合にだけ上で代入される)。存在しない明示パスを
+            # 黙って無視すると、パスのタイポに気づけないままデフォルト設定の
+            # レポートが出てしまうため、明示的にエラーにする。
+            throw "指定された設定ファイルが見つかりません: $resolvedConfigPath"
+        }
         $cfg = Get-Content -LiteralPath $resolvedConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
     }
 
@@ -468,9 +475,12 @@ if ($effectiveExportJsonSummary) {
         finalTotalMB       = [Math]::Round($report.FinalTotalBytes / 1MB, 2)
         netHeapGrowthMB    = [Math]::Round($report.NetTotalHeapGrowthBytes / 1MB, 2)
         unreclaimedRatio   = $(if ($report.HasDuringPhase) { [Math]::Round($report.TotalUnreclaimedRatio * 100.0, 1) } else { $null })
+        retentionEvidenceSnapshot = $(if ($null -ne $report.PrimaryHprof) {
+            [PSCustomObject]@{ fileName = $report.PrimaryHprof.FileName; phase = $report.PrimaryHprof.Phase; mode = $report.PrimaryHprof.AnalysisModeUsed }
+        } else { $null })
         findingsCount      = $report.Findings.Count
         topFindings        = @($report.Findings | Select-Object -First 10)
-        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, NetGrowthBytes, LatestRetainedBytes, @{ Name = 'UnreclaimedRatio'; Expression = { if ($report.HasDuringPhase) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
+        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, NetGrowthBytes, @{ Name = 'LatestRetainedBytes'; Expression = { if ($_.HasLatestRetained) { $_.LatestRetainedBytes } else { $null } } }, @{ Name = 'UnreclaimedRatio'; Expression = { if ($report.HasDuringPhase) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
         comparisonMode     = $report.ComparisonMode
         hasDuringPhase     = $report.HasDuringPhase
         hasTrendMetrics    = $report.HasTrendMetrics

@@ -15,16 +15,17 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
    - Windows 11 標準の `.NET Framework 4.x` (`Add-Type`) でコアエンジンを JIT コンパイル＋SHA-256 キャッシュ。
    - **ページ分割配列 (`PagedIntArray` / `PagedLongArray`)** により .NET Framework の単一配列 2GB 制限を回避。
    - ヒープ規模に応じた自動最適化モード:
-     - `Full-Graph`: 全オブジェクトを対象に **非再帰 Lengauer-Tarjan Dominator Tree** を構築し、Eclipse MAT 準拠の厳密な **Retained Size** と **GC Root 最短経路 (Java フィールド名付き)** を算出。
-     - `Pruned-Leaf-Graph` (自動切替): 2GB〜4GB 超の大規模 HPROF で葉のプリミティブ配列を親へ集約し、メモリ使用量を大幅削減しつつ Dominator / GC Root 解析を維持。
+     - `Full-Graph`: 全オブジェクトを対象に **非再帰 Lengauer-Tarjan Dominator Tree** を構築し、強参照グラフに基づいて **Retained Size** と **GC Root 最短経路 (Java フィールド名付き)** を算出。弱・ソフト・ファントム参照の `Reference.referent` は強参照経路に含めません。
+     - `Pruned-Leaf-Graph` (自動切替): 2GB〜4GB 超の大規模 HPROF で単一の親だけが強く参照する葉のプリミティブ配列を集約。共有配列は特定の親へ配賦せず、警告を表示します。このモードの保持量は下限推計です。
      - `Streaming`: 超大規模ヒープ向けにクラス集計・WAR 帰属・Static 保持・肥大化コレクション・ThreadLocal 診断を省メモリ実行。
    - `.hprof.gz` / `.txt.gz` を一時展開せずに透過デコード。
 
 2. **試験前・中・後の時系列比較＆リークスコア判定 (0〜100 点)**
    - HPROF 複数時点、ヒストグラム複数時点、または **ヒストグラム多点＋HPROF 数点のハイブリッド入力** に対応。
    - **試験前 (Before)・試験後 (After) の 2 ファイルだけ** でも「2時点比較モード」で分析できます（[後述](#2ファイル-before--after-だけで分析する)）。
-   - **試験後残存率 (`Unreclaimed Ratio = (After - Before) / (During Peak - Before)`)** と **単調増加率** により、一過性の負荷スパイクと真のメモリリークを高精度に分離。
-   - HPROF から得た WAR 帰属・Retained Size・GC Root 経路をヒストグラム時系列テーブルへ自動統合。
+   - **試験後残存率 (`Unreclaimed Ratio = (After - Before) / (During Peak - Before)`、算出値は 0.0〜2.0 にクランプ)** と **単調増加率** により、一過性の負荷スパイクと真のメモリリークを高精度に分離。During Peak が Before 以下で分母が成立しない場合や、対象クラスに During データがない場合は算出不能として **N/A** 表示になります（擬似的な 100% は出しません）。
+   - 時系列の **試験後所見・Retained Size・GC Root 経路には After の HPROF** を使用します。Before / During しかない場合は履歴として監査表に残し、試験後の保持量は Excel で `N/A`、JSON で `null` になります。保持量の差分には比較可能な Before と After のグラフが必要です。
+   - ヒストグラムの Total 行の欠落・合計不一致・不正なクラス行を検出すると解析を中止します。入力を再取得してから比較してください。欠けた行を「インスタンス 0」として採点しません。
 
 3. **JBoss EAP 8.1.9 / WAR 特化診断**
    - `org.jboss.modules.ModuleClassLoader` (`module.name = deployment.<app>.war`) から **デプロイ済み WAR とそのクラスを自動判別**。
@@ -99,6 +100,9 @@ powershell -ExecutionPolicy Bypass -File .\tests\HeapDumpTool.Tests.ps1
 powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   # 2ファイル (Before / After) 比較モード
 powershell -ExecutionPolicy Bypass -File .\tests\ZipInputDiscovery.Tests.ps1   # ZIP 自動認識・選択ダイアログ
 powershell -ExecutionPolicy Bypass -File .\tests\LauncherDialog.Tests.ps1      # .bat 起動・GUI 実行設定ダイアログ
+powershell -ExecutionPolicy Bypass -File .\tests\LeakEvidence.Tests.ps1        # フェーズが異なるHPROF・不完全な入力を誤判定しない
+powershell -ExecutionPolicy Bypass -File .\tests\GraphRetention.Tests.ps1      # 強参照と共有配列の保持量を確認
+powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      # ECS取得コマンドの構築と失敗処理をAWS接続なしで確認
 ```
 
 ### 2. GUI ダイアログから起動して分析する（ダブルクリックで実行）
@@ -240,6 +244,26 @@ powershell -ExecutionPolicy Bypass -File .\tests\LauncherDialog.Tests.ps1      #
 | `-InputDir` / `-ManifestPath` で候補ファイルが 2 件以上あるのに有効な入力が 1 件 | 単一スナップショット解析（終了コード 0） | エラーで停止（`-BeforeFiles` / `-AfterFiles` 指定時と同じ）。ダンプ以外の `.txt`（メモ等）を同じフォルダに置いている場合も候補に数えるため、移動するか `-BeforeFiles` / `-AfterFiles` で指定してください |
 | 入力 1 件（単一スナップショット解析） | 残存率・During Peak 等も数値で出力 | Excel は N/A、JSON の `unreclaimedRatio` / `topSuspects[].UnreclaimedRatio` は `null` |
 | `09_分析ガイド・凡例` シート | — | 「2時点比較モード」の行を 1 行追加したため、それ以降の行が 1 行ずつ下にずれます（行番号で参照している場合は注意） |
+
+---
+
+### リークスコア (0〜100) の算出方法
+
+リークスコアは `LeakAnalyzer.ComputeLeakScore`（`src/core/HistogramParser.cs`）が以下の配点の合計として算出し、0〜100 にクランプします。リスクレベルの閾値は `config` の `scoring` で変更できます（`criticalThreshold` 既定 75 / `highThreshold` 既定 55 / `mediumThreshold` 既定 35、スコア 15 以上が LOW、未満は INFO）。
+
+**複数スナップショット時**（クラスごとに加点）
+
+| # | 観点 | 配点 |
+|---|---|---|
+| 1 | 純増の大きさ (Before→After) | 最大 32 点: 純増 ≥100MB または最終ヒープの 15% 以上で 32 点、≥30MB/8% で 26 点、≥10MB/3% で 20 点、≥2MB/1% で 14 点、≥0.5MB または純増インスタンス ≥1,000 で 8 点、WAR/APP クラスで純増インスタンス ≥50 の場合 5 点 |
+| 2 | 試験後残存パターン | 最大 26 点: During がある場合は残存率 ≥0.90 で 26 点、≥0.70（`highUnreclaimedRatioThreshold`）で 20 点、≥0.45 で 11 点、<0.20 は一過性負荷とみなして **−22 点**。During がない場合は増加率で代替し、新規クラス（≥1MB または After ≥500 インスタンス）で 20 点、増加率 ≥200% で 22 点、≥50% で 15 点、≥15% で 8 点 |
+| 3 | 単調増加 | 最大 14 点: 3 時点以上では単調増加率 ≥0.99 で 14 点、≥0.66 で 9 点、≥0.50 で 4 点。2 時点比較では増加していれば一律 +6 点 |
+| 4 | HPROF Retained Size と保持パターン | Retained 占有率 ≥25% で 18 点、≥10% で 13 点、≥4% で 8 点、≥1% で 4 点。インスタンス数が増えていないのに Retained Delta が 1MB（`minGrowthBytesForAlert`）を超える場合は +12 点（コンテナ肥大化。Before/After 両方の HPROF がある場合のみ）。Static 保持元 +8 点（純増あり又は Retained 占有 ≥3% 時）、ThreadLocal 値 +10 点（純増あり又は WAR/APP 時）、肥大化コレクション保持元 +6 点（Retained 占有 ≥3% 時） |
+| 5 | WAR/APP ボーナス | 最大 10 点: WAR/APP クラスで純増 > 0 または Retained 占有率 ≥2% の場合 +10 点 |
+
+純増が 0 以下のクラスは原則として加点されません（例外: WAR/APP かつ Retained 占有率 ≥25% の場合は +20 点）。
+
+**単一スナップショット時** は時系列が使えないため、Shallow / Retained 占有率の大きい方で 55 点満点（≥30% で 55 点、≥15% で 42 点、≥5% で 30 点、≥1% で 18 点、≥0.2% で 8 点）とし、Static 保持 +15 点、ThreadLocal +18 点、コレクション保持元 +12 点、WAR/APP かつ占有率 ≥0.5% で +15 点を加えます。
 
 ---
 

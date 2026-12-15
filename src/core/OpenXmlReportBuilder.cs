@@ -56,7 +56,11 @@ namespace JavaHeapDumpTool
         {
             if (verdict == "CRITICAL") return XlsxCellStyle.KpiValueCritical;
             if (verdict == "HIGH") return XlsxCellStyle.KpiValueHigh;
-            return XlsxCellStyle.KpiValueLow;
+            if (verdict == "LOW") return XlsxCellStyle.KpiValueLow;
+            // MEDIUM (and INFO/unknown): neutral KPI style, matching the COM engine.
+            // Previously every non-CRITICAL/HIGH verdict fell through to KpiValueLow
+            // (the low-risk color), so a MEDIUM verdict was displayed as low risk.
+            return XlsxCellStyle.KpiValue;
         }
 
         private static void WriteBanner(XlsxSheet ws, string title, string subtitle, int spanCols)
@@ -249,12 +253,13 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 3, s.LeakScore, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                 ws.SetCell(row, 4, s.RiskLevel, RiskStyle(s.RiskLevel));
                 ws.SetCell(row, 5, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
-                ws.SetCell(row, 6, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                if (s.HasLatestRetained) ws.SetCell(row, 6, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                else SetNaCell(ws, row, 6, z);
                 ws.SetCell(row, 7, ToMb(s.BeforeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 if (r.HasDuringPhase) ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 else SetNaCell(ws, row, 8, z);
                 ws.SetCell(row, 9, ToMb(s.AfterBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                if (r.HasDuringPhase) ws.SetCell(row, 10, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (r.HasDuringPhase && s.HasUnreclaimedRatio) ws.SetCell(row, 10, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, 10, z);
                 row++;
             }
@@ -288,8 +293,10 @@ namespace JavaHeapDumpTool
 
                 if (topEnd >= topStart)
                 {
+                    bool hasRetainedSeries = false;
+                    for (int i = 0; i < topCount; i++) hasRetainedSeries |= r.LeakSuspects[i].HasLatestRetained;
                     XlsxChartSpec c2 = new XlsxChartSpec();
-                    c2.Title = "リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)";
+                    c2.Title = hasRetainedSeries ? "リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)" : "リーク容疑クラス TOP10: 純増(MB)";
                     c2.ChartType = "bar";
                     c2.FromCol = 5; c2.FromRow = chartRowStart;
                     c2.ToCol = 10; c2.ToRow = chartRowStart + 16;
@@ -297,9 +304,12 @@ namespace JavaHeapDumpTool
                     c2.SeriesNames.Add("純増(MB)");
                     c2.SeriesValueFormulas.Add(string.Format("{0}$E${1}:$E${2}", sheetRef, topStart, topEnd));
                     c2.SeriesColorsHex.Add("C00000");
-                    c2.SeriesNames.Add("Retained(MB)");
-                    c2.SeriesValueFormulas.Add(string.Format("{0}$F${1}:$F${2}", sheetRef, topStart, topEnd));
-                    c2.SeriesColorsHex.Add("2E75B6");
+                    if (hasRetainedSeries)
+                    {
+                        c2.SeriesNames.Add("Retained(MB)");
+                        c2.SeriesValueFormulas.Add(string.Format("{0}$F${1}:$F${2}", sheetRef, topStart, topEnd));
+                        c2.SeriesColorsHex.Add("2E75B6");
+                    }
                     ws.Charts.Add(c2);
                 }
             }
@@ -350,12 +360,20 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 11, s.NetGrowthInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                 ws.SetCell(row, 12, s.IsNewClass ? (object)"NEW" : (object)(s.GrowthPercent / 100.0),
                     s.IsNewClass ? XlsxCellStyle.BadgeHigh : (z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent));
-                if (r.HasDuringPhase) ws.SetCell(row, 13, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (r.HasDuringPhase && s.HasUnreclaimedRatio) ws.SetCell(row, 13, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, 13, z);
                 if (r.HasTrendMetrics) ws.SetCell(row, 14, s.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, 14, z);
-                ws.SetCell(row, 15, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 16, s.LatestRetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (s.HasLatestRetained)
+                {
+                    ws.SetCell(row, 15, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    ws.SetCell(row, 16, s.LatestRetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                }
+                else
+                {
+                    SetNaCell(ws, row, 15, z);
+                    SetNaCell(ws, row, 16, z);
+                }
                 ws.SetCell(row, 17, string.IsNullOrEmpty(s.SuspectedHolder) ? "-" : s.SuspectedHolder, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
 
                 string detail = string.IsNullOrEmpty(s.ShortestPathToGcRoot)
@@ -442,7 +460,7 @@ namespace JavaHeapDumpTool
                     SetNaCell(ws, row, c++, z);
                 }
                 ws.SetCell(row, c++, ToMb(t.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
-                if (r.HasDuringPhase) ws.SetCell(row, c++, t.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                if (r.HasDuringPhase && t.HasUnreclaimedRatio) ws.SetCell(row, c++, t.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, c++, z);
                 if (r.HasTrendMetrics) ws.SetCell(row, c++, t.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, c++, z);

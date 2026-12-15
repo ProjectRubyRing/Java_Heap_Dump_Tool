@@ -278,13 +278,18 @@ $dto3 = Get-RowByName -Report $rep3 -ClassName 'com.example.orderapp.WarOrderDto
 Test-Case 'WarOrderDto 残存率 = 200% (上限), 単調増加率 = 100%' { $null -ne $dto3 -and $dto3.UnreclaimedRatio -eq 2.0 -and $dto3.MonotonicityRatio -eq 1.0 }
 Test-Case '3時点では 2時点比較の注記を出さない' { $rep3.AnalysisNotes.Count -eq 0 }
 
-Write-Section '=== 7. 空スナップショットでも例外・0除算なし (コア API) ==='
+Write-Section '=== 7. クラス行がないスナップショットを拒否 (コア API) ==='
 $hdrOnly = Join-Path $tmpRoot 'header_only.txt'
 New-HistogramFile -Path $hdrOnly -Rows @()
 $lstE = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
 $e1 = [JavaHeapDumpTool.HistogramParser]::ParseFile($hdrOnly, 'Before', 'e1', $null, $aOpts); $e1.SequenceOrder = 1; $lstE.Add($e1)
 $e2 = [JavaHeapDumpTool.HistogramParser]::ParseFile($hdrOnly, 'After', 'e2', $null, $aOpts); $e2.SequenceOrder = 2; $lstE.Add($e2)
-Test-Case '両方空でも AnalyzeSnapshots が例外を出さない' { $r = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($lstE, (New-Object JavaHeapDumpTool.ScoringOptions)); $null -ne $r -and $r.NetTotalHeapGrowthBytes -eq 0 -and -not [double]::IsNaN($r.TotalUnreclaimedRatio) }
+Test-Case '両方にクラス行がなければ判定を中止する' {
+    $message = ''
+    try { $null = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($lstE, (New-Object JavaHeapDumpTool.ScoringOptions)) }
+    catch { $message = $_.Exception.Message }
+    $message -match 'header_only\.txt' -and $message -match 'クラス行'
+}
 
 Write-Section '=== 8. Analyze-HeapDumps.ps1 E2E (OpenXml + JSON) ==='
 $x2 = Join-Path $tmpRoot 'e2e_two.xlsx'
