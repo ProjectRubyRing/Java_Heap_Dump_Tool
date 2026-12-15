@@ -148,6 +148,11 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 #### パターン C: 設定ファイル / マニフェスト JSON 利用
 
+採取時刻を照合できる場合、Before が After より新しいか同時刻の入力は停止し、範囲外の During はピーク集計から除外します。マニフェストの並び順と採取時刻が異なる場合は、明示されたフェーズと採取時刻で比較します。HPROF はヘッダーの採取時刻、ヒストグラムはマニフェストの `timestampUtc` を使用します。ファイル名や更新日時は推定用であり、確定時刻ではありません。
+
+メタ情報がなくても、Before / After を指定すれば同種ファイル同士を比較できます。ヒストグラムに別ファイルの HPROF の構造診断を追加するときだけ、同じタスク・JVM・試験で採取したことを確認し、両エントリーに同じ任意の `captureGroup`（文字列）と採取UTCを指定してください。同じフェーズで採取時刻が5分以内のものに限ります。未照合の HPROF はヒストグラムの Retained Size・GC Root の根拠に使用しません。
+
+
 `config\analysis-config.sample.json` をコピーしてプロジェクト固有パッケージ等を編集し、`-ConfigPath` で指定できます。
 
 ```powershell
@@ -224,18 +229,18 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 | 試験後残存率・During Peak・Before→During / During→After 差分・単調増加率 | **N/A**（試験中を含む 3 時点以上が必要なため。0 除算や擬似的な 100% は出しません） |
 
 - Excel の `01_エグゼクティブサマリー` 6 行目に「分析モード注記」を表示し、`02` / `03` シートの該当列は `N/A` になります。
-- JSON サマリー (`-ExportJsonSummary`) には `comparisonMode` (`BEFORE_AFTER` / `TIME_SERIES` / `SINGLE`)、`hasDuringPhase`、`hasTrendMetrics`、`beforeSnapshot` / `afterSnapshot`（ファイル名・フェーズ・種別）、`analysisNotes` を追加しています。2時点比較では `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は `null` です。
+- JSON サマリー (`-ExportJsonSummary`) には `comparisonMode` (`BEFORE_AFTER` / `TIME_SERIES` / `SINGLE` / `REFERENCE_ONLY`)、`hasDuringPhase`、`hasTrendMetrics`、`beforeSnapshot` / `afterSnapshot`（ファイル名・フェーズ・種別）、`analysisNotes` を追加しています。2時点比較では `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は `null` です。
 - Before / After をそれぞれ HPROF とヒストグラムの両方で取得した場合 (4 ファイル・2 フェーズ) も、During がないため 2時点比較モードになります（従来は After 側のファイルを During と誤って扱い、残存率を算出していました）。
-- 一過性の負荷とリークを確実に分離したい場合は、試験中のヒストグラム (`-DuringFiles`) を 1 点以上追加してください。**During を含む 3 時点以上** の入力の分析結果は従来と同じです（During を含まない 3 件以上の入力は、下記「従来版からの挙動変更」のとおり 2時点比較になります）。
-- Before と After で入力種別が異なる場合（例: Before がヒストグラム、After が HPROF）は、測定モデル差（ヒストグラムは JVM が報告する実サイズ、HPROF の Shallow Size は推定モデルによる値）を含む旨の注記が `analysisNotes` に出ます。純増・増加率にはこのモデル差が含まれます。
+- 一過性の負荷とリークを確実に分離したい場合は、試験中のヒストグラム (`-DuringFiles`) を 1 点以上追加してください。同じ測定方式で、Before と After の間にある During だけをピーク・残存率の計算に使います。
+- 両フェーズにヒストグラムがそろう場合は実測値を優先し、そろわず両フェーズに HPROF がある場合は推定値同士を比較します。異種の前後ファイルしかない場合は `REFERENCE_ONLY` とし、測定モデルの違いを純増と誤認しないよう、純増・増加率・残存率は Excel で `N/A`、JSON で対応する項目は `null` になります。同種の前後比較にマニフェストは必須ではありません。
 - 時系列入力でも、During のピーク合計が Before 以下で分母が成立しない場合は、全体の試験後残存率は **N/A** になります（0.0% とは表示しません）。
 
-**比較できない入力はエラーで停止します**（従来は単一スナップショット解析に黙って切り替わっていました）
+**破損や矛盾が明らかな入力はエラーで停止します**（従来は単一スナップショット解析に黙って切り替わっていました）
 
 - 同じファイルを 2 回以上指定した場合（`-BeforeFiles` と `-AfterFiles`、マニフェストの Before と After、マニフェストと `-AfterFiles` などの組み合わせ。`..` を含む表記や大文字小文字だけの違いも同じファイルとして扱います）。`-InputDir` に別の有効なファイルがあっても止まります。なお、明示指定したファイルが `-InputDir` にも含まれているだけの場合は 1 件として扱い、エラーにしません
 - 指定したファイル（`-BeforeFiles` / `-DuringFiles` / `-AfterFiles`、`-ManifestPath` の各エントリ、`-InputDir` 内の `.hprof` / `.hprof.gz` / `.txt` / `.txt.gz` / `.histo` ファイル）が 2 件以上あるのに、空・未対応形式・ヒストグラムヘッダなしでスキップされ、有効な入力が 1 件になった場合
 - Before / After のヒストグラムにクラス行が 1 件もない場合（3 時点以上の入力でも同じ）
-- HPROF が空・破損している場合（ファイル名付きのエラーを表示）
+- HPROF が空・破損している場合（ファイル名付きのエラーを表示）。分割 HPROF は末尾の終了レコード（`0x2C`）、gzip は展開時に末尾の CRC・サイズも検査します。HotSpot の `jcmd -gz` 形式を環境が展開できない場合は、信頼できる gzip ツールで全メンバーを検証・展開してから `.hprof` を渡してください。
 
 **従来版 (main 6b383af) からの挙動変更**
 
@@ -272,6 +277,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 ## AWS ECS Exec でのダンプ取得フロー (性能試験 前・中・後)
 
 同梱の `scripts\ecs\Capture-EcsHeapDump.ps1` を使うと、JBoss EAP 8.1.9 の JVM PID 自動検出・ディスク空き容量チェック・`gzip -1` 圧縮・S3 経由回収を定型化できます。
+
+ダンプの必要空き容量は、指定した最低容量と `2 × MaxHeapSize + 256 MiB` の大きいほうを目安にします（gzip 完了までは未圧縮ファイルと圧縮ファイルが同居するため）。`VM.flags -all` や `df` から値を確認できない場合はダンプを開始しません。この計算は目安であり、HPROF のサイズや取得中の空き容量を保証するものではありません。
 
 ```powershell
 # 1) 試験前 (ベースライン): ヒストグラム + HPROF 取得

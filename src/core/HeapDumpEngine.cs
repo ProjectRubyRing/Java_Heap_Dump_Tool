@@ -478,6 +478,123 @@ namespace JavaHeapDumpTool
     // Fast Buffered Big-Endian HPROF Reader
     // =========================================================================
 
+
+    // Validate the final trailer independently: some GZipStream runtimes
+    // return EOF when the decompressed payload is complete but the trailer is missing.
+    internal sealed class HprofGzipVerifier
+    {
+        private static readonly uint[] CrcTable = MakeCrcTable();
+        private readonly uint _size;
+        private readonly uint _expectedCrc;
+        private readonly byte[] _tail;
+        private int _tailPosition;
+        private long _bytes;
+        private uint _crc = 0xffffffffU;
+
+        private static uint[] MakeCrcTable()
+        {
+            uint[] table = new uint[256];
+            for (int i = 0; i < table.Length; i++)
+            {
+                uint c = (uint)i;
+                for (int bit = 0; bit < 8; bit++)
+                    c = (c >> 1) ^ ((c & 1) != 0 ? 0xedb88320U : 0);
+                table[i] = c;
+            }
+            return table;
+        }
+
+        internal HprofGzipVerifier(FileStream stream)
+        {
+            using (BinaryReader reader = new BinaryReader(stream, Encoding.ASCII, true))
+            {
+                if (stream.Length < 20) throw new InvalidDataException("Incomplete HPROF gzip header/trailer.");
+                stream.Seek(-8, SeekOrigin.End);
+                _expectedCrc = reader.ReadUInt32();
+                _size = reader.ReadUInt32();
+                stream.Position = 0;
+                byte[] header = reader.ReadBytes(10);
+                int flags = header[3];
+                if (header[0] != 0x1f || header[1] != 0x8b || header[2] != 8 || (flags & 0xe0) != 0)
+                    throw new InvalidDataException("Invalid HPROF gzip header.");
+
+                if ((flags & 16) != 0)
+                {
+                    if ((flags & 4) != 0) stream.Seek(reader.ReadUInt16(), SeekOrigin.Current);
+                    if ((flags & 8) != 0) ReadHeaderText(reader);
+                    string comment = ReadHeaderText(reader);
+                    const string marker = "HPROF BLOCKSIZE=";
+                    // HotSpot -gz writes independent members. Current runtimes can
+                    // inflate concatenated members; the last ISIZE covers one member.
+                    if (comment.StartsWith(marker, StringComparison.Ordinal))
+                    {
+                        uint blockSize;
+                        if (!uint.TryParse(comment.Substring(marker.Length), out blockSize) ||
+                            _size == 0 || _size > blockSize || _size > 64U * 1024 * 1024)
+                            throw new InvalidDataException("Invalid HPROF gzip block size.");
+                        _tail = new byte[(int)_size];
+                    }
+                }
+            }
+            stream.Position = 0;
+        }
+
+        private static string ReadHeaderText(BinaryReader reader)
+        {
+            StringBuilder text = new StringBuilder();
+            byte value;
+            while ((value = reader.ReadByte()) != 0)
+            {
+                if (text.Length >= 4096) throw new InvalidDataException("HPROF gzip header text is too long.");
+                text.Append((char)value);
+            }
+            return text.ToString();
+        }
+
+        internal void Update(byte[] buffer, int offset, int count)
+        {
+            _bytes += count;
+            int end = offset + count;
+            if (_tail == null)
+            {
+                for (int i = offset; i < end; i++)
+                    _crc = (_crc >> 8) ^ CrcTable[(_crc ^ buffer[i]) & 255];
+                return;
+            }
+            // Keep only the last member's expanded data, even with multi-GB dumps.
+            offset = Math.Max(offset, end - _tail.Length);
+            while (offset < end)
+            {
+                int n = Math.Min(end - offset, _tail.Length - _tailPosition);
+                Buffer.BlockCopy(buffer, offset, _tail, _tailPosition, n);
+                _tailPosition = (_tailPosition + n) % _tail.Length;
+                offset += n;
+            }
+        }
+
+        internal void Verify()
+        {
+            uint crc = _crc;
+            if (_tail == null)
+            {
+                if (unchecked((uint)_bytes) != _size)
+                    throw new InvalidDataException("HPROF gzip trailer size mismatch. For multi-member gzip, use a runtime that supports it or verify and decompress externally.");
+            }
+            else
+            {
+                if (_bytes < _tail.Length) throw new InvalidDataException("Incomplete final HPROF gzip block.");
+                int at = _tailPosition;
+                for (int i = 0; i < _tail.Length; i++)
+                {
+                    crc = (crc >> 8) ^ CrcTable[(crc ^ _tail[at]) & 255];
+                    if (++at == _tail.Length) at = 0;
+                }
+            }
+            if ((crc ^ 0xffffffffU) != _expectedCrc)
+                throw new InvalidDataException("HPROF gzip trailer CRC mismatch.");
+        }
+    }
+
     internal sealed class HprofBinaryReader : IDisposable
     {
         private readonly Stream _stream;
@@ -486,13 +603,36 @@ namespace JavaHeapDumpTool
         private int _len;
         private long _totalBytesRead;
         private bool _eof;
+        private readonly HprofGzipVerifier _gzip;
+        private long _recordEnd = long.MaxValue;
+
+        internal void BeginRecord(long length)
+        {
+            _recordEnd = checked(Position + length);
+            if (_stream.CanSeek && _recordEnd > _stream.Length)
+                throw new EndOfStreamException("Unexpected EOF inside HPROF record.");
+        }
+
+        internal void EndRecord()
+        {
+            if (Position != _recordEnd)
+                throw new InvalidDataException("HPROF record length does not match its contents.");
+            _recordEnd = long.MaxValue;
+        }
+
+        private void Require(long count)
+        {
+            if (count < 0 || count > _recordEnd - Position)
+                throw new InvalidDataException("Invalid HPROF record field length.");
+        }
 
         public int IdSize { get; set; }
         public long Position { get { return _totalBytesRead + _pos; } }
 
-        public HprofBinaryReader(Stream stream, int bufferSize)
+        public HprofBinaryReader(Stream stream, int bufferSize, HprofGzipVerifier gzip = null)
         {
             _stream = stream;
+            _gzip = gzip;
             _buf = new byte[bufferSize];
             _pos = 0;
             _len = 0;
@@ -526,6 +666,7 @@ namespace JavaHeapDumpTool
                     _eof = true;
                     return false;
                 }
+                if (_gzip != null) _gzip.Update(_buf, _len, read);
                 _len += read;
             }
             return true;
@@ -549,6 +690,7 @@ namespace JavaHeapDumpTool
 
         public byte ReadByte()
         {
+            Require(1);
             if (_pos < _len) return _buf[_pos++];
             if (!FillBuffer(1)) throw new EndOfStreamException("Unexpected EOF in HPROF.");
             return _buf[_pos++];
@@ -556,6 +698,7 @@ namespace JavaHeapDumpTool
 
         public ushort ReadUInt16()
         {
+            Require(2);
             if (_len - _pos < 2 && !FillBuffer(2)) throw new EndOfStreamException("Unexpected EOF reading UInt16.");
             int v = (_buf[_pos] << 8) | _buf[_pos + 1];
             _pos += 2;
@@ -564,6 +707,7 @@ namespace JavaHeapDumpTool
 
         public int ReadInt32()
         {
+            Require(4);
             if (_len - _pos < 4 && !FillBuffer(4)) throw new EndOfStreamException("Unexpected EOF reading Int32.");
             int v = (_buf[_pos] << 24) | (_buf[_pos + 1] << 16) | (_buf[_pos + 2] << 8) | _buf[_pos + 3];
             _pos += 4;
@@ -577,6 +721,7 @@ namespace JavaHeapDumpTool
 
         public long ReadInt64()
         {
+            Require(8);
             if (_len - _pos < 8 && !FillBuffer(8)) throw new EndOfStreamException("Unexpected EOF reading Int64.");
             uint hi = (uint)((_buf[_pos] << 24) | (_buf[_pos + 1] << 16) | (_buf[_pos + 2] << 8) | _buf[_pos + 3]);
             uint lo = (uint)((_buf[_pos + 4] << 24) | (_buf[_pos + 5] << 16) | (_buf[_pos + 6] << 8) | _buf[_pos + 7]);
@@ -597,6 +742,7 @@ namespace JavaHeapDumpTool
             {
                 byte b = ReadByte();
                 if (b == 0) break;
+                if (sb.Length >= 32) throw new InvalidDataException("Invalid HPROF format header.");
                 sb.Append((char)b);
             }
             return sb.ToString();
@@ -604,6 +750,7 @@ namespace JavaHeapDumpTool
 
         public byte[] ReadBytes(int count)
         {
+            Require(count);
             byte[] result = new byte[count];
             int offset = 0;
             while (offset < count)
@@ -624,6 +771,7 @@ namespace JavaHeapDumpTool
 
         public void ReadBytesInto(byte[] dest, int count)
         {
+            Require(count);
             int offset = 0;
             while (offset < count)
             {
@@ -642,6 +790,7 @@ namespace JavaHeapDumpTool
 
         public void Skip(long count)
         {
+            Require(count);
             if (count <= 0) return;
             long avail = _len - _pos;
             if (count <= avail)
@@ -656,6 +805,8 @@ namespace JavaHeapDumpTool
 
             if (_stream.CanSeek)
             {
+                if (count > _stream.Length - _stream.Position)
+                    throw new EndOfStreamException("Unexpected EOF while skipping HPROF bytes.");
                 _stream.Seek(count, SeekOrigin.Current);
                 _totalBytesRead += count;
                 return;
@@ -670,6 +821,7 @@ namespace JavaHeapDumpTool
                     _eof = true;
                     throw new EndOfStreamException("Unexpected EOF while skipping.");
                 }
+                if (_gzip != null) _gzip.Update(_buf, 0, r);
                 _totalBytesRead += r;
                 count -= r;
             }
@@ -1043,12 +1195,25 @@ namespace JavaHeapDumpTool
 
         private static Stream OpenInputStream(string filePath)
         {
+            HprofGzipVerifier ignored;
+            return OpenInputStream(filePath, false, out ignored);
+        }
+
+        private static Stream OpenInputStream(string filePath, bool verifyGzip, out HprofGzipVerifier gzip)
+        {
+            gzip = null;
             FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read, 1 << 20);
-            if (filePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase))
+            if (!filePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)) return fs;
+            try
             {
+                if (verifyGzip) gzip = new HprofGzipVerifier(fs);
                 return new GZipStream(fs, CompressionMode.Decompress, false);
             }
-            return fs;
+            catch
+            {
+                fs.Dispose();
+                throw;
+            }
         }
 
         private static int GetTypeSize(byte basicType, int idSize)
@@ -1064,7 +1229,7 @@ namespace JavaHeapDumpTool
                 case TYPE_INT: return 4;
                 case TYPE_DOUBLE:
                 case TYPE_LONG: return 8;
-                default: return 0;
+                default: throw new InvalidDataException("Unsupported HPROF basic type: " + basicType);
             }
         }
 
@@ -1165,10 +1330,14 @@ namespace JavaHeapDumpTool
             // =================================================================
             // PASS 1: Stream Metadata, Class Definitions, GC Roots, Counts
             // =================================================================
-            using (Stream rawStream = OpenInputStream(filePath))
-            using (HprofBinaryReader reader = new HprofBinaryReader(rawStream, 1 << 20))
+            HprofGzipVerifier gzip;
+            using (Stream rawStream = OpenInputStream(filePath, true, out gzip))
+            using (HprofBinaryReader reader = new HprofBinaryReader(rawStream, 1 << 20, gzip))
             {
                 result.FormatHeader = reader.ReadNullTerminatedAscii();
+                if (result.FormatHeader != "JAVA PROFILE 1.0" && result.FormatHeader != "JAVA PROFILE 1.0.1" &&
+                    result.FormatHeader != "JAVA PROFILE 1.0.2")
+                    throw new InvalidDataException("Unsupported HPROF format header.");
                 idSize = reader.ReadInt32();
                 if (idSize != 4 && idSize != 8)
                     throw new InvalidDataException("Unsupported HPROF idSize: " + idSize);
@@ -1180,15 +1349,28 @@ namespace JavaHeapDumpTool
                 long epochMs = ((long)tsHi << 32) | (long)tsLo;
                 result.TimestampUtc = new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc).AddMilliseconds(epochMs);
 
+                bool segmented = false;
+                bool monolithic = false;
+                bool ended = false;
                 byte tag;
                 while (reader.TryReadByte(out tag))
                 {
+                    if (ended) throw new InvalidDataException("Unexpected data after HPROF heap dump end record.");
                     reader.ReadUInt32(); // timeMicros
                     long recLen = (long)reader.ReadUInt32();
+                    reader.BeginRecord(recLen);
 
-                    if (tag == TAG_UTF8)
+                    if (tag == TAG_HEAP_DUMP_END)
+                    {
+                        if (!segmented || recLen != 0)
+                            throw new InvalidDataException("Invalid HPROF heap dump end record.");
+                        ended = true;
+                    }
+                    else if (tag == TAG_UTF8)
                     {
                         long strId = reader.ReadId();
+                        if (recLen - idSize > 16L * 1024 * 1024)
+                            throw new InvalidDataException("HPROF UTF-8 record is too long.");
                         int byteLen = (int)(recLen - idSize);
                         if (byteLen > 0)
                         {
@@ -1232,6 +1414,8 @@ namespace JavaHeapDumpTool
                         uint traceSerial = reader.ReadUInt32();
                         uint threadSerial = reader.ReadUInt32();
                         uint numFrames = reader.ReadUInt32();
+                        if (recLen != 12 + (long)numFrames * idSize || numFrames > 1048576)
+                            throw new InvalidDataException("Invalid HPROF stack trace length.");
                         long[] fids = new long[numFrames];
                         for (uint i = 0; i < numFrames; i++) fids[i] = reader.ReadId();
                         StackTraceInfo st = new StackTraceInfo();
@@ -1241,6 +1425,15 @@ namespace JavaHeapDumpTool
                     }
                     else if (tag == TAG_HEAP_DUMP || tag == TAG_HEAP_DUMP_SEGMENT)
                     {
+                        if (monolithic)
+                            throw new InvalidDataException("Multiple heap snapshots in one HPROF are not supported.");
+                        if (tag == TAG_HEAP_DUMP)
+                        {
+                            if (segmented) throw new InvalidDataException("Mixed HPROF heap dump record types.");
+                            monolithic = true;
+                        }
+                        else segmented = true;
+
                         long endPos = reader.Position + recLen;
                         while (reader.Position < endPos)
                         {
@@ -1328,6 +1521,7 @@ namespace JavaHeapDumpTool
                                         reader.ReadId(); // arrayObjId
                                         reader.ReadUInt32(); // stackTraceSerial
                                         int numElems = reader.ReadInt32();
+                                        if (numElems < 0) throw new InvalidDataException("Invalid HPROF array length.");
                                         long arrClsId = reader.ReadId();
                                         reader.Skip((long)numElems * idSize);
 
@@ -1343,8 +1537,11 @@ namespace JavaHeapDumpTool
                                         reader.ReadId(); // arrayObjId
                                         reader.ReadUInt32(); // stackTraceSerial
                                         int numElems = reader.ReadInt32();
+                                        if (numElems < 0) throw new InvalidDataException("Invalid HPROF array length.");
                                         byte elemType = reader.ReadByte();
                                         int elemSz = GetTypeSize(elemType, idSize);
+                                        if (elemSz <= 0 || elemType == TYPE_OBJECT)
+                                            throw new InvalidDataException("Invalid HPROF primitive array type.");
                                         long dataBytes = (long)numElems * elemSz;
                                         reader.Skip(dataBytes);
 
@@ -1371,10 +1568,9 @@ namespace JavaHeapDumpTool
                                     }
                                     break;
                                 default:
-                                    // Unknown sub-record: skip remainder of this segment with warning
-                                    result.Warnings.Add(string.Format("Unknown heap sub-record 0x{0:X2} at offset {1}; skipped remainder of segment.", subTag, reader.Position));
-                                    if (endPos > reader.Position) reader.Skip(endPos - reader.Position);
-                                    break;
+                                    throw new InvalidDataException(string.Format(
+                                        "Unsupported HPROF heap sub-record 0x{0:X2} at offset {1}; incomplete statistics will not be used.",
+                                        subTag, reader.Position - 1));
                             }
                         }
                     }
@@ -1382,7 +1578,13 @@ namespace JavaHeapDumpTool
                     {
                         reader.Skip(recLen);
                     }
+                    reader.EndRecord();
                 }
+                if (segmented && !ended)
+                    throw new EndOfStreamException("Unexpected EOF: HPROF heap dump end record (0x2C) is missing.");
+                if ((!segmented && !monolithic) || classDumpCount + instanceDumpCount + objArrayDumpCount + primArrayDumpCount == 0)
+                    throw new InvalidDataException("HPROF does not contain heap objects.");
+                if (gzip != null) gzip.Verify();
             }
 
             // Resolve class names for any class meta created before/after LOAD_CLASS

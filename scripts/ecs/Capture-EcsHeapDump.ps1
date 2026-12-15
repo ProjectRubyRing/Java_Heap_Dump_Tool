@@ -306,21 +306,27 @@ if ($Action -eq 'HeapDump' -or $Action -eq 'Both') {
     ) -join "`n"
     $dumpBody = @'
 mkdir -p "$dump_dir"
-disk_info=$(df -Pm "$dump_dir")
-free_mb=$(printf '%s\n' "$disk_info" | awk 'END { print $4 }')
-flags=$(jcmd "$PID" VM.flags -all)
-heap_bytes=$(printf '%s\n' "$flags" | awk '$2 == "MaxHeapSize" && ($3 == "=" || $3 == ":=") && $4 ~ /^[0-9]+$/ { print $4; exit }')
-case "$free_mb" in
-    ''|*[!0-9]*) printf '%s\n' 'ERR: Unable to read available disk space' >&2; exit 3 ;;
-esac
-case "$heap_bytes" in
-    ''|*[!0-9]*|0) printf '%s\n' 'ERR: Unable to read MaxHeapSize' >&2; exit 3 ;;
-esac
-heap_mb=$(( (heap_bytes + 1048575) / 1048576 ))
-required_mb=$minimum
-if [ "$heap_mb" -gt "$required_mb" ]; then required_mb=$heap_mb; fi
-printf 'Free space on %s: %s MiB (required: %s MiB)\n' "$dump_dir" "$free_mb" "$required_mb"
-if [ "$free_mb" -lt "$required_mb" ]; then printf '%s\n' 'ERR: Insufficient free space' >&2; exit 3; fi
+if ! flags=$(jcmd "$PID" VM.flags -all) ||
+   ! heap_bytes=$(printf '%s\n' "$flags" | awk '
+       $2 == "MaxHeapSize" {
+           seen++
+           if (($3 == "=" || $3 == ":=") && $4 ~ /^[1-9][0-9]*$/ && length($4) <= 18) value=$4
+       }
+       END { if (seen != 1 || value == "") exit 1; print value }'); then
+    printf '%s\n' 'ERR: Unable to read MaxHeapSize' >&2; exit 3
+fi
+if ! disk_info=$(LC_ALL=C df -B1 --output=avail -- "$dump_dir") ||
+   ! free_bytes=$(printf '%s\n' "$disk_info" | awk '
+       NR == 2 && NF == 1 && ($1 == "0" || $1 ~ /^[1-9][0-9]*$/) && length($1) <= 18 { value=$1 }
+       END { if (NR != 2 || value == "") exit 1; print value }'); then
+    printf '%s\n' 'ERR: Unable to read available disk space' >&2; exit 3
+fi
+# raw と gzip は一時共存する。2 * Xmx + 256 MiB は必要量の保守的な目安。
+required_bytes=$(( heap_bytes * 2 + 256 * 1048576 ))
+minimum_bytes=$(( minimum * 1048576 ))
+if [ "$minimum_bytes" -gt "$required_bytes" ]; then required_bytes=$minimum_bytes; fi
+printf 'Free space on %s: %s bytes (estimated requirement: %s bytes)\n' "$dump_dir" "$free_bytes" "$required_bytes"
+if [ "$free_bytes" -lt "$required_bytes" ]; then printf '%s\n' 'ERR: Insufficient free space' >&2; exit 3; fi
 printf 'Capturing heap dump from PID=%s to %s ...\n' "$PID" "$raw"
 jcmd "$PID" GC.heap_dump "$raw"
 gzip -1 -f "$raw"

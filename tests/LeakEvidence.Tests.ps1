@@ -72,6 +72,13 @@ Assert-Case ($r.OverallVerdict -ne 'CRITICAL' -and -not $entry.HasLatestRetained
 Assert-Case (($r.AnalysisNotes -join ' ') -match 'After.*HPROF') 'Missing After dump is explained'
 
 $afterDump = New-EvidenceSnapshot After 3 $true
+$timestamp = [DateTime]::new(2026,12,15,10,0,0,[DateTimeKind]::Utc)
+$afterDump.TimestampUtc = $timestamp
+$afterDump.HasReliableTimestamp = $true
+$afterDump.CaptureGroup = 'same-jvm'
+$afterText.TimestampUtc = $timestamp.AddSeconds(10)
+$afterText.HasReliableTimestamp = $true
+$afterText.CaptureGroup = 'same-jvm'
 $r = Invoke-TestCompare @($before, $during, $afterDump, $afterText)
 $entry = @($r.TimeSeriesRows | Where-Object ClassName -eq 'example.Subject')[0]
 Assert-Case ($r.PrimaryHprof.FileName -eq $afterDump.FileName -and $r.BaselineHprof.FileName -eq $before.FileName) 'An explicit After HPROF is used when a separate After histogram is present'
@@ -122,7 +129,7 @@ try {
     & (Join-Path $repo 'scripts/test/Generate-SampleData.ps1') -SyntheticOnly -OutputDir $fixture
     $outFile = Join-Path $work 'hybrid.xlsx'
     & (Join-Path $repo 'Analyze-HeapDumps.ps1') `
-        -BeforeFiles (Join-Path $fixture '01_before.hprof') `
+        -BeforeFiles (Join-Path $fixture '01_before_histogram.txt') `
         -DuringFiles (Join-Path $fixture '02_during.hprof') `
         -AfterFiles (Join-Path $fixture '03_after_histogram.txt') `
         -ExcelEngine OpenXml -OutputPath $outFile -ExportJsonSummary

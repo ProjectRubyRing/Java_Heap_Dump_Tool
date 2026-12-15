@@ -34,6 +34,8 @@ namespace JavaHeapDumpTool
         public string Phase { get; set; }      // "Before", "During", "After", "Unknown"
         public int SequenceOrder { get; set; }
         public DateTime TimestampUtc { get; set; }
+        public bool HasReliableTimestamp { get; set; }
+        public string CaptureGroup { get; set; }
         public long FileSizeBytes { get; set; }
         public long TotalInstances { get; set; }
         public long TotalBytes { get; set; }
@@ -127,6 +129,8 @@ namespace JavaHeapDumpTool
         public bool HasHprof { get; set; }
         public bool HasMultipleSnapshots { get; set; }
         public bool HasDuringPhase { get; set; }
+        public bool HasComparableShallow { get; set; }
+        public bool CanChartShallowTrend { get; set; }
         public int BeforeSnapshotIndex { get; set; }
         public int PeakDuringSnapshotIndex { get; set; }
         public int AfterSnapshotIndex { get; set; }
@@ -519,22 +523,30 @@ namespace JavaHeapDumpTool
             int afterIdx = ordered.Count - 1;
             List<int> duringIndices = new List<int>();
 
-            for (int i = 0; i < ordered.Count; i++)
-            {
-                if (string.Equals(ordered[i].Phase, "Before", StringComparison.OrdinalIgnoreCase))
-                {
-                    beforeIdx = i;
-                    break;
-                }
+            // Choose endpoints within each labelled phase by reliable acquisition time, not manifest row order.
+            int bHist = FindEndpoint(ordered, "Before", "HISTOGRAM", true);
+            int aHist = FindEndpoint(ordered, "After", "HISTOGRAM", false);
+            int bDump = FindEndpoint(ordered, "Before", "HPROF", true);
+            int aDump = FindEndpoint(ordered, "After", "HPROF", false);
+            int phaseBefore = FindEndpoint(ordered, "Before", null, true);
+            int phaseAfter = FindEndpoint(ordered, "After", null, false);
+            if (bHist >= 0 && aHist >= 0) { beforeIdx = bHist; afterIdx = aHist; }
+            else if (bDump >= 0 && aDump >= 0) { beforeIdx = bDump; afterIdx = aDump; }
+            else {
+                if (phaseBefore >= 0) beforeIdx = phaseBefore;
+                if (phaseAfter >= 0) afterIdx = phaseAfter;
             }
-            for (int i = ordered.Count - 1; i >= 0; i--)
-            {
-                if (string.Equals(ordered[i].Phase, "After", StringComparison.OrdinalIgnoreCase))
-                {
-                    afterIdx = i;
-                    break;
-                }
-            }
+            SnapshotData beforeTime = ordered[beforeIdx];
+            SnapshotData afterTime = ordered[afterIdx];
+            if (ConflictingCaptureGroups(beforeTime, afterTime))
+                throw new InvalidDataException("Before と After の captureGroup が異なるため比較できません。");
+            if (ordered.Count >= 2 && beforeTime.HasReliableTimestamp && afterTime.HasReliableTimestamp &&
+                beforeTime.TimestampUtc >= afterTime.TimestampUtc)
+                throw new InvalidDataException(string.Format(
+                    "採取時刻が逆順または同時刻のため前後比較を中止しました: Before {0:o} / After {1:o}。",
+                    beforeTime.TimestampUtc, afterTime.TimestampUtc));
+            if (ordered.Count >= 2 && (!beforeTime.HasReliableTimestamp || !afterTime.HasReliableTimestamp))
+                report.AnalysisNotes.Add("採取時刻を照合できない端点があるため、同種ファイルの比較順はフェーズ指定・入力順の前提です。");
             for (int i = 0; i < ordered.Count; i++)
             {
                 if (string.Equals(ordered[i].Phase, "During", StringComparison.OrdinalIgnoreCase))
@@ -551,12 +563,46 @@ namespace JavaHeapDumpTool
             // Snapshots explicitly labeled Before/After (e.g. Before HPROF + Before histogram + After HPROF) are NOT a During point.
             if (duringIndices.Count == 0 && ordered.Count >= 3)
             {
-                for (int i = beforeIdx + 1; i < afterIdx; i++)
+                for (int i = 0; i < ordered.Count; i++)
                 {
-                    if (IsBeforeOrAfterPhase(ordered[i].Phase)) continue;
+                    if (IsBeforeOrAfterPhase(ordered[i].Phase) || i == beforeIdx || i == afterIdx) continue;
                     duringIndices.Add(i);
                 }
             }
+
+            report.HasComparableShallow = beforeIdx != afterIdx && SameShallowSource(beforeTime, afterTime);
+            for (int i = duringIndices.Count - 1; i >= 0; i--)
+            {
+                int idx = duringIndices[i];
+                SnapshotData point = ordered[idx];
+                bool afterBefore = point.HasReliableTimestamp && beforeTime.HasReliableTimestamp
+                    ? point.TimestampUtc > beforeTime.TimestampUtc
+                    : (beforeIdx < afterIdx ? idx > beforeIdx : string.Equals(point.Phase, "During", StringComparison.OrdinalIgnoreCase));
+                bool beforeAfter = point.HasReliableTimestamp && afterTime.HasReliableTimestamp
+                    ? point.TimestampUtc < afterTime.TimestampUtc
+                    : (beforeIdx < afterIdx ? idx < afterIdx : string.Equals(point.Phase, "During", StringComparison.OrdinalIgnoreCase));
+                if (!report.HasComparableShallow || idx == beforeIdx || idx == afterIdx || !afterBefore || !beforeAfter ||
+                    !SameShallowSource(beforeTime, point) || ConflictingCaptureGroups(beforeTime, point) ||
+                    ConflictingCaptureGroups(afterTime, point))
+                {
+                    report.AnalysisNotes.Add("During が同じ測定方式・前後の採取区間に属さないためピーク集計から除外しました: " + DescribeSnapshot(point));
+                    duringIndices.RemoveAt(i);
+                }
+            }
+            // A fully timed series need not follow the sequence in the manifest.
+            if (duringIndices.TrueForAll(delegate(int i) { return ordered[i].HasReliableTimestamp; }))
+                duringIndices.Sort(delegate(int a, int b) {
+                    int cmp = ordered[a].TimestampUtc.CompareTo(ordered[b].TimestampUtc);
+                    return cmp != 0 ? cmp : a.CompareTo(b);
+                });
+            // The summary line chart uses the unfiltered table rows. Do not
+            // connect different models, excluded points, or out-of-order rows.
+            report.CanChartShallowTrend = report.HasComparableShallow && beforeIdx == 0 &&
+                afterIdx == ordered.Count - 1 && duringIndices.Count == ordered.Count - 2;
+            for (int i = 0; report.CanChartShallowTrend && i < duringIndices.Count; i++)
+                report.CanChartShallowTrend = duringIndices[i] == i + 1;
+            if (report.HasMultipleSnapshots && !report.HasComparableShallow)
+                report.AnalysisNotes.Add("同種の Before/After がないため、実測ヒストグラムと HPROF 推定の浅いサイズを差し引かず、純増・増加率・残存率は N/A とします。");
 
             int peakDuringIdx = -1;
             long peakTotalBytes = ordered[beforeIdx].TotalBytes;
@@ -579,6 +625,10 @@ namespace JavaHeapDumpTool
             {
                 report.ComparisonMode = "SINGLE";
             }
+            else if (!report.HasComparableShallow)
+            {
+                report.ComparisonMode = "REFERENCE_ONLY";
+            }
             else if (report.HasDuringPhase)
             {
                 report.ComparisonMode = "TIME_SERIES";
@@ -596,14 +646,17 @@ namespace JavaHeapDumpTool
             }
             // A Before/During dump is only historical evidence. Never attach its
             // retained sizes, root paths or structural verdicts to the final phase.
-            SnapshotData primarySnapshot = FindHprofForEndpoint(ordered, afterIdx, "After");
+            SnapshotData primarySnapshot = FindHprofForEndpoint(ordered, afterIdx, "After", beforeTime);
             SnapshotData baselineSnapshot = primarySnapshot == null || !report.HasMultipleSnapshots
-                ? null : FindHprofForEndpoint(ordered, beforeIdx, "Before");
+                ? null : FindHprofForEndpoint(ordered, beforeIdx, "Before", afterTime);
             HprofAnalysisResult primaryHprof = primarySnapshot == null ? null : primarySnapshot.HprofDetail;
             HprofAnalysisResult baselineHprof = baselineSnapshot == null ? null : baselineSnapshot.HprofDetail;
             bool primaryHasRetained = HasComputedRetained(primaryHprof);
             bool comparableRetained = primaryHasRetained && HasComputedRetained(baselineHprof) &&
-                IsPrunedGraph(primaryHprof) == IsPrunedGraph(baselineHprof);
+                IsPrunedGraph(primaryHprof) == IsPrunedGraph(baselineHprof) &&
+                !ConflictingCaptureGroups(primarySnapshot, baselineSnapshot) &&
+                (!primarySnapshot.HasReliableTimestamp || !baselineSnapshot.HasReliableTimestamp ||
+                 primarySnapshot.TimestampUtc > baselineSnapshot.TimestampUtc);
 
             bool hasAnyHprof = false;
             HashSet<string> warSet = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
@@ -615,18 +668,11 @@ namespace JavaHeapDumpTool
                 for (int w = 0; w < h.DetectedWars.Count; w++) warSet.Add(h.DetectedWars[w]);
             }
             if (primaryHprof == null && hasAnyHprof)
-                report.AnalysisNotes.Add("試験後 (After) の HPROF がないため、Before/During の Retained Size・GC Root 経路・構造診断は試験後の採点や所見に使用していません。試験後の保持情報は未測定です。");
+                report.AnalysisNotes.Add("試験後 (After) の HPROF を採取時点・来歴と照合できないか、Before/During の HPROF しかないため、試験後の採点や所見に使用していません。試験後の保持情報は未測定です。");
             if (primaryHprof != null && report.HasMultipleSnapshots)
                 report.AnalysisNotes.Add("試験後の HPROF 証拠: " + DescribeSnapshot(primarySnapshot) + "。Retained Size と GC Root 経路は、このダンプ取得時点の情報です。");
             if (primaryHprof != null && !primaryHasRetained)
                 report.AnalysisNotes.Add("使用した HPROF の分析モードでは Retained Size および GC Root 経路は未測定です。");
-
-            if (!string.Equals(ordered[beforeIdx].SourceType ?? "", ordered[afterIdx].SourceType ?? "", StringComparison.OrdinalIgnoreCase))
-            {
-                report.AnalysisNotes.Add(string.Format(
-                    "Before と After で入力種別が異なります (Before: {0} / After: {1})。ヒストグラムのバイト数は JVM が報告する実サイズ、HPROF の Shallow Size は推定モデルによる値のため、純増・増加率には測定モデル差が含まれます。",
-                    ordered[beforeIdx].SourceType, ordered[afterIdx].SourceType));
-            }
 
             report.HasHprof = (primaryHprof != null);
             report.PrimaryHprof = primaryHprof;
@@ -737,11 +783,11 @@ namespace JavaHeapDumpTool
             report.PeakTotalBytes = peakDuringIdx >= 0
                 ? Math.Max(peakTotalBytes, Math.Max(report.BaselineTotalBytes, report.FinalTotalBytes))
                 : Math.Max(report.BaselineTotalBytes, report.FinalTotalBytes);
-            report.NetTotalHeapGrowthBytes = report.FinalTotalBytes - report.BaselineTotalBytes;
+            report.NetTotalHeapGrowthBytes = report.HasComparableShallow ? report.FinalTotalBytes - report.BaselineTotalBytes : 0;
 
             report.BaselineWarBytes = ordered[beforeIdx].WarAppBytes;
             report.FinalWarBytes = ordered[afterIdx].WarAppBytes;
-            report.NetWarGrowthBytes = report.FinalWarBytes - report.BaselineWarBytes;
+            report.NetWarGrowthBytes = report.HasComparableShallow ? report.FinalWarBytes - report.BaselineWarBytes : 0;
 
             if (peakDuringIdx >= 0)
             {
@@ -833,17 +879,17 @@ namespace JavaHeapDumpTool
                     row.PeakDuringInstances = Math.Max(row.BeforeInstances, row.AfterInstances);
                 }
 
-                row.DeltaBeforeToDuringBytes = row.PeakDuringBytes - row.BeforeBytes;
-                row.DeltaDuringToAfterBytes = row.AfterBytes - row.PeakDuringBytes;
-                row.NetGrowthBytes = row.AfterBytes - row.BeforeBytes;
-                row.NetGrowthInstances = row.AfterInstances - row.BeforeInstances;
+                row.DeltaBeforeToDuringBytes = report.HasDuringPhase ? row.PeakDuringBytes - row.BeforeBytes : 0;
+                row.DeltaDuringToAfterBytes = report.HasDuringPhase ? row.AfterBytes - row.PeakDuringBytes : 0;
+                row.NetGrowthBytes = report.HasComparableShallow ? row.AfterBytes - row.BeforeBytes : 0;
+                row.NetGrowthInstances = report.HasComparableShallow ? row.AfterInstances - row.BeforeInstances : 0;
 
-                if (row.BeforeBytes == 0 && row.AfterBytes > 0)
+                if (report.HasComparableShallow && row.BeforeBytes == 0 && row.AfterBytes > 0)
                 {
                     row.IsNewClass = true;
                     row.GrowthPercent = 9999.0;
                 }
-                else if (row.BeforeBytes > 0)
+                else if (report.HasComparableShallow && row.BeforeBytes > 0)
                 {
                     row.GrowthPercent = Math.Round(100.0 * row.NetGrowthBytes / row.BeforeBytes, 1);
                 }
@@ -866,20 +912,19 @@ namespace JavaHeapDumpTool
                     row.HasUnreclaimedRatio = false;
                 }
 
-                // Monotonicity across consecutive snapshots
-                if (snapCount >= 2)
+                // Only the selected same-source Before, During and After points are comparable.
+                if (report.HasTrendMetrics)
                 {
-                    int incSteps = 0;
-                    int totalSteps = snapCount - 1;
-                    for (int s = 0; s < totalSteps; s++)
+                    int incSteps = 0, previous = beforeIdx;
+                    for (int step = 0; step <= duringIndices.Count; step++)
                     {
-                        if (row.SnapshotBytes[s + 1] > row.SnapshotBytes[s] ||
-                            (row.SnapshotBytes[s + 1] == row.SnapshotBytes[s] && row.SnapshotInstances[s + 1] > row.SnapshotInstances[s]))
-                        {
-                            incSteps++;
-                        }
+                        int current = step < duringIndices.Count ? duringIndices[step] : afterIdx;
+                        if (row.SnapshotBytes[current] > row.SnapshotBytes[previous] ||
+                            (row.SnapshotBytes[current] == row.SnapshotBytes[previous] &&
+                             row.SnapshotInstances[current] > row.SnapshotInstances[previous])) incSteps++;
+                        previous = current;
                     }
-                    row.MonotonicityRatio = Math.Round((double)incSteps / totalSteps, 2);
+                    row.MonotonicityRatio = Math.Round((double)incSteps / (duringIndices.Count + 1), 2);
                 }
 
                 // Enrich with HPROF Retained Size & GC Root Path
@@ -984,7 +1029,37 @@ namespace JavaHeapDumpTool
             return report;
         }
 
-        private static SnapshotData FindHprofForEndpoint(List<SnapshotData> ordered, int endpoint, string phase)
+        private static bool SameShallowSource(SnapshotData a, SnapshotData b)
+        {
+            return !string.IsNullOrEmpty(a.SourceType) &&
+                string.Equals(a.SourceType, b.SourceType, StringComparison.OrdinalIgnoreCase);
+        }
+
+        private static bool ConflictingCaptureGroups(SnapshotData a, SnapshotData b)
+        {
+            return !string.IsNullOrWhiteSpace(a.CaptureGroup) && !string.IsNullOrWhiteSpace(b.CaptureGroup) &&
+                !string.Equals(a.CaptureGroup, b.CaptureGroup, StringComparison.Ordinal);
+        }
+
+        private static int FindEndpoint(List<SnapshotData> ordered, string phase, string kind, bool earliest)
+        {
+            int sequence = -1, reliable = -1;
+            bool allReliable = true;
+            for (int i = 0; i < ordered.Count; i++)
+            {
+                SnapshotData point = ordered[i];
+                if (!string.Equals(point.Phase, phase, StringComparison.OrdinalIgnoreCase) ||
+                    (kind != null && !string.Equals(point.SourceType, kind, StringComparison.OrdinalIgnoreCase))) continue;
+                if (sequence < 0 || !earliest) sequence = i;
+                allReliable &= point.HasReliableTimestamp;
+                if (point.HasReliableTimestamp && (reliable < 0 ||
+                    (earliest ? point.TimestampUtc < ordered[reliable].TimestampUtc : point.TimestampUtc > ordered[reliable].TimestampUtc)))
+                    reliable = i;
+            }
+            return allReliable ? reliable : sequence;
+        }
+
+        private static SnapshotData FindHprofForEndpoint(List<SnapshotData> ordered, int endpoint, string phase, SnapshotData opposite)
         {
             SnapshotData at = ordered[endpoint];
             if (ordered.Count == 1) return at.HprofDetail == null ? null : at;
@@ -993,16 +1068,24 @@ namespace JavaHeapDumpTool
                  string.IsNullOrEmpty(at.Phase) ||
                  string.Equals(at.Phase, "Unknown", StringComparison.OrdinalIgnoreCase)))
                 return at;
-            if (!string.Equals(at.Phase, phase, StringComparison.OrdinalIgnoreCase)) return null;
-            // A histogram and an HPROF may be intentionally captured separately
-            // in the same explicit phase. Use the closest point by sequence within that phase.
-            int direction = phase == "After" ? -1 : 1;
-            for (int i = endpoint + direction; i >= 0 && i < ordered.Count; i += direction)
+            if (!string.Equals(at.Phase, phase, StringComparison.OrdinalIgnoreCase) ||
+                !at.HasReliableTimestamp || string.IsNullOrWhiteSpace(at.CaptureGroup)) return null;
+            // The manifest's common captureGroup is an explicit operator assertion of
+            // same task, JVM and test. A phase label or similar time alone is not provenance.
+            long closestTicks = TimeSpan.FromMinutes(5).Ticks + 1;
+            SnapshotData closest = null;
+            for (int i = 0; i < ordered.Count; i++)
             {
-                if (!string.Equals(ordered[i].Phase, phase, StringComparison.OrdinalIgnoreCase)) continue;
-                if (ordered[i].HprofDetail != null) return ordered[i];
+                SnapshotData other = ordered[i];
+                if (other.HprofDetail == null || !other.HasReliableTimestamp ||
+                    !string.Equals(other.Phase, phase, StringComparison.OrdinalIgnoreCase) ||
+                    !string.Equals(other.CaptureGroup, at.CaptureGroup, StringComparison.Ordinal)) continue;
+                if (opposite.HasReliableTimestamp && (phase == "After"
+                    ? other.TimestampUtc <= opposite.TimestampUtc : other.TimestampUtc >= opposite.TimestampUtc)) continue;
+                long ticks = Math.Abs((other.TimestampUtc - at.TimestampUtc).Ticks);
+                if (ticks < closestTicks) { closest = other; closestTicks = ticks; }
             }
-            return null;
+            return closest;
         }
 
         private static bool IsPrunedGraph(HprofAnalysisResult hprof)
@@ -1077,8 +1160,8 @@ namespace JavaHeapDumpTool
                     }
 
                     // 3. Monotonicity across snapshots (0..14 pts)
-                    //    Requires a real time-series (Before + During + After). Inputs without a During point
-                    //    (2 files, or Before x N / After x N) use the 2-point bonus below.
+                    //    A genuine Before/During/After series uses monotonicity.
+                    //    Only exactly two input files qualify for the two-point bonus below.
                     if (report.HasTrendMetrics)
                     {
                         if (row.MonotonicityRatio >= 0.99) score += 14.0;
@@ -1176,7 +1259,7 @@ namespace JavaHeapDumpTool
             }
             else if (row.HasRetainedDelta && row.RetainedDeltaBytes > 1024 * 1024)
             {
-                sb.AppendFormat("インスタンス数自体は横ばいだがRetained Sizeが +{0:0.00}MB 増大（内部コレクション肥大化）。", row.RetainedDeltaBytes / (1024.0 * 1024.0));
+                sb.AppendFormat("Retained Sizeが +{0:0.00}MB 増大（内部コレクション肥大化）。", row.RetainedDeltaBytes / (1024.0 * 1024.0));
             }
             else if (retMb >= 1.0)
             {
@@ -1292,8 +1375,8 @@ namespace JavaHeapDumpTool
                     Severity = s.RiskLevel,
                     Category = ClassClassifier.IsActionableAppLayer(s.Layer) ? "WARクラス増大/滞留" : "JDK/FWオブジェクト滞留",
                     TargetProgram = s.ClassName + (string.IsNullOrEmpty(s.SuspectedHolder) ? "" : (" (保持元: " + s.SuspectedHolder + ")")),
-                    EvidenceSummary = string.Format("スコア {0}/100 | 純増 {1:+0.00;-0.00;0.00} MB | 残存率 {2} | Retained {3}",
-                        s.LeakScore, s.NetGrowthBytes / (1024.0 * 1024.0),
+                    EvidenceSummary = string.Format("スコア {0}/100 | 純増 {1} | 残存率 {2} | Retained {3}",
+                        s.LeakScore, report.HasComparableShallow ? string.Format("{0:+0.00;-0.00;0.00} MB", s.NetGrowthBytes / (1024.0 * 1024.0)) : "N/A",
                         (report.HasDuringPhase && s.HasUnreclaimedRatio) ? string.Format("{0:0.0}%", s.UnreclaimedRatio * 100.0) : "N/A",
                         s.HasLatestRetained ? string.Format("{0:0.00} MB", s.LatestRetainedBytes / (1024.0 * 1024.0)) : "N/A"),
                     RootCausePath = string.IsNullOrEmpty(s.ShortestPathToGcRoot) ? "(HPROF未指定または経路未検出)" : s.ShortestPathToGcRoot,
@@ -1337,6 +1420,12 @@ namespace JavaHeapDumpTool
                 if (topRisk == "CRITICAL" || topRisk == "HIGH" || topRisk == "MEDIUM") worst = topRisk;
             }
 
+            if (report.ComparisonMode == "REFERENCE_ONLY" && worst == "LOW")
+            {
+                report.OverallVerdict = "INFO";
+                report.OverallVerdictJa = "判定保留 (同種の前後ファイルなし)";
+                return;
+            }
             report.OverallVerdict = worst;
             if (worst == "CRITICAL") report.OverallVerdictJa = "要対応 (CRITICAL: 明確なメモリリーク兆候を検出)";
             else if (worst == "HIGH") report.OverallVerdictJa = "警告 (HIGH: リーク疑いの高いオブジェクト増加・滞留を検出)";

@@ -110,15 +110,15 @@ namespace JavaHeapDumpTool
             ws.SetCell(4, 3, "総ヒープ純増 (Before→After)", XlsxCellStyle.KpiLabel);
             ws.SetCell(4, 4, "", XlsxCellStyle.KpiLabel);
             ws.MergeCells(4, 3, 4, 4);
-            ws.SetCell(5, 3, string.Format("{0:+0.00;-0.00;0.00} MB ({1:0.0}→{2:0.0} MB)",
-                ToMb(r.NetTotalHeapGrowthBytes), ToMb(r.BaselineTotalBytes), ToMb(r.FinalTotalBytes)), XlsxCellStyle.KpiValue);
+            ws.SetCell(5, 3, r.HasComparableShallow ? string.Format("{0:+0.00;-0.00;0.00} MB ({1:0.0}→{2:0.0} MB)",
+                ToMb(r.NetTotalHeapGrowthBytes), ToMb(r.BaselineTotalBytes), ToMb(r.FinalTotalBytes)) : "N/A", XlsxCellStyle.KpiValue);
             ws.SetCell(5, 4, "", XlsxCellStyle.KpiValue);
             ws.MergeCells(5, 3, 5, 4);
 
             ws.SetCell(4, 5, "試験後 残存率 (Unreclaimed)", XlsxCellStyle.KpiLabel);
             ws.SetCell(4, 6, "", XlsxCellStyle.KpiLabel);
             ws.MergeCells(4, 5, 4, 6);
-            ws.SetCell(5, 5, r.HasTotalUnreclaimedRatio ? string.Format("{0:0.0}%", r.TotalUnreclaimedRatio * 100.0) : "N/A (2時点/単一)",
+            ws.SetCell(5, 5, r.HasTotalUnreclaimedRatio ? string.Format("{0:0.0}%", r.TotalUnreclaimedRatio * 100.0) : "N/A",
                 (r.HasTotalUnreclaimedRatio && r.TotalUnreclaimedRatio >= 0.70) ? XlsxCellStyle.KpiValueCritical : XlsxCellStyle.KpiValue);
             ws.SetCell(5, 6, "", XlsxCellStyle.KpiValue);
             ws.MergeCells(5, 5, 5, 6);
@@ -126,8 +126,8 @@ namespace JavaHeapDumpTool
             ws.SetCell(4, 7, "WAR/APP領域 純増", XlsxCellStyle.KpiLabel);
             ws.SetCell(4, 8, "", XlsxCellStyle.KpiLabel);
             ws.MergeCells(4, 7, 4, 8);
-            ws.SetCell(5, 7, string.Format("{0:+0.00;-0.00;0.00} MB (最終 {1:0.00} MB)",
-                ToMb(r.NetWarGrowthBytes), ToMb(r.FinalWarBytes)), XlsxCellStyle.KpiValue);
+            ws.SetCell(5, 7, r.HasComparableShallow ? string.Format("{0:+0.00;-0.00;0.00} MB (最終 {1:0.00} MB)",
+                ToMb(r.NetWarGrowthBytes), ToMb(r.FinalWarBytes)) : "N/A", XlsxCellStyle.KpiValue);
             ws.SetCell(5, 8, "", XlsxCellStyle.KpiValue);
             ws.MergeCells(5, 7, 5, 8);
 
@@ -205,7 +205,7 @@ namespace JavaHeapDumpTool
             // Section 2: Chart Source Data Table - Heap Trend Across Snapshots
             row++;
             int trendSectionRow = row;
-            WriteSectionBar(ws, row, "2. スナップショット別 ヒープ推移サマリー (グラフ元データ)", 10);
+            WriteSectionBar(ws, row, "2. スナップショット別 ヒープ集計 (種別を個別に参照)", 10);
             row++;
             int trendHeaderRow = row;
             string[] tHeaders = new string[] { "スナップショット", "フェーズ", "種別", "総ヒープ(MB)", "WAR/APP(MB)", "JBoss EAP(MB)", "3rdParty(MB)", "JDK(MB)", "インスタンス数", "取得日時(UTC)" };
@@ -252,7 +252,8 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 2, s.Layer, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
                 ws.SetCell(row, 3, s.LeakScore, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                 ws.SetCell(row, 4, s.RiskLevel, RiskStyle(s.RiskLevel));
-                ws.SetCell(row, 5, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                if (r.HasComparableShallow) ws.SetCell(row, 5, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                else SetNaCell(ws, row, 5, z);
                 if (s.HasLatestRetained) ws.SetCell(row, 6, ToMb(s.LatestRetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 else SetNaCell(ws, row, 6, z);
                 ws.SetCell(row, 7, ToMb(s.BeforeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
@@ -271,7 +272,7 @@ namespace JavaHeapDumpTool
                 int chartRowStart = row + 1;
                 string sheetRef = "'" + ws.Name + "'!";
 
-                if (trendDataEnd >= trendDataStart)
+                if (r.CanChartShallowTrend && trendDataEnd >= trendDataStart)
                 {
                     XlsxChartSpec c1 = new XlsxChartSpec();
                     c1.Title = "スナップショット別 ヒープ使用量推移 (MB)";
@@ -356,10 +357,13 @@ namespace JavaHeapDumpTool
                 if (r.HasDuringPhase) ws.SetCell(row, 8, ToMb(s.PeakDuringBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 else SetNaCell(ws, row, 8, z);
                 ws.SetCell(row, 9, ToMb(s.AfterBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 10, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
-                ws.SetCell(row, 11, s.NetGrowthInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
-                ws.SetCell(row, 12, s.IsNewClass ? (object)"NEW" : (object)(s.GrowthPercent / 100.0),
+                if (r.HasComparableShallow) ws.SetCell(row, 10, ToMb(s.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                else SetNaCell(ws, row, 10, z);
+                if (r.HasComparableShallow) ws.SetCell(row, 11, s.NetGrowthInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                else SetNaCell(ws, row, 11, z);
+                if (r.HasComparableShallow) ws.SetCell(row, 12, s.IsNewClass ? (object)"NEW" : (object)(s.GrowthPercent / 100.0),
                     s.IsNewClass ? XlsxCellStyle.BadgeHigh : (z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent));
+                else SetNaCell(ws, row, 12, z);
                 if (r.HasDuringPhase && s.HasUnreclaimedRatio) ws.SetCell(row, 13, s.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, 13, z);
                 if (r.HasTrendMetrics) ws.SetCell(row, 14, s.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
@@ -459,7 +463,8 @@ namespace JavaHeapDumpTool
                     SetNaCell(ws, row, c++, z);
                     SetNaCell(ws, row, c++, z);
                 }
-                ws.SetCell(row, c++, ToMb(t.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                if (r.HasComparableShallow) ws.SetCell(row, c++, ToMb(t.NetGrowthBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                else SetNaCell(ws, row, c++, z);
                 if (r.HasDuringPhase && t.HasUnreclaimedRatio) ws.SetCell(row, c++, t.UnreclaimedRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
                 else SetNaCell(ws, row, c++, z);
                 if (r.HasTrendMetrics) ws.SetCell(row, c++, t.MonotonicityRatio, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);

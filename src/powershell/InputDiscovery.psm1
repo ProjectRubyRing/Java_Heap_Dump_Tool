@@ -255,7 +255,7 @@ function Get-SnapshotInputs {
     $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     $addEntry = {
-        param([string]$Path, [string]$ExplicitPhase, [string]$ExplicitId, [Nullable[DateTime]]$ExplicitTs, [int]$ManualOrder)
+        param([string]$Path, [string]$ExplicitPhase, [string]$ExplicitId, [Nullable[DateTime]]$ExplicitTs, [int]$ManualOrder, [string]$CaptureGroup)
         if (-not (Test-Path -LiteralPath $Path)) {
             throw "入力ファイルが存在しません: $Path"
         }
@@ -289,6 +289,8 @@ function Get-SnapshotInputs {
             PhaseRank     = (Get-PhaseSortRank -Phase $phase)
             SnapshotId    = $id
             TimestampUtc  = $ts
+            HasManifestTimestamp = ($null -ne $ExplicitTs)
+            CaptureGroup = $CaptureGroup
             ManualOrder   = $ManualOrder
         })
     }
@@ -332,7 +334,8 @@ function Get-SnapshotInputs {
                 }
             }
             $sid = if ($null -ne $sidRaw) { [string]$sidRaw } else { '' }
-            & $addEntry $p $ph $sid $tsObj $order
+            $captureGroup = [string](Get-OptionalJsonValue -Object $entry -Name 'captureGroup')
+            & $addEntry $p $ph $sid $tsObj $order $captureGroup.Trim()
             $order++
         }
     }
