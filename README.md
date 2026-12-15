@@ -43,6 +43,7 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
 
 ```text
 Java_Heap_Dump_Tool/
+├── Analyze-HeapDumps.bat                # ダブルクリック起動用ランチャー (64bit PS 5.1 / GUI 実行設定ダイアログ起動)
 ├── Analyze-HeapDumps.ps1                # メイン CLI エントリポイント (Windows 11 / PowerShell 5.1)
 ├── config/
 │   └── analysis-config.sample.json      # 対象パッケージ・フェーズ正規表現・閾値・出力設定
@@ -56,6 +57,7 @@ Java_Heap_Dump_Tool/
 │       ├── EngineLoader.psm1            # Add-Type コンパイル & SHA-256 DLL キャッシュローダー
 │       ├── InputDiscovery.psm1          # フォルダ自動探索・フェーズ推定・タイムスタンプ整列
 │       ├── ZipInputDiscovery.psm1       # ZIP 内ダンプ自動認識・Windows Forms 選択ダイアログ・一時展開
+│       ├── LauncherDialog.psm1          # 全 CLI 機能を選択・起動できる Windows Forms 実行設定ランチャーダイアログ
 │       ├── ExcelComReport.psm1          # Microsoft Excel COM 9 シートレポート出力モジュール (既定)
 │       └── OpenXmlReport.psm1           # OpenXML フォールバック出力モジュール
 ├── scripts/
@@ -70,7 +72,8 @@ Java_Heap_Dump_Tool/
 └── tests/
     ├── HeapDumpTool.Tests.ps1           # Windows PowerShell 5.1 向け統合テストスイート
     ├── TwoFileComparison.Tests.ps1      # 2ファイル (Before / After) 比較モードの回帰テスト (JDK・Excel 不要)
-    └── ZipInputDiscovery.Tests.ps1      # ZIP 自動認識・選択ダイアログ・E2E 検証テスト (JDK・Excel 不要)
+    ├── ZipInputDiscovery.Tests.ps1      # ZIP 自動認識・選択ダイアログ・E2E 検証テスト (JDK・Excel 不要)
+    └── LauncherDialog.Tests.ps1         # .bat 起動・GUI 実行設定ランチャーダイアログ検証テスト (JDK・Excel 不要)
 ```
 
 ---
@@ -95,9 +98,25 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test\Generate-SampleData.ps1 
 powershell -ExecutionPolicy Bypass -File .\tests\HeapDumpTool.Tests.ps1
 powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   # 2ファイル (Before / After) 比較モード
 powershell -ExecutionPolicy Bypass -File .\tests\ZipInputDiscovery.Tests.ps1   # ZIP 自動認識・選択ダイアログ
+powershell -ExecutionPolicy Bypass -File .\tests\LauncherDialog.Tests.ps1      # .bat 起動・GUI 実行設定ダイアログ
 ```
 
-### 2. 実務の性能試験ダンプを分析する
+### 2. GUI ダイアログから起動して分析する（ダブルクリックで実行）
+
+エクスプローラーで **`Analyze-HeapDumps.bat`** をダブルクリックすると、自動的に **64bit 版 Windows PowerShell 5.1** (`-ExecutionPolicy Bypass -STA`) で実行設定ダイアログが起動します。
+
+- **入力ソース選択タブ**:
+  - **ZIP アーカイブ (`-ZipPath` / `-NoDialog`)**: ZIP を選択し、実行後に ZIP 内対象選択ダイアログで Before/After や HPROF/Histogram を絞り込み（または `-NoDialog` で自動選択）
+  - **フォルダ自動認識 (`-InputDir` / `-Recurse`)**: ダンプ格納フォルダを指定して自動探索
+  - **フェーズ別ファイル指定 (`-BeforeFiles` / `-DuringFiles` / `-AfterFiles`)**: 各フェーズのファイルを複数指定（Before/After の2ファイル比較にも対応）
+  - **マニフェスト JSON (`-ManifestPath`)**: JSON マニフェストを指定
+- **解析オプション**: `-AppPackagePrefixes`、`-ConfigPath`、`-AnalysisMode`、`-MaxGraphObjects`、`-ForceRecompile`
+- **レポート出力オプション**: `-OutputPath`、`-ExcelEngine`、`-OpenReport`、`-ExportJsonSummary`、`-NoCharts`
+- **実行コマンドプレビュー**: 選択内容に対応する PowerShell コマンドラインをリアルタイム表示＆クリップボードへコピー可能
+- **ドラッグ＆ドロップ対応**: ZIP ファイル・フォルダ・マニフェスト JSON・ダンプファイルを `Analyze-HeapDumps.bat` へドラッグ＆ドロップすると、該当タブにパスが入力された状態でダイアログが開きます。
+- **CLI 引数パススルー**: `Analyze-HeapDumps.bat -InputDir .\dumps -ExcelEngine Auto` のようにオプション付きで呼び出した場合は、ダイアログを開かずそのまま `Analyze-HeapDumps.ps1` をバッチ実行します。
+
+### 3. CLI から実務の性能試験ダンプを分析する
 
 #### パターン A: フォルダ自動認識（推奨）
 
@@ -149,7 +168,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\ZipInputDiscovery.Tests.ps1   #
 # ZIP ファイルを直接指定して解析対象選択ダイアログを表示
 .\Analyze-HeapDumps.ps1 -ZipPath "C:\perf-tests\dumps_20261215.zip" -AppPackagePrefixes "com.mycompany." -OpenReport
 
-# 引数なし (または -Interactive) で ZIP ファイル選択ダイアログから起動
+# 引数なし (または -Interactive) で GUI 実行設定ダイアログを起動
 .\Analyze-HeapDumps.ps1
 .\Analyze-HeapDumps.ps1 -Interactive -AppPackagePrefixes "com.mycompany." -OpenReport
 
@@ -286,8 +305,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\ZipInputDiscovery.Tests.ps1   #
 |---|---|---|
 | `-InputDir` | — | ダンプ・ヒストグラム格納ディレクトリ（自動探索） |
 | `-ZipPath` | — | ダンプ・ヒストグラム格納 ZIP アーカイブ（自動認識＋選択ダイアログ） |
-| `-Interactive` | `false` | 対話ダイアログモードを明示起動（`-ZipPath` 未指定時は ZIP 選択ダイアログを表示） |
-| `-NoDialog` | `false` | `-ZipPath` 指定時に選択ダイアログを省略し、先頭フォルダの対象を自動選択 |
+| `-Interactive` | `false` | コマンドラインで指定可能な全機能を選択できる GUI 実行設定ダイアログを起動（`Analyze-HeapDumps.bat` のダブルクリック時や入力省略時にも自動起動） |
+| `-NoDialog` | `false` | GUI ダイアログを省略してバッチ実行（`-ZipPath` 指定時は先頭フォルダの対象を自動選択） |
 | `-BeforeFiles` / `-DuringFiles` / `-AfterFiles` | — | 各フェーズのファイルを明示指定 |
 | `-ManifestPath` | — | 順序・フェーズ・日時を明示する JSON マニフェスト |
 | `-AppPackagePrefixes` | 設定 JSON 準拠 | 対象 WAR アプリのパッケージプレフィックス配列 |

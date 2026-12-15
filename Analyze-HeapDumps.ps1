@@ -39,13 +39,13 @@
     自動認識し、ダイアログで解析対象を選択できます。
 
 .PARAMETER Interactive
-    ダイアログによる対話モードを明示起動します。-ZipPath 未指定時は ZIP ファイル選択ダイアログから開始します。
-    (-ZipPath / -InputDir / -BeforeFiles / -DuringFiles / -AfterFiles / -ManifestPath をすべて省略した場合も
-     対話環境では自動的に ZIP ファイル選択ダイアログを起動します。)
+    コマンドラインで指定可能な全機能・オプションを GUI で選択できる実行設定ランチャーダイアログを表示します。
+    Analyze-HeapDumps.bat のダブルクリック時、または入力パラメータ (-ZipPath / -InputDir / -BeforeFiles /
+    -DuringFiles / -AfterFiles / -ManifestPath) をすべて省略して対話環境で起動した場合も自動的に表示されます。
 
 .PARAMETER NoDialog
-    -ZipPath 指定時に GUI 選択ダイアログを表示せず、最初に検出された起点フォルダの全対象ファイルを
-    自動選択して解析します (バッチ実行・自動テスト向け)。
+    GUI ダイアログを表示せずにバッチ実行します。-ZipPath 指定時は最初に検出された起点フォルダの
+    全対象ファイルを自動選択して解析します (バッチ実行・自動テスト向け)。
 
 .PARAMETER OutputPath
     出力する Excel (.xlsx) ファイルパス。省略時は .\output\HeapLeakReport_<日時>.xlsx。
@@ -117,21 +117,11 @@ $coreDir    = Join-Path $scriptRoot 'src\core'
 $psModDir   = Join-Path $scriptRoot 'src\powershell'
 $cacheDir   = Join-Path $scriptRoot '.cache'
 
-# 設定ファイル読み込み
-if ([string]::IsNullOrEmpty($ConfigPath)) {
-    $defaultCfg = Join-Path $scriptRoot 'config\analysis-config.sample.json'
-    if (Test-Path -LiteralPath $defaultCfg) { $ConfigPath = $defaultCfg }
-}
-
-$cfg = $null
-if (-not [string]::IsNullOrEmpty($ConfigPath) -and (Test-Path -LiteralPath $ConfigPath)) {
-    $cfg = Get-Content -LiteralPath $ConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
-}
-
 # モジュールロード
 Import-Module (Join-Path $psModDir 'EngineLoader.psm1')      -Force
 Import-Module (Join-Path $psModDir 'InputDiscovery.psm1')    -Force
 Import-Module (Join-Path $psModDir 'ZipInputDiscovery.psm1') -Force
+Import-Module (Join-Path $psModDir 'LauncherDialog.psm1')    -Force
 Import-Module (Join-Path $psModDir 'ExcelComReport.psm1')    -Force
 Import-Module (Join-Path $psModDir 'OpenXmlReport.psm1')     -Force
 
@@ -139,40 +129,111 @@ Write-Host '====================================================================
 Write-Host ' Java Heap Dump & Leak Analyzer (OpenJDK 21 / JBoss EAP 8.1.9 / ECS)' -ForegroundColor Cyan
 Write-Host '========================================================================' -ForegroundColor Cyan
 
-$effectiveBeforeFiles = @($BeforeFiles)
-$effectiveDuringFiles = @($DuringFiles)
-$effectiveAfterFiles  = @($AfterFiles)
+$effectiveInputDir           = $InputDir
+$effectiveBeforeFiles        = @($BeforeFiles)
+$effectiveDuringFiles        = @($DuringFiles)
+$effectiveAfterFiles         = @($AfterFiles)
+$effectiveManifestPath       = $ManifestPath
+$effectiveZipPath            = $ZipPath
+$effectiveNoDialog           = [bool]$NoDialog.IsPresent
+$effectiveRecurse            = [bool]$Recurse.IsPresent
+$effectiveOutputPath         = $OutputPath
+$effectiveConfigPath         = $ConfigPath
+$effectiveAppPackagePrefixes = @($AppPackagePrefixes)
+$effectiveAnalysisMode       = $AnalysisMode
+$effectiveMaxGraphObjects    = $MaxGraphObjects
+$effectiveExcelEngine        = $ExcelEngine
+$effectiveNoCharts           = [bool]$NoCharts.IsPresent
+$effectiveExportJsonSummary  = [bool]$ExportJsonSummary.IsPresent
+$effectiveOpenReport         = [bool]$OpenReport.IsPresent
+$effectiveForceRecompile     = [bool]$ForceRecompile.IsPresent
 $zipTempRoot = ''
 
+$isWindowsDesktop = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) -and [Environment]::UserInteractive
+$waitOnExit = ($env:HEAP_TOOL_WAIT_ON_EXIT -eq '1') -and $isWindowsDesktop
+$didStartWork = $false
+$exitCode = 0
+
 try {
-    # ZIP 入力 / 対話ダイアログによる解析対象選択
-    $hasExplicitInput = (-not [string]::IsNullOrEmpty($InputDir)) -or
+    # 対話ランチャーダイアログによる機能・オプション選択
+    $hasExplicitInput = (-not [string]::IsNullOrEmpty($effectiveInputDir)) -or
         ($effectiveBeforeFiles.Count -gt 0) -or
         ($effectiveDuringFiles.Count -gt 0) -or
         ($effectiveAfterFiles.Count -gt 0) -or
-        (-not [string]::IsNullOrEmpty($ManifestPath)) -or
-        (-not [string]::IsNullOrEmpty($ZipPath))
+        (-not [string]::IsNullOrEmpty($effectiveManifestPath)) -or
+        (-not [string]::IsNullOrEmpty($effectiveZipPath))
 
-    $isWindowsDesktop = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) -and [Environment]::UserInteractive
+    $shouldShowLauncher = (-not $effectiveNoDialog) -and ($Interactive.IsPresent -or (-not $hasExplicitInput))
 
-    if ((-not $NoDialog) -and [string]::IsNullOrEmpty($ZipPath) -and ($Interactive -or (-not $hasExplicitInput))) {
+    if ($shouldShowLauncher) {
         if ($isWindowsDesktop) {
-            Write-Host 'ZIP ファイル選択ダイアログを表示しています...' -ForegroundColor Cyan
-            $pickedZip = Show-ZipFileOpenDialog -InitialDirectory (Get-Location).Path
-            if ([string]::IsNullOrEmpty($pickedZip)) {
-                Write-Host 'ZIP ファイルの選択がキャンセルされました。処理を終了します。' -ForegroundColor Yellow
+            Write-Host '実行設定ダイアログを表示しています...' -ForegroundColor Cyan
+            $initOpts = @{
+                InputDir           = $effectiveInputDir
+                BeforeFiles        = $effectiveBeforeFiles
+                DuringFiles        = $effectiveDuringFiles
+                AfterFiles         = $effectiveAfterFiles
+                ManifestPath       = $effectiveManifestPath
+                ZipPath            = $effectiveZipPath
+                NoDialog           = $effectiveNoDialog
+                Recurse            = $effectiveRecurse
+                OutputPath         = $effectiveOutputPath
+                ConfigPath         = $effectiveConfigPath
+                AppPackagePrefixes = $effectiveAppPackagePrefixes
+                AnalysisMode       = $effectiveAnalysisMode
+                MaxGraphObjects    = $effectiveMaxGraphObjects
+                ExcelEngine        = $effectiveExcelEngine
+                NoCharts           = $effectiveNoCharts
+                ExportJsonSummary  = $effectiveExportJsonSummary
+                OpenReport         = $effectiveOpenReport
+                ForceRecompile     = $effectiveForceRecompile
+            }
+            $launcherParams = Show-AnalyzerLauncherDialog -InitialOptions $initOpts -ScriptRoot $scriptRoot -InitialDirectory (Get-Location).Path
+            if ($null -eq $launcherParams) {
+                Write-Host '実行がキャンセルされました。処理を終了します。' -ForegroundColor Yellow
                 return
             }
-            $ZipPath = $pickedZip
+
+            $effectiveInputDir           = [string]$launcherParams.InputDir
+            $effectiveBeforeFiles        = @($launcherParams.BeforeFiles)
+            $effectiveDuringFiles        = @($launcherParams.DuringFiles)
+            $effectiveAfterFiles         = @($launcherParams.AfterFiles)
+            $effectiveManifestPath       = [string]$launcherParams.ManifestPath
+            $effectiveZipPath            = [string]$launcherParams.ZipPath
+            $effectiveNoDialog           = [bool]$launcherParams.NoDialog
+            $effectiveRecurse            = [bool]$launcherParams.Recurse
+            $effectiveOutputPath         = [string]$launcherParams.OutputPath
+            $effectiveConfigPath         = [string]$launcherParams.ConfigPath
+            $effectiveAppPackagePrefixes = @($launcherParams.AppPackagePrefixes)
+            $effectiveAnalysisMode       = [string]$launcherParams.AnalysisMode
+            $effectiveMaxGraphObjects    = [int]$launcherParams.MaxGraphObjects
+            $effectiveExcelEngine        = [string]$launcherParams.ExcelEngine
+            $effectiveNoCharts           = [bool]$launcherParams.NoCharts
+            $effectiveExportJsonSummary  = [bool]$launcherParams.ExportJsonSummary
+            $effectiveOpenReport         = [bool]$launcherParams.OpenReport
+            $effectiveForceRecompile     = [bool]$launcherParams.ForceRecompile
+
+            Write-Host ("実行オプション: {0}" -f (Format-AnalyzerCommandPreview -Parameters $launcherParams)) -ForegroundColor Gray
         }
         elseif ($Interactive) {
-            throw '非対話環境のため ZIP 選択ダイアログを表示できません。-ZipPath と -NoDialog、または -InputDir / -BeforeFiles / -AfterFiles を指定してください。'
+            throw '非対話環境のため実行設定ダイアログを表示できません。-ZipPath と -NoDialog、または -InputDir / -BeforeFiles / -AfterFiles / -ManifestPath を指定してください。'
         }
     }
 
-    if (-not [string]::IsNullOrEmpty($ZipPath)) {
-        Write-Host ("ZIP アーカイブを走査しています: {0}" -f $ZipPath) -ForegroundColor Cyan
-        $zipDiscovery = Find-ZipHeapDumpTargets -ZipPath $ZipPath
+    # 設定ファイル読み込み (ダイアログでの変更を反映させるためダイアログ後に読み込み)
+    $resolvedConfigPath = $effectiveConfigPath
+    if ([string]::IsNullOrEmpty($resolvedConfigPath)) {
+        $defaultCfg = Join-Path $scriptRoot 'config\analysis-config.sample.json'
+        if (Test-Path -LiteralPath $defaultCfg) { $resolvedConfigPath = $defaultCfg }
+    }
+    $cfg = $null
+    if (-not [string]::IsNullOrEmpty($resolvedConfigPath) -and (Test-Path -LiteralPath $resolvedConfigPath)) {
+        $cfg = Get-Content -LiteralPath $resolvedConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+    }
+
+    if (-not [string]::IsNullOrEmpty($effectiveZipPath)) {
+        Write-Host ("ZIP アーカイブを走査しています: {0}" -f $effectiveZipPath) -ForegroundColor Cyan
+        $zipDiscovery = Find-ZipHeapDumpTargets -ZipPath $effectiveZipPath
         if (@($zipDiscovery.AllItems).Count -eq 0) {
             throw ("ZIP 内に解析対象ファイルが見つかりませんでした: {0}。対象パターン: heap_before_YYYYMMDD_HHMMSS.hprof / heap_after_YYYYMMDD_HHMMSS.hprof および同一起点フォルダ内の heap_histogram_before_YYYYMMDD_HHMMSS.txt / heap_histogram_after_YYYYMMDD_HHMMSS.txt" -f $zipDiscovery.ZipPath)
         }
@@ -180,7 +241,7 @@ try {
         Write-Host ("ZIP 内から {0} フォルダ / {1} ファイルを自動認識しました。" -f @($zipDiscovery.Groups).Count, @($zipDiscovery.AllItems).Count) -ForegroundColor Green
 
         $selectedZipItems = $null
-        if ($NoDialog) {
+        if ($effectiveNoDialog) {
             $selectedZipItems = @(Get-DefaultZipSelectedItems -DiscoveryResult $zipDiscovery)
         }
         else {
@@ -194,6 +255,7 @@ try {
             }
         }
 
+        $didStartWork = $true
         Write-Host ("選択された {0} 件を ZIP から一時展開しています..." -f @($selectedZipItems).Count) -ForegroundColor Cyan
         $zipExtract = Expand-ZipSelectedTargets -ZipPath $zipDiscovery.ZipPath -SelectedTargets @($selectedZipItems)
         $zipTempRoot = $zipExtract.TempRoot
@@ -205,6 +267,8 @@ try {
         }
     }
 
+    $didStartWork = $true
+
     # 同じファイルをマニフェスト・-BeforeFiles/-DuringFiles/-AfterFiles で 2 回以上指定した場合は、件数に関係なく止める
     # (例: マニフェストの Before と After に同じ path、マニフェストの Before と -AfterFiles に同じファイル、
     #  -BeforeFiles B -AfterFiles B に別のファイルを含む -InputDir を加えた場合。黙って片方を無視しない)
@@ -212,7 +276,7 @@ try {
         -BeforeFiles $effectiveBeforeFiles `
         -DuringFiles $effectiveDuringFiles `
         -AfterFiles $effectiveAfterFiles `
-        -ManifestPath $ManifestPath
+        -ManifestPath $effectiveManifestPath
     if ($null -ne $dupFile) {
         throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $dupFile)
     }
@@ -220,12 +284,12 @@ try {
     # 入力ファイル探索
     $phaseCfg = if ($null -ne $cfg) { $cfg.phaseDetection } else { $null }
     $inputs = @(Get-SnapshotInputs `
-        -InputDir $InputDir `
+        -InputDir $effectiveInputDir `
         -BeforeFiles $effectiveBeforeFiles `
         -DuringFiles $effectiveDuringFiles `
         -AfterFiles $effectiveAfterFiles `
-        -ManifestPath $ManifestPath `
-        -Recurse:$Recurse `
+        -ManifestPath $effectiveManifestPath `
+        -Recurse:$effectiveRecurse `
         -PhaseConfig $phaseCfg)
 
     if ($inputs.Count -eq 0) {
@@ -236,12 +300,12 @@ try {
     # 有効な入力が 1 件しか残らない場合は、比較できない理由を示して中止する
     # (従来は単一スナップショット解析に黙って切り替わり、Before だけの結果が試験後の結果のように出力されていた)
     $requestedFiles = @(Get-SnapshotCandidatePaths `
-        -InputDir $InputDir `
+        -InputDir $effectiveInputDir `
         -BeforeFiles $effectiveBeforeFiles `
         -DuringFiles $effectiveDuringFiles `
         -AfterFiles $effectiveAfterFiles `
-        -ManifestPath $ManifestPath `
-        -Recurse:$Recurse)
+        -ManifestPath $effectiveManifestPath `
+        -Recurse:$effectiveRecurse)
 # マニフェスト・明示指定どうしの重複は冒頭の Find-DuplicateSnapshotPath で止めている。
 # $requestedFiles は -InputDir 由来の重複だけ除去済み (同じファイルを明示指定と -InputDir の両方で指定しても 1 件)
 if ($requestedFiles.Count -ge 2 -and $inputs.Count -lt 2) {
@@ -256,7 +320,7 @@ for ($i = 0; $i -lt $inputs.Count; $i++) {
 
 # コア C# 5.0 エンジンロード
 Write-Host "`n[1/4] 高速解析エンジン (C# 5.0 / .NET Framework) を初期化しています..." -ForegroundColor Yellow
-Initialize-HeapDumpEngine -CoreSourceDir $coreDir -CacheDir $cacheDir -ForceRecompile:$ForceRecompile
+Initialize-HeapDumpEngine -CoreSourceDir $coreDir -CacheDir $cacheDir -ForceRecompile:$effectiveForceRecompile
 
 # AnalysisOptions 構築
 $aOpts = New-Object JavaHeapDumpTool.AnalysisOptions
@@ -276,9 +340,9 @@ if ($null -ne $cfg -and $null -ne $cfg.target) {
     if ($null -ne $cfg.target.jbossPackagePrefixes) { $aOpts.JBossPackagePrefixes = [string[]]$cfg.target.jbossPackagePrefixes }
     if ($null -ne $cfg.target.thirdPartyPackagePrefixes) { $aOpts.ThirdPartyPackagePrefixes = [string[]]$cfg.target.thirdPartyPackagePrefixes }
 }
-if ($AppPackagePrefixes.Count -gt 0) { $aOpts.AppPackagePrefixes = $AppPackagePrefixes }
-if (-not [string]::IsNullOrEmpty($AnalysisMode)) { $aOpts.Mode = $AnalysisMode }
-if ($MaxGraphObjects -gt 0) { $aOpts.MaxGraphObjects = $MaxGraphObjects }
+if ($effectiveAppPackagePrefixes.Count -gt 0) { $aOpts.AppPackagePrefixes = $effectiveAppPackagePrefixes }
+if (-not [string]::IsNullOrEmpty($effectiveAnalysisMode)) { $aOpts.Mode = $effectiveAnalysisMode }
+if ($effectiveMaxGraphObjects -gt 0) { $aOpts.MaxGraphObjects = $effectiveMaxGraphObjects }
 
 # 各スナップショットの解析実行
 Write-Host "`n[2/4] スナップショットを解析しています..." -ForegroundColor Yellow
@@ -350,13 +414,13 @@ if ($report.Snapshots.Count -ge 2) {
 }
 
 # 出力パス決定
-if ([string]::IsNullOrEmpty($OutputPath)) {
+if ([string]::IsNullOrEmpty($effectiveOutputPath)) {
     $outDir = Join-Path $scriptRoot 'output'
     if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
-    $OutputPath = Join-Path $outDir ("HeapLeakReport_{0}.xlsx" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+    $effectiveOutputPath = Join-Path $outDir ("HeapLeakReport_{0}.xlsx" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
 }
 
-$effectiveEngine = $ExcelEngine
+$effectiveEngine = $effectiveExcelEngine
 if ([string]::IsNullOrEmpty($effectiveEngine)) {
     if ($null -ne $cfg -and $null -ne $cfg.report -and -not [string]::IsNullOrEmpty([string]$cfg.report.excelEngine)) {
         $effectiveEngine = [string]$cfg.report.excelEngine
@@ -366,8 +430,8 @@ if ([string]::IsNullOrEmpty($effectiveEngine)) {
     }
 }
 $fontName = if ($null -ne $cfg -and $null -ne $cfg.report -and -not [string]::IsNullOrEmpty([string]$cfg.report.fontName)) { [string]$cfg.report.fontName } else { 'Meiryo UI' }
-$includeCharts = -not $NoCharts.IsPresent
-if (-not $NoCharts.IsPresent -and $null -ne $cfg -and $null -ne $cfg.report -and $null -ne $cfg.report.includeCharts) {
+$includeCharts = -not $effectiveNoCharts
+if (-not $effectiveNoCharts -and $null -ne $cfg -and $null -ne $cfg.report -and $null -ne $cfg.report.includeCharts) {
     $includeCharts = [bool]$cfg.report.includeCharts
 }
 
@@ -375,24 +439,24 @@ if (-not $NoCharts.IsPresent -and $null -ne $cfg -and $null -ne $cfg.report -and
 Write-Host ("`n[4/4] Excel レポートを出力しています (Engine={0})..." -f $effectiveEngine) -ForegroundColor Yellow
 $finalExcelPath = ''
 if ($effectiveEngine -eq 'Com') {
-    $finalExcelPath = Export-HeapAnalysisExcelCom -Report $report -OutputPath $OutputPath -FontName $fontName -IncludeCharts $includeCharts
+    $finalExcelPath = Export-HeapAnalysisExcelCom -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
 }
 elseif ($effectiveEngine -eq 'OpenXml') {
-    $finalExcelPath = Export-HeapAnalysisExcelOpenXml -Report $report -OutputPath $OutputPath -FontName $fontName -IncludeCharts $includeCharts
+    $finalExcelPath = Export-HeapAnalysisExcelOpenXml -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
 }
 else {
     # Auto: COM を試し、Excel 未導入環境なら OpenXML へ自動フォールバック
     try {
-        $finalExcelPath = Export-HeapAnalysisExcelCom -Report $report -OutputPath $OutputPath -FontName $fontName -IncludeCharts $includeCharts
+        $finalExcelPath = Export-HeapAnalysisExcelCom -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
     }
     catch {
         Write-Warning ("Excel COM が利用できないため OpenXML エンジンへフォールバックします: {0}" -f $_.Exception.Message)
-        $finalExcelPath = Export-HeapAnalysisExcelOpenXml -Report $report -OutputPath $OutputPath -FontName $fontName -IncludeCharts $includeCharts
+        $finalExcelPath = Export-HeapAnalysisExcelOpenXml -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
     }
 }
 
 # オプション: JSON サマリー出力
-if ($ExportJsonSummary) {
+if ($effectiveExportJsonSummary) {
     $jsonOut = [System.IO.Path]::ChangeExtension($finalExcelPath, '.summary.json')
     $summaryObj = [PSCustomObject]@{
         generatedAt        = $report.GeneratedAtLocal.ToString('o')
@@ -462,12 +526,42 @@ if ($report.Findings.Count -gt 0) {
     }
 }
 
-if ($OpenReport) {
+if ($effectiveOpenReport) {
     Start-Process -FilePath $finalExcelPath
 }
+}
+catch {
+    if ($waitOnExit) {
+        Write-Host ''
+        Write-Host ('[ERROR] ' + $_.Exception.Message) -ForegroundColor Red
+        if ($null -ne $_.Exception.InnerException) {
+            Write-Host ('  詳細: ' + $_.Exception.InnerException.Message) -ForegroundColor DarkRed
+        }
+        $exitCode = 1
+    }
+    else {
+        throw
+    }
 }
 finally {
     if (-not [string]::IsNullOrEmpty($zipTempRoot) -and (Test-Path -LiteralPath $zipTempRoot)) {
         Remove-Item -LiteralPath $zipTempRoot -Recurse -Force -ErrorAction SilentlyContinue
     }
+}
+
+if ($waitOnExit -and ($didStartWork -or $exitCode -ne 0)) {
+    Write-Host ''
+    Write-Host '何かキーを押すとウィンドウを閉じます...' -ForegroundColor DarkGray
+    try {
+        if (-not [Console]::IsInputRedirected) {
+            [void][Console]::ReadKey($true)
+        }
+    }
+    catch {
+        # 非コンソールホスト等の場合は無視して終了
+    }
+}
+
+if ($exitCode -ne 0) {
+    exit $exitCode
 }
