@@ -474,13 +474,13 @@ if ($effectiveExportJsonSummary) {
         baselineTotalMB    = [Math]::Round($report.BaselineTotalBytes / 1MB, 2)
         finalTotalMB       = [Math]::Round($report.FinalTotalBytes / 1MB, 2)
         netHeapGrowthMB    = [Math]::Round($report.NetTotalHeapGrowthBytes / 1MB, 2)
-        unreclaimedRatio   = $(if ($report.HasDuringPhase) { [Math]::Round($report.TotalUnreclaimedRatio * 100.0, 1) } else { $null })
+        unreclaimedRatio   = $(if ($report.HasTotalUnreclaimedRatio) { [Math]::Round($report.TotalUnreclaimedRatio * 100.0, 1) } else { $null })
         retentionEvidenceSnapshot = $(if ($null -ne $report.PrimaryHprof) {
             [PSCustomObject]@{ fileName = $report.PrimaryHprof.FileName; phase = $report.PrimaryHprof.Phase; mode = $report.PrimaryHprof.AnalysisModeUsed }
         } else { $null })
         findingsCount      = $report.Findings.Count
         topFindings        = @($report.Findings | Select-Object -First 10)
-        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, NetGrowthBytes, @{ Name = 'LatestRetainedBytes'; Expression = { if ($_.HasLatestRetained) { $_.LatestRetainedBytes } else { $null } } }, @{ Name = 'UnreclaimedRatio'; Expression = { if ($report.HasDuringPhase) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
+        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, NetGrowthBytes, @{ Name = 'LatestRetainedBytes'; Expression = { if ($_.HasLatestRetained) { $_.LatestRetainedBytes } else { $null } } }, @{ Name = 'UnreclaimedRatio'; Expression = { if ($_.HasUnreclaimedRatio) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
         comparisonMode     = $report.ComparisonMode
         hasDuringPhase     = $report.HasDuringPhase
         hasTrendMetrics    = $report.HasTrendMetrics
@@ -512,11 +512,11 @@ if ($report.Snapshots.Count -ge 2) {
     Write-Host (" After           : {0}" -f $report.Snapshots[$report.AfterSnapshotIndex].FileName)
 }
 Write-Host (" 総ヒープ推移    : {0:0.00} MB -> {1:0.00} MB (純増 {2:+0.00;-0.00;0.00} MB)" -f ($report.BaselineTotalBytes / 1MB), ($report.FinalTotalBytes / 1MB), ($report.NetTotalHeapGrowthBytes / 1MB))
-if ($report.HasDuringPhase) {
+if ($report.HasTotalUnreclaimedRatio) {
     Write-Host (" 試験後 残存率   : {0:0.0}%" -f ($report.TotalUnreclaimedRatio * 100.0))
 }
 else {
-    Write-Host ' 試験後 残存率   : N/A (During スナップショットなし)'
+    Write-Host ' 試験後 残存率   : N/A (During なし、または During ピークが Before 以下のため算出不能)'
 }
 Write-Host (" 検出 WAR        : {0}" -f $(if ($report.DetectedWars.Count -gt 0) { [string]::Join(', ', $report.DetectedWars.ToArray()) } else { '(なし)' }))
 Write-Host (" 出力 Excel      : {0}" -f $finalExcelPath) -ForegroundColor Green

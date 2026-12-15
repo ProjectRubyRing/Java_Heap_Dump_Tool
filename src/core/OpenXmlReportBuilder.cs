@@ -118,8 +118,8 @@ namespace JavaHeapDumpTool
             ws.SetCell(4, 5, "試験後 残存率 (Unreclaimed)", XlsxCellStyle.KpiLabel);
             ws.SetCell(4, 6, "", XlsxCellStyle.KpiLabel);
             ws.MergeCells(4, 5, 4, 6);
-            ws.SetCell(5, 5, r.HasDuringPhase ? string.Format("{0:0.0}%", r.TotalUnreclaimedRatio * 100.0) : "N/A (2時点/単一)",
-                (r.HasDuringPhase && r.TotalUnreclaimedRatio >= 0.70) ? XlsxCellStyle.KpiValueCritical : XlsxCellStyle.KpiValue);
+            ws.SetCell(5, 5, r.HasTotalUnreclaimedRatio ? string.Format("{0:0.0}%", r.TotalUnreclaimedRatio * 100.0) : "N/A (2時点/単一)",
+                (r.HasTotalUnreclaimedRatio && r.TotalUnreclaimedRatio >= 0.70) ? XlsxCellStyle.KpiValueCritical : XlsxCellStyle.KpiValue);
             ws.SetCell(5, 6, "", XlsxCellStyle.KpiValue);
             ws.MergeCells(5, 5, 5, 6);
 

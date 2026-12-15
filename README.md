@@ -227,6 +227,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 - JSON サマリー (`-ExportJsonSummary`) には `comparisonMode` (`BEFORE_AFTER` / `TIME_SERIES` / `SINGLE`)、`hasDuringPhase`、`hasTrendMetrics`、`beforeSnapshot` / `afterSnapshot`（ファイル名・フェーズ・種別）、`analysisNotes` を追加しています。2時点比較では `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は `null` です。
 - Before / After をそれぞれ HPROF とヒストグラムの両方で取得した場合 (4 ファイル・2 フェーズ) も、During がないため 2時点比較モードになります（従来は After 側のファイルを During と誤って扱い、残存率を算出していました）。
 - 一過性の負荷とリークを確実に分離したい場合は、試験中のヒストグラム (`-DuringFiles`) を 1 点以上追加してください。**During を含む 3 時点以上** の入力の分析結果は従来と同じです（During を含まない 3 件以上の入力は、下記「従来版からの挙動変更」のとおり 2時点比較になります）。
+- Before と After で入力種別が異なる場合（例: Before がヒストグラム、After が HPROF）は、測定モデル差（ヒストグラムは JVM が報告する実サイズ、HPROF の Shallow Size は推定モデルによる値）を含む旨の注記が `analysisNotes` に出ます。純増・増加率にはこのモデル差が含まれます。
+- 時系列入力でも、During のピーク合計が Before 以下で分母が成立しない場合は、全体の試験後残存率は **N/A** になります（0.0% とは表示しません）。
 
 **比較できない入力はエラーで停止します**（従来は単一スナップショット解析に黙って切り替わっていました）
 
@@ -256,8 +258,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 | # | 観点 | 配点 |
 |---|---|---|
 | 1 | 純増の大きさ (Before→After) | 最大 32 点: 純増 ≥100MB または最終ヒープの 15% 以上で 32 点、≥30MB/8% で 26 点、≥10MB/3% で 20 点、≥2MB/1% で 14 点、≥0.5MB または純増インスタンス ≥1,000 で 8 点、WAR/APP クラスで純増インスタンス ≥50 の場合 5 点 |
-| 2 | 試験後残存パターン | 最大 26 点: During がある場合は残存率 ≥0.90 で 26 点、≥0.70（`highUnreclaimedRatioThreshold`）で 20 点、≥0.45 で 11 点、<0.20 は一過性負荷とみなして **−22 点**。During がない場合は増加率で代替し、新規クラス（≥1MB または After ≥500 インスタンス）で 20 点、増加率 ≥200% で 22 点、≥50% で 15 点、≥15% で 8 点 |
-| 3 | 単調増加 | 最大 14 点: 3 時点以上では単調増加率 ≥0.99 で 14 点、≥0.66 で 9 点、≥0.50 で 4 点。2 時点比較では増加していれば一律 +6 点 |
+| 2 | 試験後残存パターン | 最大 26 点: During がある場合は残存率 ≥0.90 で 26 点、≥0.70（`highUnreclaimedRatioThreshold`）で 20 点、≥0.45 で 11 点、<0.20 は一過性負荷とみなして **−22 点**。During がない場合は増加率で代替し、増加率 ≥200% で 22 点、≥50% で 15 点、≥15% で 8 点。新規クラスは増加率の対象にせず絶対量のみで判定し、≥1MB または After ≥500 インスタンスで 20 点（それ未満の新規クラスはこの項目では加点なし） |
+| 3 | 単調増加 | 最大 14 点: 3 時点以上では単調増加率 ≥0.99 で 14 点、≥0.66 で 9 点、≥0.50 で 4 点。スナップショットが 2 件の場合のみ、増加していれば +6 点（During を含まない 3 件以上では加点なし） |
 | 4 | HPROF Retained Size と保持パターン | Retained 占有率 ≥25% で 18 点、≥10% で 13 点、≥4% で 8 点、≥1% で 4 点。インスタンス数が増えていないのに Retained Delta が 1MB（`minGrowthBytesForAlert`）を超える場合は +12 点（コンテナ肥大化。Before/After 両方の HPROF がある場合のみ）。Static 保持元 +8 点（純増あり又は Retained 占有 ≥3% 時）、ThreadLocal 値 +10 点（純増あり又は WAR/APP 時）、肥大化コレクション保持元 +6 点（Retained 占有 ≥3% 時） |
 | 5 | WAR/APP ボーナス | 最大 10 点: WAR/APP クラスで純増 > 0 または Retained 占有率 ≥2% の場合 +10 点 |
 
