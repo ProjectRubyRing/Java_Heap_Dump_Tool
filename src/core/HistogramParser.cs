@@ -144,6 +144,11 @@ namespace JavaHeapDumpTool
         public long FinalTotalBytes { get; set; }
         public long NetTotalHeapGrowthBytes { get; set; }
         public double TotalUnreclaimedRatio { get; set; }
+        // True only when TotalUnreclaimedRatio was computed from a real During peak that
+        // exceeded Before (positive denominator). When false the total ratio is not
+        // measurable and reports must show N/A; TotalUnreclaimedRatio is then 0.0 and
+        // must never be read as a measured value.
+        public bool HasTotalUnreclaimedRatio { get; set; }
         public long BaselineWarBytes { get; set; }
         public long FinalWarBytes { get; set; }
         public long NetWarGrowthBytes { get; set; }
@@ -616,6 +621,13 @@ namespace JavaHeapDumpTool
             if (primaryHprof != null && !primaryHasRetained)
                 report.AnalysisNotes.Add("使用した HPROF の分析モードでは Retained Size および GC Root 経路は未測定です。");
 
+            if (!string.Equals(ordered[beforeIdx].SourceType ?? "", ordered[afterIdx].SourceType ?? "", StringComparison.OrdinalIgnoreCase))
+            {
+                report.AnalysisNotes.Add(string.Format(
+                    "Before と After で入力種別が異なります (Before: {0} / After: {1})。ヒストグラムのバイト数は JVM が報告する実サイズ、HPROF の Shallow Size は推定モデルによる値のため、純増・増加率には測定モデル差が含まれます。",
+                    ordered[beforeIdx].SourceType, ordered[afterIdx].SourceType));
+            }
+
             report.HasHprof = (primaryHprof != null);
             report.PrimaryHprof = primaryHprof;
             report.BaselineHprof = baselineHprof;
@@ -735,16 +747,20 @@ namespace JavaHeapDumpTool
             {
                 long peakDelta = ordered[peakDuringIdx].TotalBytes - ordered[beforeIdx].TotalBytes;
                 if (peakDelta > 0)
+                {
                     report.TotalUnreclaimedRatio = Math.Max(0.0, Math.Min(2.0, (double)report.NetTotalHeapGrowthBytes / (double)peakDelta));
+                    report.HasTotalUnreclaimedRatio = true;
+                }
                 else
                     // During peak did not exceed Before: the ratio has no valid denominator.
-                    // Leave 0.0 (reports show N/A unless HasTrendMetrics) instead of claiming 1.0.
+                    // Leave 0.0 with HasTotalUnreclaimedRatio = false so reports show N/A
+                    // instead of a measured-looking 0.0%.
                     report.TotalUnreclaimedRatio = 0.0;
             }
             else
             {
                 // No During snapshot: not measurable. Reports/JSON present this as N/A
-                // (ComparisonMode != TIME_SERIES); never fabricate 1.0 here.
+                // (HasTotalUnreclaimedRatio = false); never fabricate 1.0 here.
                 report.TotalUnreclaimedRatio = 0.0;
             }
 
@@ -1047,7 +1063,14 @@ namespace JavaHeapDumpTool
                     }
                     else
                     {
-                        if (row.IsNewClass && (mb >= 1.0 || row.AfterInstances >= 500)) score += 20.0;
+                        if (row.IsNewClass)
+                        {
+                            // New classes are judged by absolute size only. GrowthPercent holds
+                            // the 9999 display sentinel for new classes; letting it fall through
+                            // to the growth-rate branches below would award +22 to any new
+                            // class, however small.
+                            if (mb >= 1.0 || row.AfterInstances >= 500) score += 20.0;
+                        }
                         else if (row.GrowthPercent >= 200.0) score += 22.0;
                         else if (row.GrowthPercent >= 50.0) score += 15.0;
                         else if (row.GrowthPercent >= 15.0) score += 8.0;
@@ -1062,10 +1085,13 @@ namespace JavaHeapDumpTool
                         else if (row.MonotonicityRatio >= 0.66) score += 9.0;
                         else if (row.MonotonicityRatio >= 0.50) score += 4.0;
                     }
-                    else
+                    else if (report.Snapshots != null && report.Snapshots.Count == 2)
                     {
-                        score += 6.0; // 2 snapshots increasing
+                        score += 6.0; // Exactly 2 snapshots: an increase is the only observable direction.
                     }
+                    // 3+ snapshots without a During point: monotonicity is not credited, matching
+                    // the N/A policy for trend metrics. Awarding the 2-point bonus there inflated
+                    // scores for Before x N / After x N inputs.
                 }
                 else
                 {

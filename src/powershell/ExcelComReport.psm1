@@ -600,7 +600,7 @@ function Export-HeapAnalysisExcelCom {
         $kpiDefs = @(
             @{ C1 = 1; C2 = 2; Label = '総合判定'; Value = $Report.OverallVerdictJa; Verdict = $Report.OverallVerdict },
             @{ C1 = 3; C2 = 4; Label = '総ヒープ純増 (Before→After)'; Value = ("{0:+0.00;-0.00;0.00} MB ({1:0.0}→{2:0.0} MB)" -f (ConvertTo-MbValue $Report.NetTotalHeapGrowthBytes), (ConvertTo-MbValue $Report.BaselineTotalBytes), (ConvertTo-MbValue $Report.FinalTotalBytes)); Verdict = '' },
-            @{ C1 = 5; C2 = 6; Label = '試験後 残存率 (Unreclaimed)'; Value = $(if ($Report.HasDuringPhase) { "{0:0.0}%" -f ($Report.TotalUnreclaimedRatio * 100.0) } else { 'N/A (2時点/単一)' }); Verdict = $(if ($Report.HasDuringPhase -and $Report.TotalUnreclaimedRatio -ge 0.70) { 'CRITICAL' } else { '' }) },
+            @{ C1 = 5; C2 = 6; Label = '試験後 残存率 (Unreclaimed)'; Value = $(if ($Report.HasTotalUnreclaimedRatio) { "{0:0.0}%" -f ($Report.TotalUnreclaimedRatio * 100.0) } else { 'N/A (2時点/単一)' }); Verdict = $(if ($Report.HasTotalUnreclaimedRatio -and $Report.TotalUnreclaimedRatio -ge 0.70) { 'CRITICAL' } else { '' }) },
             @{ C1 = 7; C2 = 8; Label = 'WAR/APP領域 純増'; Value = ("{0:+0.00;-0.00;0.00} MB (最終 {1:0.00} MB)" -f (ConvertTo-MbValue $Report.NetWarGrowthBytes), (ConvertTo-MbValue $Report.FinalWarBytes)); Verdict = '' },
             @{ C1 = 9; C2 = 10; Label = '検出された主要リスク件数'; Value = ("{0} 件 (分析スナップショット: {1})" -f $Report.Findings.Count, $Report.Snapshots.Count); Verdict = '' }
         )
