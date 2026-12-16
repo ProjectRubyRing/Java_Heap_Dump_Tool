@@ -274,9 +274,9 @@ try {
     [System.Windows.Forms.Application]::DoEvents()
 
     $st = $form.Tag
-    Test-Case '初期状態: ZIP タブ選択・解析実行ボタン無効・ガイダンスメッセージ表示' {
+    Test-Case '初期状態: ZIP タブ選択・解析実行ボタンは常時有効・ガイダンスメッセージ表示' {
         $st.InputTabControl.SelectedIndex -eq 0 -and
-        $st.RunButton.Enabled -eq $false -and
+        $st.RunButton.Enabled -eq $true -and
         $st.StatusLabel.Text -match 'ZIP ファイルを選択'
     }
 
@@ -285,7 +285,7 @@ try {
     $st.NoDialogCheckBox.Checked = $true
     [System.Windows.Forms.Application]::DoEvents()
     $pZip = Get-AnalyzerLauncherParameters -Form $form
-    Test-Case 'ZIP タブ入力: 二重引用符除去・NoDialog 反映・解析実行ボタン有効化・プレビュー更新' {
+    Test-Case 'ZIP タブ入力: 二重引用符除去・NoDialog 反映・解析実行ボタン有効・プレビュー更新' {
         $st.RunButton.Enabled -eq $true -and
         $pZip.InputMode -eq 'Zip' -and
         $pZip.ZipPath -eq $zipFixture -and
@@ -298,8 +298,8 @@ try {
     $st.InputTabControl.SelectedIndex = 1
     [System.Windows.Forms.Application]::DoEvents()
     $pEmptyDir = Get-AnalyzerLauncherParameters -Form $form
-    Test-Case 'フォルダタブへ切替: 未入力時は解析実行無効・ZIP 値が混入しない' {
-        $st.RunButton.Enabled -eq $false -and
+    Test-Case 'フォルダタブへ切替: 未入力時も解析実行は常時有効・ZIP 値が混入しない' {
+        $st.RunButton.Enabled -eq $true -and
         $pEmptyDir.InputMode -eq 'InputDir' -and
         [string]::IsNullOrEmpty($pEmptyDir.ZipPath)
     }
@@ -392,9 +392,9 @@ try {
     $st.ResetButton.PerformClick()
     [System.Windows.Forms.Application]::DoEvents()
     $pReset = Get-AnalyzerLauncherParameters -Form $form
-    Test-Case 'リセットボタン: 全項目が初期値へ戻り解析実行ボタンが無効化される' {
+    Test-Case 'リセットボタン: 全項目が初期値へ戻る (解析実行ボタンは常時有効のまま)' {
         $st.InputTabControl.SelectedIndex -eq 0 -and
-        $st.RunButton.Enabled -eq $false -and
+        $st.RunButton.Enabled -eq $true -and
         [string]::IsNullOrEmpty($pReset.ZipPath) -and
         [string]::IsNullOrEmpty($pReset.ConfigPath) -and
         [string]::IsNullOrEmpty($pReset.AnalysisMode) -and
@@ -412,7 +412,7 @@ try {
     $form.Close()
     [System.Windows.Forms.Application]::DoEvents()
     Test-Case 'FormClosing ガード: 未入力状態で OK 確定しても閉じず実行を阻止する' {
-        $form.IsDisposed -eq $false -and $form.Visible -eq $true -and $st.RunButton.Enabled -eq $false
+        $form.IsDisposed -eq $false -and $form.Visible -eq $true -and $st.RunButton.Enabled -eq $true
     }
     $form.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 }

@@ -645,6 +645,13 @@ function New-ZipTargetSelectionForm {
     $btnOk.Location = New-Object System.Drawing.Point(716, 12)
     $btnOk.Anchor = ([System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right)
     $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    # 処理開始ボタンは常時有効にし、目立つ紺色にする。未選択のままクリックされた
+    # 場合は、FormClosing の検証で閉じずにサマリー欄の注意表示で知らせる
+    # (従来は 0 件選択時にボタンを無効化していた)
+    $btnOk.BackColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
+    $btnOk.ForeColor = [System.Drawing.Color]::White
+    $btnOk.UseVisualStyleBackColor = $false
+    $toolTip.SetToolTip($btnOk, 'クリックすると選択内容を検証し、問題がなければ解析を開始します。未選択の場合はダイアログを開いたまま注意を表示します。')
 
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = 'キャンセル'
@@ -696,7 +703,7 @@ function New-ZipTargetSelectionForm {
         if ($cnt -eq 0) {
             $st.SummaryLabel.Text = '解析対象を 1 件以上選択してください'
             $st.SummaryLabel.ForeColor = [System.Drawing.Color]::Firebrick
-            $st.OkButton.Enabled = $false
+            # 「解析開始」ボタンは常時有効に保つ (クリック時に FormClosing で検証する)
             return
         }
 
@@ -892,6 +899,18 @@ function New-ZipTargetSelectionForm {
         & $st.UpdateSummary $st
         $sender.Activate()
         $sender.TopMost = $false
+    })
+
+    $form.Add_FormClosing({
+        param($sender, $e)
+        if ($sender.DialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
+            $st = $sender.Tag
+            if ($st.ListView.CheckedItems.Count -eq 0) {
+                # 未選択のまま「解析開始」が押された場合は閉じず、サマリー欄の注意表示で知らせる
+                & $st.UpdateSummary $st
+                $e.Cancel = $true
+            }
+        }
     })
 
     return $form
