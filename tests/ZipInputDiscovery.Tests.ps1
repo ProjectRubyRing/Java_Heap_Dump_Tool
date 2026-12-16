@@ -380,11 +380,20 @@ try {
     $st.ClearAllButton.PerformClick()
     [System.Windows.Forms.Application]::DoEvents()
     $emptySel = @(Get-ZipSelectionFormSelectedItems -Form $form)
-    Test-Case '「すべて解除」ボタン: 0 件になり「解析開始」ボタンが無効化される' {
+    Test-Case '「すべて解除」ボタン: 0 件になり注意メッセージ表示 (「解析開始」ボタンは常時有効のまま)' {
         $emptySel.Count -eq 0 -and
-        $st.OkButton.Enabled -eq $false -and
+        $st.OkButton.Enabled -eq $true -and
         $st.SummaryLabel.Text -match '1 件以上選択'
     }
+
+    # 未選択のまま DialogResult=OK で閉じようとしても FormClosing でキャンセルされること
+    $form.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    $form.Close()
+    [System.Windows.Forms.Application]::DoEvents()
+    Test-Case 'FormClosing ガード: 未選択状態で OK 確定しても閉じず開始を阻止する' {
+        $form.IsDisposed -eq $false -and $form.Visible -eq $true -and $st.OkButton.Enabled -eq $true
+    }
+    $form.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 
     $st.SelectAllButton.PerformClick()
     [System.Windows.Forms.Application]::DoEvents()

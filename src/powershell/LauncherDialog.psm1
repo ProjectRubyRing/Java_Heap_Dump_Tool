@@ -903,6 +903,14 @@ function New-AnalyzerLauncherForm {
     $btnRun.Location = New-Object System.Drawing.Point(570, 12)
     $btnRun.Anchor = ([System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right)
     $btnRun.DialogResult = [System.Windows.Forms.DialogResult]::OK
+    # 処理開始ボタンは常時有効にし、ヘッダーと同じ紺色で目立たせる。入力が不足する
+    # 状態でクリックされた場合は、FormClosing の検証で理由をステータス欄に表示して
+    # ダイアログを開いたままにする (従来は検証が通るまでボタンを無効化していたため、
+    # 起動方法が分からない・実行ボタンが見当たらないという状態になっていた)
+    $btnRun.BackColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
+    $btnRun.ForeColor = [System.Drawing.Color]::White
+    $btnRun.UseVisualStyleBackColor = $false
+    $toolTip.SetToolTip($btnRun, 'クリックすると入力内容を検証し、問題がなければ解析を開始します。未入力の項目がある場合は、ステータス欄に理由を表示します。')
 
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = 'キャンセル'
@@ -1002,13 +1010,13 @@ function New-AnalyzerLauncherForm {
         if ($validation.IsValid) {
             $st.StatusLabel.Text = $validation.InfoMessage
             $st.StatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
-            $st.RunButton.Enabled = $true
         }
         else {
             $st.StatusLabel.Text = $validation.ErrorMessage
             $st.StatusLabel.ForeColor = [System.Drawing.Color]::Firebrick
-            $st.RunButton.Enabled = $false
         }
+        # 「解析実行」ボタンは常時有効に保つ (無効化すると開始手段が見えなくなる)。
+        # ここでは検証結果をステータス欄へ表示するのみとし、確定可否は FormClosing で判定する
     }
 
     $resizeGroups = {
@@ -1341,7 +1349,6 @@ function New-AnalyzerLauncherForm {
             if (-not $validation.IsValid) {
                 $st.StatusLabel.Text = $validation.ErrorMessage
                 $st.StatusLabel.ForeColor = [System.Drawing.Color]::Firebrick
-                $st.RunButton.Enabled = $false
                 $e.Cancel = $true
             }
         }

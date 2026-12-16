@@ -117,6 +117,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 - **解析オプション**: `-AppPackagePrefixes`、`-ConfigPath`、`-AnalysisMode`、`-MaxGraphObjects`、`-ForceRecompile`
 - **レポート出力オプション**: `-OutputPath`、`-ExcelEngine`、`-OpenReport`、`-ExportJsonSummary`、`-NoCharts`
 - **実行コマンドプレビュー**: 選択内容に対応する PowerShell コマンドラインをリアルタイム表示＆クリップボードへコピー可能
+- **「解析実行」ボタン (処理開始)**: ダイアログ下部に常時表示される紺色のボタンです。クリックすると入力内容を検証し、問題がなければそのまま解析を開始します。入力が不足している場合は、ステータス欄に不足内容を表示してダイアログを開いたままにします (従来は検証が通るまでボタンが無効化され、開始手段が見えませんでした)。ZIP 内対象選択ダイアログの「解析開始」ボタンも同じ動作で、未選択のままクリックしても閉じずに注意を表示します。
 - **ドラッグ＆ドロップ対応**: ZIP ファイル・フォルダ・マニフェスト JSON・ダンプファイルを `Analyze-HeapDumps.bat` へドラッグ＆ドロップすると、該当タブにパスが入力された状態でダイアログが開きます。
 - **CLI 引数パススルー**: `Analyze-HeapDumps.bat -InputDir .\dumps -ExcelEngine Auto` のようにオプション付きで呼び出した場合は、ダイアログを開かずそのまま `Analyze-HeapDumps.ps1` をバッチ実行します。
 
