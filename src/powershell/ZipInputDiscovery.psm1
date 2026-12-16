@@ -615,7 +615,7 @@ function New-ZipTargetSelectionForm {
     $listView.ShowGroups = $true
     $listView.HideSelection = $false
 
-    [void]$listView.Columns.Add('ファイル名', 290)
+    [void]$listView.Columns.Add('ファイル名', 400)
     [void]$listView.Columns.Add('フェーズ', 72)
     [void]$listView.Columns.Add('種別', 96)
     [void]$listView.Columns.Add('タイムスタンプ', 142)
@@ -635,15 +635,15 @@ function New-ZipTargetSelectionForm {
     $lblSummary.AutoSize = $false
     $lblSummary.AutoEllipsis = $true
     $lblSummary.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
-    $lblSummary.Location = New-Object System.Drawing.Point(12, 10)
-    $lblSummary.Size = New-Object System.Drawing.Size(692, 36)
-    $lblSummary.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $lblSummary.UseMnemonic = $false
+    $lblSummary.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $lblSummary.Margin = New-Object System.Windows.Forms.Padding(0, 0, 8, 0)
 
     $btnOk = New-Object System.Windows.Forms.Button
     $btnOk.Text = '解析開始'
     $btnOk.Size = New-Object System.Drawing.Size(110, 32)
-    $btnOk.Location = New-Object System.Drawing.Point(716, 12)
-    $btnOk.Anchor = ([System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnOk.Anchor = [System.Windows.Forms.AnchorStyles]::None
+    $btnOk.Margin = New-Object System.Windows.Forms.Padding(4, 0, 4, 0)
     $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
     # 処理開始ボタンは常時有効にし、目立つ紺色にする。未選択のままクリックされた
     # 場合は、FormClosing の検証で閉じずにサマリー欄の注意表示で知らせる
@@ -656,12 +656,25 @@ function New-ZipTargetSelectionForm {
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = 'キャンセル'
     $btnCancel.Size = New-Object System.Drawing.Size(100, 32)
-    $btnCancel.Location = New-Object System.Drawing.Point(834, 12)
-    $btnCancel.Anchor = ([System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnCancel.Anchor = [System.Windows.Forms.AnchorStyles]::None
+    $btnCancel.Margin = New-Object System.Windows.Forms.Padding(4, 0, 0, 0)
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 
-    $pnlBottom.Controls.AddRange(@($lblSummary, $btnOk, $btnCancel))
-
+    # ボタンは自動サイズ列に配置する。固定座標 + Anchor(Right) では、パネルが最終幅に広がる前の
+    # 幅が基準になり、「解析開始」ボタンが画面外へずれていた。
+    $tlpBottom = New-Object System.Windows.Forms.TableLayoutPanel
+    $tlpBottom.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tlpBottom.ColumnCount = 3
+    $tlpBottom.RowCount = 1
+    $tlpBottom.Margin = New-Object System.Windows.Forms.Padding(0)
+    [void]$tlpBottom.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    [void]$tlpBottom.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$tlpBottom.ColumnStyles.Add((New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)))
+    [void]$tlpBottom.RowStyles.Add((New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, 100)))
+    $tlpBottom.Controls.Add($lblSummary, 0, 0)
+    $tlpBottom.Controls.Add($btnOk, 1, 0)
+    $tlpBottom.Controls.Add($btnCancel, 2, 0)
+    $pnlBottom.Controls.Add($tlpBottom)
     # Dock 順序: Fill を先に追加し、Top / Bottom を追加すると正しくレイアウトされる
     $form.Controls.Add($pnlList)
     $form.Controls.Add($pnlToolbar)
@@ -896,6 +909,8 @@ function New-ZipTargetSelectionForm {
         param($sender, $e)
         $st = $sender.Tag
         $st.IsShown = $true
+        # 最終列 (ZIP 内パス) は残り幅いっぱいに広げ、長いパスが切れないようにする
+        try { $st.ListView.Columns[$st.ListView.Columns.Count - 1].Width = -2 } catch {}
         & $st.UpdateSummary $st
         $sender.Activate()
         $sender.TopMost = $false

@@ -280,6 +280,43 @@ try {
         $st.StatusLabel.Text -match 'ZIP ファイルを選択'
     }
 
+    # レイアウト検証: 実行/キャンセル/リセットと各タブの入力欄・ボタンが画面外へはみ出さないこと
+    # (固定座標 + Anchor では DPI 拡大時に実行ボタンが画面外へずれていた)
+    $isInsideForm = {
+        param($ctrl)
+        $r = $ctrl.RectangleToScreen($ctrl.ClientRectangle)
+        $fr = $form.RectangleToScreen($form.ClientRectangle)
+        return ($r.Width -gt 0 -and $r.Height -gt 0 -and $r.Left -ge $fr.Left -and $r.Right -le $fr.Right -and $r.Top -ge $fr.Top -and $r.Bottom -le $fr.Bottom)
+    }
+    $bottomOk = $true
+    foreach ($c in @($st.RunButton, $st.CancelButton, $st.ResetButton)) {
+        if (-not (& $isInsideForm $c)) { $bottomOk = $false }
+    }
+    Test-Case 'レイアウト: 解析実行・キャンセル・リセットボタンがフォーム内に表示される' { $bottomOk }
+    $tabLayoutOk = $true
+    $tabLayoutMsg = ''
+    $tabCtrls = @(
+        @($st.ZipPathTextBox, $st.BrowseZipButton),
+        @($st.InputDirTextBox, $st.BrowseInputDirButton),
+        @($st.BeforeListBox, $st.BeforeAddButton, $st.BeforeClearButton, $st.AfterListBox, $st.AfterClearButton),
+        @($st.ManifestPathTextBox, $st.BrowseManifestButton)
+    )
+    for ($ti = 0; $ti -lt 4; $ti++) {
+        $st.InputTabControl.SelectedIndex = $ti
+        [System.Windows.Forms.Application]::DoEvents()
+        foreach ($c in $tabCtrls[$ti]) {
+            $tabPageRect = $st.InputTabControl.SelectedTab.RectangleToScreen($st.InputTabControl.SelectedTab.ClientRectangle)
+            $cr = $c.RectangleToScreen($c.ClientRectangle)
+            if (-not (& $isInsideForm $c) -or $cr.Right -gt $tabPageRect.Right -or $cr.Bottom -gt $tabPageRect.Bottom) {
+                $tabLayoutOk = $false
+                $tabLayoutMsg += (' [tab{0}:{1}]' -f $ti, $c.GetType().Name)
+            }
+        }
+    }
+    $st.InputTabControl.SelectedIndex = 0
+    [System.Windows.Forms.Application]::DoEvents()
+    Test-Case ('レイアウト: 全タブの入力欄・ボタンがタブ領域内に収まる' + $tabLayoutMsg) { $tabLayoutOk }
+
     # ZIP パス入力 (二重引用符付き) + NoDialog チェック
     $st.ZipPathTextBox.Text = ('"{0}"' -f $zipFixture)
     $st.NoDialogCheckBox.Checked = $true

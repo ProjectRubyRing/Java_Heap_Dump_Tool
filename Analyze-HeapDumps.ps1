@@ -236,6 +236,27 @@ try {
             throw "指定された設定ファイルが見つかりません: $resolvedConfigPath"
         }
         $cfg = Get-Content -LiteralPath $resolvedConfigPath -Raw -Encoding UTF8 | ConvertFrom-Json
+        # 設定 JSON が一部のセクション・キーしか持たない場合でも、StrictMode 下で
+        # 「プロパティが見つかりません」エラーにならないよう、既知のキーを null で補完する
+        $cfgSchema = [ordered]@{
+            target         = @('environmentName', 'appPackagePrefixes', 'warNames', 'jbossPackagePrefixes', 'thirdPartyPackagePrefixes')
+            phaseDetection = @('beforePatterns', 'duringPatterns', 'afterPatterns')
+            analysis       = @('mode', 'maxGraphObjects', 'topSuspects', 'topHistogramClasses', 'topDominators', 'topStaticHolders', 'topCollections', 'minCollectionElements', 'minGrowthBytesForAlert', 'highUnreclaimedRatioThreshold', 'criticalLeakScoreThreshold', 'highLeakScoreThreshold', 'mediumLeakScoreThreshold')
+            report         = @('excelEngine', 'includeCharts', 'fontName', 'maxGcRootPathDepth')
+        }
+        if ($null -eq $cfg -or $cfg -isnot [System.Management.Automation.PSCustomObject]) {
+            throw "設定ファイルの内容が JSON オブジェクトではありません: $resolvedConfigPath"
+        }
+        foreach ($secName in $cfgSchema.Keys) {
+            if ($null -eq $cfg.PSObject.Properties[$secName] -or $null -eq $cfg.$secName) {
+                $cfg | Add-Member -NotePropertyName $secName -NotePropertyValue ([PSCustomObject]@{}) -Force
+            }
+            foreach ($key in $cfgSchema[$secName]) {
+                if ($null -eq $cfg.$secName.PSObject.Properties[$key]) {
+                    $cfg.$secName | Add-Member -NotePropertyName $key -NotePropertyValue $null
+                }
+            }
+        }
     }
 
     if (-not [string]::IsNullOrEmpty($effectiveZipPath)) {

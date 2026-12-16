@@ -368,6 +368,54 @@ function Invoke-LauncherOnStaThread {
     return $box.Result
 }
 
+function New-LauncherTable {
+    <#
+    .SYNOPSIS
+        列・行スタイルを簡易指定して TableLayoutPanel を生成する。
+        指定: 'A' = AutoSize / '50%' = 割合 / '120' = 絶対ピクセル。
+    #>
+    param(
+        [string[]]$Columns,
+        [string[]]$Rows
+    )
+    $t = New-Object System.Windows.Forms.TableLayoutPanel
+    $t.ColumnCount = $Columns.Count
+    $t.RowCount = $Rows.Count
+    $t.Margin = New-Object System.Windows.Forms.Padding(0)
+    $makeStyle = {
+        param([string]$Spec, [bool]$IsColumn)
+        if ($Spec -eq 'A') {
+            if ($IsColumn) { return (New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::AutoSize)) }
+            return (New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::AutoSize))
+        }
+        if ($Spec.EndsWith('%')) {
+            $v = [single]($Spec.TrimEnd('%'))
+            if ($IsColumn) { return (New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Percent, $v)) }
+            return (New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Percent, $v))
+        }
+        $v = [single]$Spec
+        if ($IsColumn) { return (New-Object System.Windows.Forms.ColumnStyle([System.Windows.Forms.SizeType]::Absolute, $v)) }
+        return (New-Object System.Windows.Forms.RowStyle([System.Windows.Forms.SizeType]::Absolute, $v))
+    }
+    foreach ($c in $Columns) { [void]$t.ColumnStyles.Add((& $makeStyle $c $true)) }
+    foreach ($r in $Rows) { [void]$t.RowStyles.Add((& $makeStyle $r $false)) }
+    return ,$t
+}
+
+function New-LauncherFlow {
+    <#
+    .SYNOPSIS
+        コンボ + チェックボックス等を横並びにし、幅不足時は折り返す FlowLayoutPanel を生成する。
+    #>
+    $f = New-Object System.Windows.Forms.FlowLayoutPanel
+    $f.AutoSize = $true
+    $f.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $f.WrapContents = $false
+    $f.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
+    $f.Anchor = ([System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $f.Margin = New-Object System.Windows.Forms.Padding(0)
+    return ,$f
+}
 function New-AnalyzerLauncherForm {
     <#
     .SYNOPSIS
@@ -404,7 +452,9 @@ function New-AnalyzerLauncherForm {
         }
     }
 
-    $desiredHeight = 720
+    # 画面高さ: 全セクションが無理なく収まる高さを既定とし、小さい画面では作業領域に収める
+    # (収まらない場合は本体パネルの縦スクロールで全項目に到達できる)
+    $desiredHeight = 820
     try {
         $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
         if ($wa.Height -gt 0 -and ($desiredHeight -gt ($wa.Height - 40))) {
@@ -415,7 +465,7 @@ function New-AnalyzerLauncherForm {
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'Java Heap Dump & Leak Analyzer - 実行設定'
-    $form.Size = New-Object System.Drawing.Size(840, $desiredHeight)
+    $form.Size = New-Object System.Drawing.Size(860, $desiredHeight)
     $form.MinimumSize = New-Object System.Drawing.Size(780, 560)
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
@@ -425,6 +475,15 @@ function New-AnalyzerLauncherForm {
     $toolTip = New-Object System.Windows.Forms.ToolTip
     $toolTip.AutoPopDelay = 12000
 
+    $anchorLR  = ([System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $anchorLeft = [System.Windows.Forms.AnchorStyles]::Left
+
+    # レイアウト方針:
+    #   位置・幅を固定ピクセルで指定すると、DPI 拡大 (AutoScaleMode.Font) やコンテナのリサイズ時に
+    #   Anchor の基準サイズがずれ、ボタン・入力欄が画面外へ押し出される (実行ボタンが見えない等)。
+    #   そのため、すべてのコンテナを TableLayoutPanel / FlowLayoutPanel で構成し、
+    #   サイズ・位置の決定を WinForms のレイアウトエンジンに任せる。
+
     # --- Header panel ---
     $pnlHeader = New-Object System.Windows.Forms.Panel
     $pnlHeader.Dock = [System.Windows.Forms.DockStyle]::Top
@@ -433,13 +492,15 @@ function New-AnalyzerLauncherForm {
 
     $lblTitle = New-Object System.Windows.Forms.Label
     $lblTitle.Text = 'Java Heap Dump & Leak Analyzer'
+    $lblTitle.UseMnemonic = $false
     $lblTitle.Font = New-Object System.Drawing.Font('Meiryo UI', 11, [System.Drawing.FontStyle]::Bold)
     $lblTitle.ForeColor = [System.Drawing.Color]::White
     $lblTitle.AutoSize = $true
-    $lblTitle.Location = New-Object System.Drawing.Point(14, 7)
+    $lblTitle.Location = New-Object System.Drawing.Point(14, 6)
 
     $lblSubtitle = New-Object System.Windows.Forms.Label
-    $lblSubtitle.Text = 'コマンドライン機能・入力方式・レポート出力オプションを選択して解析を実行します (OpenJDK 21 / JBoss EAP 8.1.9)'
+    $lblSubtitle.Text = '入力方式・解析オプション・レポート出力を設定して「解析実行」を押します (OpenJDK 21 / JBoss EAP 8.1.9)'
+    $lblSubtitle.UseMnemonic = $false
     $lblSubtitle.ForeColor = [System.Drawing.Color]::FromArgb(217, 232, 245)
     $lblSubtitle.AutoSize = $true
     $lblSubtitle.Location = New-Object System.Drawing.Point(15, 31)
@@ -452,98 +513,110 @@ function New-AnalyzerLauncherForm {
     $pnlBody.AutoScroll = $true
     $pnlBody.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 8)
 
-    $contentWidth = 786
+    # 4 セクションを縦に並べる 1 列テーブル (幅は本体パネルに追従、高さは内容に追従)
+    $tlpBody = New-LauncherTable -Columns @('100%') -Rows @('A', 'A', 'A', 'A')
+    $tlpBody.Dock = [System.Windows.Forms.DockStyle]::Top
+    $tlpBody.AutoSize = $true
+    $tlpBody.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
 
     # =========================================================================
     # Section 1: 入力ソース選択 (TabControl: Zip / InputDir / PhaseFiles / Manifest)
     # =========================================================================
     $grpInput = New-Object System.Windows.Forms.GroupBox
-    $grpInput.Text = '1. 入力ソース選択'
-    $grpInput.Location = New-Object System.Drawing.Point(12, 8)
-    $grpInput.Size = New-Object System.Drawing.Size($contentWidth, 250)
+    $grpInput.Text = '1. 入力ソース選択 (選択中のタブの入力方式で実行されます)'
+    $grpInput.Height = 272
+    $grpInput.Anchor = $anchorLR
+    $grpInput.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+    $grpInput.Padding = New-Object System.Windows.Forms.Padding(8, 4, 8, 8)
 
     $tabInput = New-Object System.Windows.Forms.TabControl
-    $tabInput.Location = New-Object System.Drawing.Point(10, 20)
-    $tabInput.Size = New-Object System.Drawing.Size(($contentWidth - 20), 220)
-    $tabInput.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right -bor [System.Windows.Forms.AnchorStyles]::Bottom)
+    $tabInput.Dock = [System.Windows.Forms.DockStyle]::Fill
 
     # --- Tab 1: ZIP アーカイブ (-ZipPath / -NoDialog) ---
     $tabZip = New-Object System.Windows.Forms.TabPage
     $tabZip.Name = 'Zip'
     $tabZip.Text = 'ZIP アーカイブ (-ZipPath)'
-    $tabZip.Padding = New-Object System.Windows.Forms.Padding(10)
+    $tabZip.Padding = New-Object System.Windows.Forms.Padding(8)
 
     $lblZipPath = New-Object System.Windows.Forms.Label
     $lblZipPath.Text = 'ZIP ファイル:'
     $lblZipPath.AutoSize = $true
-    $lblZipPath.Location = New-Object System.Drawing.Point(12, 18)
+    $lblZipPath.Anchor = $anchorLeft
 
     $txtZipPath = New-Object System.Windows.Forms.TextBox
-    $txtZipPath.Location = New-Object System.Drawing.Point(110, 15)
-    $txtZipPath.Size = New-Object System.Drawing.Size(534, 24)
-    $txtZipPath.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $txtZipPath.Anchor = $anchorLR
     $toolTip.SetToolTip($txtZipPath, '解析対象の .zip ファイルパス (-ZipPath)。ZIP 内の heap_before_*.hprof / heap_after_*.hprof / heap_histogram_*.txt を自動認識します。')
 
     $btnBrowseZip = New-Object System.Windows.Forms.Button
     $btnBrowseZip.Text = '参照...'
     $btnBrowseZip.Size = New-Object System.Drawing.Size(92, 26)
-    $btnBrowseZip.Location = New-Object System.Drawing.Point(652, 14)
-    $btnBrowseZip.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnBrowseZip.Anchor = $anchorLeft
 
     $chkNoDialog = New-Object System.Windows.Forms.CheckBox
-    $chkNoDialog.Text = 'ZIP 内の解析対象選択ダイアログを省略し、先頭フォルダの全対象を自動選択する (-NoDialog)'
+    $chkNoDialog.Text = 'ZIP 内の選択ダイアログを省略し、先頭フォルダの全対象を自動選択する (-NoDialog)'
     $chkNoDialog.AutoSize = $true
-    $chkNoDialog.Location = New-Object System.Drawing.Point(110, 52)
+    $chkNoDialog.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkNoDialog, 'チェックを入れると -NoDialog が有効になり、ZIP 内の解析対象選択ダイアログを表示せず自動選択して実行します。')
 
     $lblZipHint = New-Object System.Windows.Forms.Label
     $lblZipHint.Text = "※ 未チェックの場合、実行後に ZIP 内の Before / After (HPROF / Histogram) をチェックボックスで選択するダイアログが表示されます。`r`n※ 同フォルダ構成 (run01/heap_before_*.hprof) と hprof サブフォルダ構成 (run01/hprof/heap_before_*.hprof) の両方に対応しています。"
     $lblZipHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblZipHint.AutoSize = $false
-    $lblZipHint.Size = New-Object System.Drawing.Size(634, 62)
-    $lblZipHint.Location = New-Object System.Drawing.Point(110, 84)
-    $lblZipHint.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $lblZipHint.Dock = [System.Windows.Forms.DockStyle]::Fill
 
-    $tabZip.Controls.AddRange(@($lblZipPath, $txtZipPath, $btnBrowseZip, $chkNoDialog, $lblZipHint))
+    $tlpZip = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', '100%')
+    $tlpZip.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tlpZip.Controls.Add($lblZipPath, 0, 0)
+    $tlpZip.Controls.Add($txtZipPath, 1, 0)
+    $tlpZip.Controls.Add($btnBrowseZip, 2, 0)
+    $tlpZip.Controls.Add($chkNoDialog, 1, 1)
+    $tlpZip.SetColumnSpan($chkNoDialog, 2)
+    $tlpZip.Controls.Add($lblZipHint, 1, 2)
+    $tlpZip.SetColumnSpan($lblZipHint, 2)
+    $tabZip.Controls.Add($tlpZip)
 
     # --- Tab 2: フォルダ自動認識 (-InputDir / -Recurse) ---
     $tabInputDir = New-Object System.Windows.Forms.TabPage
     $tabInputDir.Name = 'InputDir'
     $tabInputDir.Text = 'フォルダ自動認識 (-InputDir)'
-    $tabInputDir.Padding = New-Object System.Windows.Forms.Padding(10)
+    $tabInputDir.Padding = New-Object System.Windows.Forms.Padding(8)
 
     $lblInputDir = New-Object System.Windows.Forms.Label
     $lblInputDir.Text = '入力フォルダ:'
     $lblInputDir.AutoSize = $true
-    $lblInputDir.Location = New-Object System.Drawing.Point(12, 18)
+    $lblInputDir.Anchor = $anchorLeft
 
     $txtInputDir = New-Object System.Windows.Forms.TextBox
-    $txtInputDir.Location = New-Object System.Drawing.Point(110, 15)
-    $txtInputDir.Size = New-Object System.Drawing.Size(534, 24)
-    $txtInputDir.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $txtInputDir.Anchor = $anchorLR
     $toolTip.SetToolTip($txtInputDir, '.hprof / .hprof.gz / GC.class_histogram (.txt) が格納されたフォルダ (-InputDir)。')
 
     $btnBrowseInputDir = New-Object System.Windows.Forms.Button
     $btnBrowseInputDir.Text = '参照...'
     $btnBrowseInputDir.Size = New-Object System.Drawing.Size(92, 26)
-    $btnBrowseInputDir.Location = New-Object System.Drawing.Point(652, 14)
-    $btnBrowseInputDir.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnBrowseInputDir.Anchor = $anchorLeft
 
     $chkRecurse = New-Object System.Windows.Forms.CheckBox
     $chkRecurse.Text = 'サブフォルダも再帰的に探索する (-Recurse)'
     $chkRecurse.AutoSize = $true
-    $chkRecurse.Location = New-Object System.Drawing.Point(110, 52)
+    $chkRecurse.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkRecurse, '配下のサブディレクトリも含めて .hprof / .txt ファイルを探索します (-Recurse)。')
 
     $lblInputDirHint = New-Object System.Windows.Forms.Label
     $lblInputDirHint.Text = "※ フォルダ内の .hprof / .hprof.gz / .txt / .txt.gz / .histo を自動探索し、ファイル名の before / during / after 等からフェーズを判別します。`r`n※ Before / After の 2 ファイルのみの場合は自動的に「2時点比較モード」で分析します。"
     $lblInputDirHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblInputDirHint.AutoSize = $false
-    $lblInputDirHint.Size = New-Object System.Drawing.Size(634, 62)
-    $lblInputDirHint.Location = New-Object System.Drawing.Point(110, 84)
-    $lblInputDirHint.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $lblInputDirHint.Dock = [System.Windows.Forms.DockStyle]::Fill
 
-    $tabInputDir.Controls.AddRange(@($lblInputDir, $txtInputDir, $btnBrowseInputDir, $chkRecurse, $lblInputDirHint))
+    $tlpInputDir = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', '100%')
+    $tlpInputDir.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tlpInputDir.Controls.Add($lblInputDir, 0, 0)
+    $tlpInputDir.Controls.Add($txtInputDir, 1, 0)
+    $tlpInputDir.Controls.Add($btnBrowseInputDir, 2, 0)
+    $tlpInputDir.Controls.Add($chkRecurse, 1, 1)
+    $tlpInputDir.SetColumnSpan($chkRecurse, 2)
+    $tlpInputDir.Controls.Add($lblInputDirHint, 1, 2)
+    $tlpInputDir.SetColumnSpan($lblInputDirHint, 2)
+    $tabInputDir.Controls.Add($tlpInputDir)
 
     # --- Tab 3: フェーズ別ファイル指定 (-BeforeFiles / -DuringFiles / -AfterFiles) ---
     $tabPhaseFiles = New-Object System.Windows.Forms.TabPage
@@ -551,144 +624,93 @@ function New-AnalyzerLauncherForm {
     $tabPhaseFiles.Text = 'フェーズ別ファイル指定'
     $tabPhaseFiles.Padding = New-Object System.Windows.Forms.Padding(8)
 
-    $lblBefore = New-Object System.Windows.Forms.Label
-    $lblBefore.Text = "Before`r`n(試験前)"
-    $lblBefore.Size = New-Object System.Drawing.Size(86, 36)
-    $lblBefore.Location = New-Object System.Drawing.Point(10, 12)
+    # 1 フェーズ分 (ラベル + ファイル一覧 + 追加/削除/クリア) の部品を生成するローカル関数
+    $newPhaseRow = {
+        param([string]$LabelText, [string]$TipText)
+        $lbl = New-Object System.Windows.Forms.Label
+        $lbl.Text = $LabelText
+        $lbl.AutoSize = $true
+        $lbl.Anchor = $anchorLeft
+        $lst = New-Object System.Windows.Forms.ListBox
+        $lst.Dock = [System.Windows.Forms.DockStyle]::Fill
+        $lst.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtended
+        $lst.HorizontalScrollbar = $true
+        $lst.IntegralHeight = $false
+        $toolTip.SetToolTip($lst, $TipText)
+        $bAdd = New-Object System.Windows.Forms.Button
+        $bAdd.Text = '追加...'
+        $bAdd.Size = New-Object System.Drawing.Size(76, 26)
+        $bAdd.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left)
+        $bRem = New-Object System.Windows.Forms.Button
+        $bRem.Text = '削除'
+        $bRem.Size = New-Object System.Drawing.Size(60, 26)
+        $bRem.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left)
+        $bClr = New-Object System.Windows.Forms.Button
+        $bClr.Text = 'クリア'
+        $bClr.Size = New-Object System.Drawing.Size(68, 26)
+        $bClr.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left)
+        return @($lbl, $lst, $bAdd, $bRem, $bClr)
+    }
 
-    $lstBefore = New-Object System.Windows.Forms.ListBox
-    $lstBefore.Location = New-Object System.Drawing.Point(98, 8)
-    $lstBefore.Size = New-Object System.Drawing.Size(446, 48)
-    $lstBefore.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtended
-    $lstBefore.HorizontalScrollbar = $true
-    $lstBefore.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
-    $toolTip.SetToolTip($lstBefore, '試験前 (ベースライン) の .hprof / .txt ファイル一覧 (-BeforeFiles)。')
-
-    $btnBeforeAdd = New-Object System.Windows.Forms.Button
-    $btnBeforeAdd.Text = '追加...'
-    $btnBeforeAdd.Size = New-Object System.Drawing.Size(68, 26)
-    $btnBeforeAdd.Location = New-Object System.Drawing.Point(550, 12)
-    $btnBeforeAdd.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
-
-    $btnBeforeRemove = New-Object System.Windows.Forms.Button
-    $btnBeforeRemove.Text = '削除'
-    $btnBeforeRemove.Size = New-Object System.Drawing.Size(58, 26)
-    $btnBeforeRemove.Location = New-Object System.Drawing.Point(622, 12)
-    $btnBeforeRemove.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
-
-    $btnBeforeClear = New-Object System.Windows.Forms.Button
-    $btnBeforeClear.Text = 'クリア'
-    $btnBeforeClear.Size = New-Object System.Drawing.Size(60, 26)
-    $btnBeforeClear.Location = New-Object System.Drawing.Point(684, 12)
-    $btnBeforeClear.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
-
-    $lblDuring = New-Object System.Windows.Forms.Label
-    $lblDuring.Text = "During`r`n(試験中・任意)"
-    $lblDuring.Size = New-Object System.Drawing.Size(86, 36)
-    $lblDuring.Location = New-Object System.Drawing.Point(10, 66)
-
-    $lstDuring = New-Object System.Windows.Forms.ListBox
-    $lstDuring.Location = New-Object System.Drawing.Point(98, 62)
-    $lstDuring.Size = New-Object System.Drawing.Size(446, 48)
-    $lstDuring.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtended
-    $lstDuring.HorizontalScrollbar = $true
-    $lstDuring.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
-    $toolTip.SetToolTip($lstDuring, '試験中 (負荷/ピーク時) の .hprof / .txt ファイル一覧 (-DuringFiles)。省略時は 2時点比較になります。')
-
-    $btnDuringAdd = New-Object System.Windows.Forms.Button
-    $btnDuringAdd.Text = '追加...'
-    $btnDuringAdd.Size = New-Object System.Drawing.Size(68, 26)
-    $btnDuringAdd.Location = New-Object System.Drawing.Point(550, 66)
-    $btnDuringAdd.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
-
-    $btnDuringRemove = New-Object System.Windows.Forms.Button
-    $btnDuringRemove.Text = '削除'
-    $btnDuringRemove.Size = New-Object System.Drawing.Size(58, 26)
-    $btnDuringRemove.Location = New-Object System.Drawing.Point(622, 66)
-    $btnDuringRemove.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
-
-    $btnDuringClear = New-Object System.Windows.Forms.Button
-    $btnDuringClear.Text = 'クリア'
-    $btnDuringClear.Size = New-Object System.Drawing.Size(60, 26)
-    $btnDuringClear.Location = New-Object System.Drawing.Point(684, 66)
-    $btnDuringClear.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
-
-    $lblAfter = New-Object System.Windows.Forms.Label
-    $lblAfter.Text = "After`r`n(試験後)"
-    $lblAfter.Size = New-Object System.Drawing.Size(86, 36)
-    $lblAfter.Location = New-Object System.Drawing.Point(10, 120)
-
-    $lstAfter = New-Object System.Windows.Forms.ListBox
-    $lstAfter.Location = New-Object System.Drawing.Point(98, 116)
-    $lstAfter.Size = New-Object System.Drawing.Size(446, 48)
-    $lstAfter.SelectionMode = [System.Windows.Forms.SelectionMode]::MultiExtended
-    $lstAfter.HorizontalScrollbar = $true
-    $lstAfter.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
-    $toolTip.SetToolTip($lstAfter, '試験後 (クールダウン/GC後) の .hprof / .txt ファイル一覧 (-AfterFiles)。')
-
-    $btnAfterAdd = New-Object System.Windows.Forms.Button
-    $btnAfterAdd.Text = '追加...'
-    $btnAfterAdd.Size = New-Object System.Drawing.Size(68, 26)
-    $btnAfterAdd.Location = New-Object System.Drawing.Point(550, 120)
-    $btnAfterAdd.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
-
-    $btnAfterRemove = New-Object System.Windows.Forms.Button
-    $btnAfterRemove.Text = '削除'
-    $btnAfterRemove.Size = New-Object System.Drawing.Size(58, 26)
-    $btnAfterRemove.Location = New-Object System.Drawing.Point(622, 120)
-    $btnAfterRemove.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
-
-    $btnAfterClear = New-Object System.Windows.Forms.Button
-    $btnAfterClear.Text = 'クリア'
-    $btnAfterClear.Size = New-Object System.Drawing.Size(60, 26)
-    $btnAfterClear.Location = New-Object System.Drawing.Point(684, 120)
-    $btnAfterClear.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $rowBefore = & $newPhaseRow "Before`r`n(試験前)" '試験前 (ベースライン) の .hprof / .txt ファイル一覧 (-BeforeFiles)。'
+    $rowDuring = & $newPhaseRow "During`r`n(試験中・任意)" '試験中 (負荷/ピーク時) の .hprof / .txt ファイル一覧 (-DuringFiles)。省略時は 2時点比較になります。'
+    $rowAfter  = & $newPhaseRow "After`r`n(試験後)" '試験後 (クールダウン/GC後) の .hprof / .txt ファイル一覧 (-AfterFiles)。'
+    $lblBefore = $rowBefore[0]; $lstBefore = $rowBefore[1]; $btnBeforeAdd = $rowBefore[2]; $btnBeforeRemove = $rowBefore[3]; $btnBeforeClear = $rowBefore[4]
+    $lblDuring = $rowDuring[0]; $lstDuring = $rowDuring[1]; $btnDuringAdd = $rowDuring[2]; $btnDuringRemove = $rowDuring[3]; $btnDuringClear = $rowDuring[4]
+    $lblAfter  = $rowAfter[0];  $lstAfter  = $rowAfter[1];  $btnAfterAdd  = $rowAfter[2];  $btnAfterRemove  = $rowAfter[3];  $btnAfterClear  = $rowAfter[4]
 
     $lblPhaseHint = New-Object System.Windows.Forms.Label
-    $lblPhaseHint.Text = '※ HPROF (.hprof / .hprof.gz) と ヒストグラム (.txt / .txt.gz) を複数指定できます (Before + After のみで 2時点比較)。'
+    $lblPhaseHint.Text = '※ HPROF (.hprof / .hprof.gz) とヒストグラム (.txt / .txt.gz) を複数指定可。Before + After のみで 2時点比較になります。'
     $lblPhaseHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblPhaseHint.AutoSize = $true
-    $lblPhaseHint.Location = New-Object System.Drawing.Point(98, 169)
+    $lblPhaseHint.Anchor = $anchorLeft
 
-    $tabPhaseFiles.Controls.AddRange(@(
-        $lblBefore, $lstBefore, $btnBeforeAdd, $btnBeforeRemove, $btnBeforeClear,
-        $lblDuring, $lstDuring, $btnDuringAdd, $btnDuringRemove, $btnDuringClear,
-        $lblAfter,  $lstAfter,  $btnAfterAdd,  $btnAfterRemove,  $btnAfterClear,
-        $lblPhaseHint
-    ))
+    $tlpPhase = New-LauncherTable -Columns @('A', '100%', 'A', 'A', 'A') -Rows @('33%', '33%', '34%', 'A')
+    $tlpPhase.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $phaseRows = @($rowBefore, $rowDuring, $rowAfter)
+    for ($r = 0; $r -lt 3; $r++) {
+        for ($c = 0; $c -lt 5; $c++) {
+            $tlpPhase.Controls.Add($phaseRows[$r][$c], $c, $r)
+        }
+    }
+    $tlpPhase.Controls.Add($lblPhaseHint, 1, 3)
+    $tlpPhase.SetColumnSpan($lblPhaseHint, 4)
+    $tabPhaseFiles.Controls.Add($tlpPhase)
 
     # --- Tab 4: マニフェスト JSON (-ManifestPath) ---
     $tabManifest = New-Object System.Windows.Forms.TabPage
     $tabManifest.Name = 'Manifest'
     $tabManifest.Text = 'マニフェスト JSON (-ManifestPath)'
-    $tabManifest.Padding = New-Object System.Windows.Forms.Padding(10)
+    $tabManifest.Padding = New-Object System.Windows.Forms.Padding(8)
 
     $lblManifest = New-Object System.Windows.Forms.Label
     $lblManifest.Text = 'マニフェスト:'
     $lblManifest.AutoSize = $true
-    $lblManifest.Location = New-Object System.Drawing.Point(12, 18)
+    $lblManifest.Anchor = $anchorLeft
 
     $txtManifestPath = New-Object System.Windows.Forms.TextBox
-    $txtManifestPath.Location = New-Object System.Drawing.Point(110, 15)
-    $txtManifestPath.Size = New-Object System.Drawing.Size(534, 24)
-    $txtManifestPath.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $txtManifestPath.Anchor = $anchorLR
     $toolTip.SetToolTip($txtManifestPath, 'スナップショット順序・フェーズ・日時を明示定義した JSON マニフェストのパス (-ManifestPath)。')
 
     $btnBrowseManifest = New-Object System.Windows.Forms.Button
     $btnBrowseManifest.Text = '参照...'
     $btnBrowseManifest.Size = New-Object System.Drawing.Size(92, 26)
-    $btnBrowseManifest.Location = New-Object System.Drawing.Point(652, 14)
-    $btnBrowseManifest.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnBrowseManifest.Anchor = $anchorLeft
 
     $lblManifestHint = New-Object System.Windows.Forms.Label
     $lblManifestHint.Text = '※ snapshots 配列 (path, phase, timestampUtc, snapshotId) を含む JSON ファイルを指定します。相対パスはマニフェスト配置フォルダ基準で解決されます。'
     $lblManifestHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblManifestHint.AutoSize = $false
-    $lblManifestHint.Size = New-Object System.Drawing.Size(634, 52)
-    $lblManifestHint.Location = New-Object System.Drawing.Point(110, 52)
-    $lblManifestHint.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $lblManifestHint.Dock = [System.Windows.Forms.DockStyle]::Fill
 
-    $tabManifest.Controls.AddRange(@($lblManifest, $txtManifestPath, $btnBrowseManifest, $lblManifestHint))
+    $tlpManifest = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', '100%')
+    $tlpManifest.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tlpManifest.Controls.Add($lblManifest, 0, 0)
+    $tlpManifest.Controls.Add($txtManifestPath, 1, 0)
+    $tlpManifest.Controls.Add($btnBrowseManifest, 2, 0)
+    $tlpManifest.Controls.Add($lblManifestHint, 1, 1)
+    $tlpManifest.SetColumnSpan($lblManifestHint, 2)
+    $tabManifest.Controls.Add($tlpManifest)
 
     [void]$tabInput.TabPages.Add($tabZip)
     [void]$tabInput.TabPages.Add($tabInputDir)
@@ -701,52 +723,49 @@ function New-AnalyzerLauncherForm {
     # =========================================================================
     $grpAnalysis = New-Object System.Windows.Forms.GroupBox
     $grpAnalysis.Text = '2. 解析オプション'
-    $grpAnalysis.Location = New-Object System.Drawing.Point(12, 266)
-    $grpAnalysis.Size = New-Object System.Drawing.Size($contentWidth, 160)
+    $grpAnalysis.AutoSize = $true
+    $grpAnalysis.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $grpAnalysis.Anchor = $anchorLR
+    $grpAnalysis.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+    $grpAnalysis.Padding = New-Object System.Windows.Forms.Padding(8, 4, 8, 8)
 
     $lblPkg = New-Object System.Windows.Forms.Label
     $lblPkg.Text = '対象パッケージ:'
     $lblPkg.AutoSize = $true
-    $lblPkg.Location = New-Object System.Drawing.Point(14, 26)
+    $lblPkg.Anchor = $anchorLeft
 
     $txtAppPackages = New-Object System.Windows.Forms.TextBox
-    $txtAppPackages.Location = New-Object System.Drawing.Point(132, 22)
-    $txtAppPackages.Size = New-Object System.Drawing.Size(638, 24)
-    $txtAppPackages.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $txtAppPackages.Anchor = $anchorLR
     $toolTip.SetToolTip($txtAppPackages, '対象 WAR アプリの Java パッケージプレフィックス (-AppPackagePrefixes)。カンマ/セミコロン区切りで複数指定可 (例: com.mycompany., jp.co.myapp.)。空欄時は設定ファイル準拠。')
 
     $lblPkgHint = New-Object System.Windows.Forms.Label
-    $lblPkgHint.Text = '※ カンマまたはセミコロン区切り (例: com.mycompany., jp.co.myapp.)。空欄時は設定ファイル準拠 (HPROF は WAR 自動判別あり)'
+    $lblPkgHint.Text = '※ カンマ / セミコロン区切り (例: com.mycompany., jp.co.myapp.)。空欄時は設定ファイル準拠 (HPROF は WAR 自動判別あり)'
     $lblPkgHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblPkgHint.AutoSize = $true
-    $lblPkgHint.Location = New-Object System.Drawing.Point(132, 48)
+    $lblPkgHint.Anchor = $anchorLeft
 
     $lblConfig = New-Object System.Windows.Forms.Label
     $lblConfig.Text = '設定 JSON:'
     $lblConfig.AutoSize = $true
-    $lblConfig.Location = New-Object System.Drawing.Point(14, 72)
+    $lblConfig.Anchor = $anchorLeft
 
     $txtConfigPath = New-Object System.Windows.Forms.TextBox
-    $txtConfigPath.Location = New-Object System.Drawing.Point(132, 68)
-    $txtConfigPath.Size = New-Object System.Drawing.Size(538, 24)
-    $txtConfigPath.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $txtConfigPath.Anchor = $anchorLR
     $toolTip.SetToolTip($txtConfigPath, ('解析設定 JSON のパス (-ConfigPath)。空欄時は既定設定 ({0}) を使用します。' -f $defaultConfigHint))
 
     $btnBrowseConfig = New-Object System.Windows.Forms.Button
     $btnBrowseConfig.Text = '参照...'
     $btnBrowseConfig.Size = New-Object System.Drawing.Size(92, 26)
-    $btnBrowseConfig.Location = New-Object System.Drawing.Point(678, 67)
-    $btnBrowseConfig.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnBrowseConfig.Anchor = $anchorLeft
 
     $lblAnalysisMode = New-Object System.Windows.Forms.Label
     $lblAnalysisMode.Text = 'HPROF 解析モード:'
     $lblAnalysisMode.AutoSize = $true
-    $lblAnalysisMode.Location = New-Object System.Drawing.Point(14, 104)
+    $lblAnalysisMode.Anchor = $anchorLeft
 
     $cmbAnalysisMode = New-Object System.Windows.Forms.ComboBox
     $cmbAnalysisMode.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-    $cmbAnalysisMode.Location = New-Object System.Drawing.Point(132, 100)
-    $cmbAnalysisMode.Width = 248
+    $cmbAnalysisMode.Width = 270
     $analysisModeKeys = @('', 'Auto', 'Full', 'Pruned', 'Streaming')
     [void]$cmbAnalysisMode.Items.Add('(設定ファイル既定)')
     [void]$cmbAnalysisMode.Items.Add('Auto (自動最適化・推奨)')
@@ -758,66 +777,80 @@ function New-AnalyzerLauncherForm {
     $chkMaxGraphObjects = New-Object System.Windows.Forms.CheckBox
     $chkMaxGraphObjects.Text = 'Dominator 上限を指定 (-MaxGraphObjects):'
     $chkMaxGraphObjects.AutoSize = $true
-    $chkMaxGraphObjects.Location = New-Object System.Drawing.Point(394, 103)
+    $chkMaxGraphObjects.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkMaxGraphObjects, 'Dominator Tree フル構築の上限オブジェクト数を上書き指定します (-MaxGraphObjects)。既定は 22,000,000。')
 
     $nudMaxGraphObjects = New-Object System.Windows.Forms.NumericUpDown
-    $nudMaxGraphObjects.Location = New-Object System.Drawing.Point(658, 100)
-    $nudMaxGraphObjects.Size = New-Object System.Drawing.Size(112, 24)
+    $nudMaxGraphObjects.Width = 112
     $nudMaxGraphObjects.Minimum = [decimal]1
     $nudMaxGraphObjects.Maximum = [decimal]200000000
     $nudMaxGraphObjects.Increment = [decimal]1000000
     $nudMaxGraphObjects.ThousandsSeparator = $true
     $nudMaxGraphObjects.Value = [decimal]22000000
     $nudMaxGraphObjects.Enabled = $false
+    $nudMaxGraphObjects.Anchor = $anchorLeft
+
+    $flowAnalysisMode = New-LauncherFlow
+    $flowAnalysisMode.Controls.AddRange(@($cmbAnalysisMode, $chkMaxGraphObjects, $nudMaxGraphObjects))
 
     $chkForceRecompile = New-Object System.Windows.Forms.CheckBox
     $chkForceRecompile.Text = 'C# 解析エンジンを強制再コンパイルする (-ForceRecompile)'
     $chkForceRecompile.AutoSize = $true
-    $chkForceRecompile.Location = New-Object System.Drawing.Point(132, 132)
+    $chkForceRecompile.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkForceRecompile, 'キャッシュ DLL を無視して src\core\*.cs を再コンパイルします (-ForceRecompile)。')
 
-    $grpAnalysis.Controls.AddRange(@(
-        $lblPkg, $txtAppPackages, $lblPkgHint,
-        $lblConfig, $txtConfigPath, $btnBrowseConfig,
-        $lblAnalysisMode, $cmbAnalysisMode, $chkMaxGraphObjects, $nudMaxGraphObjects,
-        $chkForceRecompile
-    ))
+    $tlpAnalysis = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', 'A', 'A', 'A')
+    $tlpAnalysis.Dock = [System.Windows.Forms.DockStyle]::Top
+    $tlpAnalysis.AutoSize = $true
+    $tlpAnalysis.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $tlpAnalysis.Controls.Add($lblPkg, 0, 0)
+    $tlpAnalysis.Controls.Add($txtAppPackages, 1, 0)
+    $tlpAnalysis.SetColumnSpan($txtAppPackages, 2)
+    $tlpAnalysis.Controls.Add($lblPkgHint, 1, 1)
+    $tlpAnalysis.SetColumnSpan($lblPkgHint, 2)
+    $tlpAnalysis.Controls.Add($lblConfig, 0, 2)
+    $tlpAnalysis.Controls.Add($txtConfigPath, 1, 2)
+    $tlpAnalysis.Controls.Add($btnBrowseConfig, 2, 2)
+    $tlpAnalysis.Controls.Add($lblAnalysisMode, 0, 3)
+    $tlpAnalysis.Controls.Add($flowAnalysisMode, 1, 3)
+    $tlpAnalysis.SetColumnSpan($flowAnalysisMode, 2)
+    $tlpAnalysis.Controls.Add($chkForceRecompile, 1, 4)
+    $tlpAnalysis.SetColumnSpan($chkForceRecompile, 2)
+    $grpAnalysis.Controls.Add($tlpAnalysis)
 
     # =========================================================================
     # Section 3: レポート出力オプション
     # =========================================================================
     $grpOutput = New-Object System.Windows.Forms.GroupBox
     $grpOutput.Text = '3. レポート出力オプション'
-    $grpOutput.Location = New-Object System.Drawing.Point(12, 434)
-    $grpOutput.Size = New-Object System.Drawing.Size($contentWidth, 126)
+    $grpOutput.AutoSize = $true
+    $grpOutput.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $grpOutput.Anchor = $anchorLR
+    $grpOutput.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
+    $grpOutput.Padding = New-Object System.Windows.Forms.Padding(8, 4, 8, 8)
 
     $lblOutputPath = New-Object System.Windows.Forms.Label
     $lblOutputPath.Text = '出力 Excel (.xlsx):'
     $lblOutputPath.AutoSize = $true
-    $lblOutputPath.Location = New-Object System.Drawing.Point(14, 26)
+    $lblOutputPath.Anchor = $anchorLeft
 
     $txtOutputPath = New-Object System.Windows.Forms.TextBox
-    $txtOutputPath.Location = New-Object System.Drawing.Point(132, 22)
-    $txtOutputPath.Size = New-Object System.Drawing.Size(538, 24)
-    $txtOutputPath.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $txtOutputPath.Anchor = $anchorLR
     $toolTip.SetToolTip($txtOutputPath, '出力先 Excel ファイルパス (-OutputPath)。空欄時は .\output\HeapLeakReport_<日時>.xlsx へ出力されます。')
 
     $btnBrowseOutput = New-Object System.Windows.Forms.Button
     $btnBrowseOutput.Text = '参照...'
     $btnBrowseOutput.Size = New-Object System.Drawing.Size(92, 26)
-    $btnBrowseOutput.Location = New-Object System.Drawing.Point(678, 21)
-    $btnBrowseOutput.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnBrowseOutput.Anchor = $anchorLeft
 
     $lblExcelEngine = New-Object System.Windows.Forms.Label
     $lblExcelEngine.Text = 'Excel 出力エンジン:'
     $lblExcelEngine.AutoSize = $true
-    $lblExcelEngine.Location = New-Object System.Drawing.Point(14, 60)
+    $lblExcelEngine.Anchor = $anchorLeft
 
     $cmbExcelEngine = New-Object System.Windows.Forms.ComboBox
     $cmbExcelEngine.DropDownStyle = [System.Windows.Forms.ComboBoxStyle]::DropDownList
-    $cmbExcelEngine.Location = New-Object System.Drawing.Point(132, 56)
-    $cmbExcelEngine.Width = 248
+    $cmbExcelEngine.Width = 270
     $excelEngineKeys = @('', 'Com', 'Auto', 'OpenXml')
     [void]$cmbExcelEngine.Items.Add('(設定ファイル既定)')
     [void]$cmbExcelEngine.Items.Add('Com (Microsoft Excel COM)')
@@ -828,80 +861,112 @@ function New-AnalyzerLauncherForm {
     $chkOpenReport = New-Object System.Windows.Forms.CheckBox
     $chkOpenReport.Text = '完了後に Excel レポートを自動で開く (-OpenReport)'
     $chkOpenReport.AutoSize = $true
-    $chkOpenReport.Location = New-Object System.Drawing.Point(394, 59)
+    $chkOpenReport.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkOpenReport, '生成完了後に既定アプリで Excel ファイルを開きます (-OpenReport)。')
+
+    $flowEngine = New-LauncherFlow
+    $flowEngine.Controls.AddRange(@($cmbExcelEngine, $chkOpenReport))
 
     $chkExportJson = New-Object System.Windows.Forms.CheckBox
     $chkExportJson.Text = 'JSON サマリー (.summary.json) も出力する (-ExportJsonSummary)'
     $chkExportJson.AutoSize = $true
-    $chkExportJson.Location = New-Object System.Drawing.Point(132, 92)
+    $chkExportJson.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkExportJson, 'Excel と同じフォルダに解析サマリー JSON も出力します (-ExportJsonSummary)。')
 
     $chkNoCharts = New-Object System.Windows.Forms.CheckBox
     $chkNoCharts.Text = 'グラフを出力しない (-NoCharts)'
     $chkNoCharts.AutoSize = $true
-    $chkNoCharts.Location = New-Object System.Drawing.Point(510, 92)
+    $chkNoCharts.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkNoCharts, 'Excel レポート内のグラフ出力を省略します (-NoCharts)。')
 
-    $grpOutput.Controls.AddRange(@(
-        $lblOutputPath, $txtOutputPath, $btnBrowseOutput,
-        $lblExcelEngine, $cmbExcelEngine, $chkOpenReport,
-        $chkExportJson, $chkNoCharts
-    ))
+    $flowOutputFlags = New-LauncherFlow
+    $flowOutputFlags.Controls.AddRange(@($chkExportJson, $chkNoCharts))
+
+    $tlpOutput = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', 'A')
+    $tlpOutput.Dock = [System.Windows.Forms.DockStyle]::Top
+    $tlpOutput.AutoSize = $true
+    $tlpOutput.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $tlpOutput.Controls.Add($lblOutputPath, 0, 0)
+    $tlpOutput.Controls.Add($txtOutputPath, 1, 0)
+    $tlpOutput.Controls.Add($btnBrowseOutput, 2, 0)
+    $tlpOutput.Controls.Add($lblExcelEngine, 0, 1)
+    $tlpOutput.Controls.Add($flowEngine, 1, 1)
+    $tlpOutput.SetColumnSpan($flowEngine, 2)
+    $tlpOutput.Controls.Add($flowOutputFlags, 1, 2)
+    $tlpOutput.SetColumnSpan($flowOutputFlags, 2)
+    $grpOutput.Controls.Add($tlpOutput)
 
     # =========================================================================
     # Section 4: 実行コマンドプレビュー
     # =========================================================================
     $grpPreview = New-Object System.Windows.Forms.GroupBox
     $grpPreview.Text = '実行コマンドプレビュー (CLI 等価オプション)'
-    $grpPreview.Location = New-Object System.Drawing.Point(12, 568)
-    $grpPreview.Size = New-Object System.Drawing.Size($contentWidth, 56)
+    $grpPreview.AutoSize = $true
+    $grpPreview.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $grpPreview.Anchor = $anchorLR
+    $grpPreview.Margin = New-Object System.Windows.Forms.Padding(0)
+    $grpPreview.Padding = New-Object System.Windows.Forms.Padding(8, 4, 8, 8)
 
+    # 長いコマンドラインが 1 行で切れないよう、複数行・折り返し表示にする
     $txtPreview = New-Object System.Windows.Forms.TextBox
     $txtPreview.ReadOnly = $true
+    $txtPreview.Multiline = $true
+    $txtPreview.WordWrap = $true
+    $txtPreview.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
     $txtPreview.BackColor = [System.Drawing.Color]::FromArgb(247, 249, 252)
     $txtPreview.Font = New-Object System.Drawing.Font('Consolas', 8.5)
-    $txtPreview.Location = New-Object System.Drawing.Point(12, 22)
-    $txtPreview.Size = New-Object System.Drawing.Size(658, 24)
-    $txtPreview.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $txtPreview.Height = 64
+    $txtPreview.Anchor = $anchorLR
 
     $btnCopyCmd = New-Object System.Windows.Forms.Button
     $btnCopyCmd.Text = 'コピー'
     $btnCopyCmd.Size = New-Object System.Drawing.Size(92, 26)
-    $btnCopyCmd.Location = New-Object System.Drawing.Point(678, 20)
-    $btnCopyCmd.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnCopyCmd.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left)
     $toolTip.SetToolTip($btnCopyCmd, '表示中の PowerShell コマンドラインをクリップボードへコピーします。')
 
-    $grpPreview.Controls.AddRange(@($txtPreview, $btnCopyCmd))
+    $tlpPreview = New-LauncherTable -Columns @('100%', 'A') -Rows @('A')
+    $tlpPreview.Dock = [System.Windows.Forms.DockStyle]::Top
+    $tlpPreview.AutoSize = $true
+    $tlpPreview.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
+    $tlpPreview.Controls.Add($txtPreview, 0, 0)
+    $tlpPreview.Controls.Add($btnCopyCmd, 1, 0)
+    $grpPreview.Controls.Add($tlpPreview)
 
-    $pnlBody.Controls.AddRange(@($grpInput, $grpAnalysis, $grpOutput, $grpPreview))
+    $tlpBody.Controls.Add($grpInput, 0, 0)
+    $tlpBody.Controls.Add($grpAnalysis, 0, 1)
+    $tlpBody.Controls.Add($grpOutput, 0, 2)
+    $tlpBody.Controls.Add($grpPreview, 0, 3)
+    $pnlBody.Controls.Add($tlpBody)
 
     # --- Bottom panel (Status + Reset / Execute / Cancel) ---
+    # ボタンは右端から順に配置される列 (AutoSize) に入れる。固定座標 + Anchor では、
+    # パネルが最終サイズに広がる前の幅が基準となり、ボタンが画面外へずれていた。
     $pnlBottom = New-Object System.Windows.Forms.Panel
     $pnlBottom.Dock = [System.Windows.Forms.DockStyle]::Bottom
-    $pnlBottom.Height = 56
+    $pnlBottom.Height = 60
     $pnlBottom.BackColor = [System.Drawing.Color]::FromArgb(245, 246, 248)
 
     $lblStatus = New-Object System.Windows.Forms.Label
     $lblStatus.AutoSize = $false
     $lblStatus.AutoEllipsis = $true
+    $lblStatus.UseMnemonic = $false
     $lblStatus.TextAlign = [System.Drawing.ContentAlignment]::MiddleLeft
-    $lblStatus.Location = New-Object System.Drawing.Point(14, 10)
-    $lblStatus.Size = New-Object System.Drawing.Size(446, 36)
-    $lblStatus.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $lblStatus.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $lblStatus.Margin = New-Object System.Windows.Forms.Padding(14, 0, 8, 0)
 
     $btnReset = New-Object System.Windows.Forms.Button
     $btnReset.Text = 'リセット'
-    $btnReset.Size = New-Object System.Drawing.Size(88, 32)
-    $btnReset.Location = New-Object System.Drawing.Point(474, 12)
-    $btnReset.Anchor = ([System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnReset.Size = New-Object System.Drawing.Size(88, 34)
+    $btnReset.Anchor = [System.Windows.Forms.AnchorStyles]::None
+    $btnReset.Margin = New-Object System.Windows.Forms.Padding(4, 3, 4, 3)
+    $toolTip.SetToolTip($btnReset, 'すべての入力項目・オプションを初期状態に戻します。')
 
     $btnRun = New-Object System.Windows.Forms.Button
     $btnRun.Text = '解析実行'
     $btnRun.Font = New-Object System.Drawing.Font('Meiryo UI', 9, [System.Drawing.FontStyle]::Bold)
-    $btnRun.Size = New-Object System.Drawing.Size(124, 32)
-    $btnRun.Location = New-Object System.Drawing.Point(570, 12)
-    $btnRun.Anchor = ([System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnRun.Size = New-Object System.Drawing.Size(124, 34)
+    $btnRun.Anchor = [System.Windows.Forms.AnchorStyles]::None
+    $btnRun.Margin = New-Object System.Windows.Forms.Padding(4, 3, 4, 3)
     $btnRun.DialogResult = [System.Windows.Forms.DialogResult]::OK
     # 処理開始ボタンは常時有効にし、ヘッダーと同じ紺色で目立たせる。入力が不足する
     # 状態でクリックされた場合は、FormClosing の検証で理由をステータス欄に表示して
@@ -914,12 +979,18 @@ function New-AnalyzerLauncherForm {
 
     $btnCancel = New-Object System.Windows.Forms.Button
     $btnCancel.Text = 'キャンセル'
-    $btnCancel.Size = New-Object System.Drawing.Size(102, 32)
-    $btnCancel.Location = New-Object System.Drawing.Point(702, 12)
-    $btnCancel.Anchor = ([System.Windows.Forms.AnchorStyles]::Bottom -bor [System.Windows.Forms.AnchorStyles]::Right)
+    $btnCancel.Size = New-Object System.Drawing.Size(102, 34)
+    $btnCancel.Anchor = [System.Windows.Forms.AnchorStyles]::None
+    $btnCancel.Margin = New-Object System.Windows.Forms.Padding(4, 3, 14, 3)
     $btnCancel.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 
-    $pnlBottom.Controls.AddRange(@($lblStatus, $btnReset, $btnRun, $btnCancel))
+    $tlpBottom = New-LauncherTable -Columns @('100%', 'A', 'A', 'A') -Rows @('100%')
+    $tlpBottom.Dock = [System.Windows.Forms.DockStyle]::Fill
+    $tlpBottom.Controls.Add($lblStatus, 0, 0)
+    $tlpBottom.Controls.Add($btnReset, 1, 0)
+    $tlpBottom.Controls.Add($btnRun, 2, 0)
+    $tlpBottom.Controls.Add($btnCancel, 3, 0)
+    $pnlBottom.Controls.Add($tlpBottom)
 
     # Dock 順序: Fill を先に追加し、Top / Bottom を追加
     $form.Controls.Add($pnlBody)
@@ -1021,10 +1092,9 @@ function New-AnalyzerLauncherForm {
 
     $resizeGroups = {
         param($st)
-        $targetW = [Math]::Max(720, $st.BodyPanel.ClientSize.Width - 28)
-        foreach ($g in $st.GroupBoxes) {
-            $g.Width = $targetW
-        }
+        # 各セクションの幅は TableLayoutPanel が本体パネル幅へ自動追従させるため、
+        # 固定幅の再計算は行わない (互換性のため呼び出し口のみ残す)
+        $null = $st
     }
 
     $resetAll = {
