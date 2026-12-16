@@ -394,7 +394,7 @@ for ($i = 0; $i -lt $inputs.Count; $i++) {
         $snap = [JavaHeapDumpTool.HistogramParser]::FromHprofResult($hRes)
         $snap.CaptureGroup = [string]$it.CaptureGroup
         $snap.HasReliableTimestamp = $snap.TimestampUtc -gt [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-        if ($it.HasManifestTimestamp -and
+        if ($snap.HasReliableTimestamp -and $it.HasManifestTimestamp -and
             [Math]::Abs(($snap.TimestampUtc - $it.TimestampUtc).TotalMinutes) -gt 5) {
             $snap.CaptureGroup = ''
             $snap.Warnings.Add('HPROF ヘッダー時刻とマニフェスト時刻が一致しないため、別ファイルの根拠との統合を行いません。')

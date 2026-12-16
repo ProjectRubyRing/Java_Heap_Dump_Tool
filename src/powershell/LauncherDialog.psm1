@@ -206,6 +206,7 @@ function Test-LauncherPathSyntax {
     if ([string]::IsNullOrWhiteSpace($PathValue)) { return $true }
     $invalidPathChars = [System.IO.Path]::GetInvalidPathChars()
     if ($PathValue.IndexOfAny($invalidPathChars) -ge 0) { return $false }
+    if ($PathValue.IndexOfAny([char[]]@('*', '?', '"', '<', '>', '|')) -ge 0) { return $false }
     try {
         $leaf = [System.IO.Path]::GetFileName($PathValue)
         if (-not [string]::IsNullOrEmpty($leaf)) {
@@ -348,24 +349,30 @@ function Invoke-LauncherOnStaThread {
         return (& $ScriptBlock @ArgumentList)
     }
 
-    $box = @{ Result = $null; Error = $null; Script = $ScriptBlock; Args = $ArgumentList }
-    $ts = [System.Threading.ThreadStart]{
-        try {
-            $box.Result = & $box.Script @($box.Args)
+    $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+    $rs.ApartmentState = [System.Threading.ApartmentState]::STA
+    $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+    $ps = $null
+    try {
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript($ScriptBlock.ToString())
+        foreach ($arg in @($ArgumentList)) {
+            [void]$ps.AddArgument($arg)
         }
-        catch {
-            $box.Error = $_
+        $res = $ps.Invoke()
+        if ($ps.HadErrors -and $ps.Streams.Error.Count -gt 0) {
+            throw $ps.Streams.Error[0]
         }
-    }.GetNewClosure()
-    $thread = New-Object System.Threading.Thread($ts)
-    $thread.SetApartmentState([System.Threading.ApartmentState]::STA)
-    $thread.Start()
-    $thread.Join()
-
-    if ($null -ne $box.Error) {
-        throw $box.Error
+        if ($null -eq $res -or $res.Count -eq 0) { return $null }
+        if ($res.Count -eq 1) { return $res[0] }
+        return @($res)
     }
-    return $box.Result
+    finally {
+        if ($null -ne $ps) { $ps.Dispose() }
+        if ($null -ne $rs) { $rs.Dispose() }
+    }
 }
 
 function New-LauncherTable {
@@ -410,7 +417,7 @@ function New-LauncherFlow {
     $f = New-Object System.Windows.Forms.FlowLayoutPanel
     $f.AutoSize = $true
     $f.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
-    $f.WrapContents = $false
+    $f.WrapContents = $true
     $f.FlowDirection = [System.Windows.Forms.FlowDirection]::LeftToRight
     $f.Anchor = ([System.Windows.Forms.AnchorStyles]::Left -bor [System.Windows.Forms.AnchorStyles]::Right)
     $f.Margin = New-Object System.Windows.Forms.Padding(0)
@@ -1048,6 +1055,7 @@ function New-AnalyzerLauncherForm {
         RunButton               = $btnRun
         CancelButton            = $btnCancel
         ToolTip                 = $toolTip
+        OwnedFonts              = @($form.Font, $lblTitle.Font, $txtPreview.Font, $btnRun.Font)
         LastBrowseDir           = $baseDir
         ScriptRoot              = $ScriptRoot
         IsUpdating              = $false
@@ -1086,6 +1094,7 @@ function New-AnalyzerLauncherForm {
             $st.StatusLabel.Text = $validation.ErrorMessage
             $st.StatusLabel.ForeColor = [System.Drawing.Color]::Firebrick
         }
+        if ($null -ne $st.ToolTip) { $st.ToolTip.SetToolTip($st.StatusLabel, $st.StatusLabel.Text) }
         # 「解析実行」ボタンは常時有効に保つ (無効化すると開始手段が見えなくなる)。
         # ここでは検証結果をステータス欄へ表示するのみとし、確定可否は FormClosing で判定する
     }
@@ -1419,6 +1428,8 @@ function New-AnalyzerLauncherForm {
             if (-not $validation.IsValid) {
                 $st.StatusLabel.Text = $validation.ErrorMessage
                 $st.StatusLabel.ForeColor = [System.Drawing.Color]::Firebrick
+                if ($null -ne $st.ToolTip) { $st.ToolTip.SetToolTip($st.StatusLabel, $st.StatusLabel.Text) }
+                $sender.DialogResult = [System.Windows.Forms.DialogResult]::None
                 $e.Cancel = $true
             }
         }
@@ -1618,10 +1629,14 @@ function Show-AnalyzerLauncherDialog {
             return $null
         }
         finally {
+            $ownedFonts = if ($null -ne $form.Tag -and $form.Tag.ContainsKey('OwnedFonts')) { $form.Tag.OwnedFonts } else { @() }
             if ($null -ne $form.Tag -and $null -ne $form.Tag.ToolTip) {
                 $form.Tag.ToolTip.Dispose()
             }
             $form.Dispose()
+            foreach ($fnt in @($ownedFonts)) {
+                if ($null -ne $fnt) { try { $fnt.Dispose() } catch {} }
+            }
         }
     })
 }

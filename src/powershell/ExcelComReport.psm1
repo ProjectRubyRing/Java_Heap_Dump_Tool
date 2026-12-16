@@ -203,26 +203,34 @@ function Write-ExcelBulkMatrix {
     $cols = $Matrix.GetLength(1)
     if ($rows -le 0 -or $cols -le 0) { return $null }
 
-    $cells = $Sheet.Cells
-    $ca = $cells.Item($StartRow, $StartCol)
-    $cb = $cells.Item($StartRow + $rows - 1, $StartCol + $cols - 1)
-    $rng = $Sheet.Range($ca, $cb)
-    $rng.Value2 = $Matrix
-    $font = $rng.Font
-    $font.Name = $FontName
-    $font.Size = 9.5
-    $font.Color = ConvertTo-ExcelBgrColor '#1F2937'
-    $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
-    $borders = $rng.Borders
-    $borders.LineStyle = $script:XL_CONTINUOUS
-    $borders.Weight = $script:XL_THIN
-    $borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
-    Release-ComObjectSafe $borders
-    Release-ComObjectSafe $font
-    Release-ComObjectSafe $cb
-    Release-ComObjectSafe $ca
-    Release-ComObjectSafe $cells
-    return $rng
+    $cells = $null; $ca = $null; $cb = $null; $rng = $null; $font = $null; $borders = $null
+    $succeeded = $false
+    try {
+        $cells = $Sheet.Cells
+        $ca = $cells.Item($StartRow, $StartCol)
+        $cb = $cells.Item($StartRow + $rows - 1, $StartCol + $cols - 1)
+        $rng = $Sheet.Range($ca, $cb)
+        $rng.Value2 = $Matrix
+        $font = $rng.Font
+        $font.Name = $FontName
+        $font.Size = 9.5
+        $font.Color = ConvertTo-ExcelBgrColor '#1F2937'
+        $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
+        $borders = $rng.Borders
+        $borders.LineStyle = $script:XL_CONTINUOUS
+        $borders.Weight = $script:XL_THIN
+        $borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+        $succeeded = $true
+        return $rng
+    }
+    finally {
+        Release-ComObjectSafe $borders
+        Release-ComObjectSafe $font
+        Release-ComObjectSafe $cb
+        Release-ComObjectSafe $ca
+        Release-ComObjectSafe $cells
+        if (-not $succeeded) { Release-ComObjectSafe $rng }
+    }
 }
 
 function Add-ExcelRiskConditionalFormatting {
@@ -233,35 +241,45 @@ function Add-ExcelRiskConditionalFormatting {
         [int]$EndRow
     )
     if ($EndRow -lt $StartRow) { return }
-    $cells = $Sheet.Cells
-    $ca = $cells.Item($StartRow, $Col)
-    $cb = $cells.Item($EndRow, $Col)
-    $rng = $Sheet.Range($ca, $cb)
-    Release-ComObjectSafe $cb
-    Release-ComObjectSafe $ca
-    Release-ComObjectSafe $cells
-    $rng.HorizontalAlignment = $script:XL_HALIGN_CENTER
-    $fcs = $rng.FormatConditions
+    $cells = $null; $ca = $null; $cb = $null; $rng = $null; $fcs = $null
+    try {
+        $cells = $Sheet.Cells
+        $ca = $cells.Item($StartRow, $Col)
+        $cb = $cells.Item($EndRow, $Col)
+        $rng = $Sheet.Range($ca, $cb)
+        $rng.HorizontalAlignment = $script:XL_HALIGN_CENTER
+        $fcs = $rng.FormatConditions
 
-    $rules = @(
-        @{ Text = '="CRITICAL"'; Bg = '#FFC7CE'; Fg = '#9C0006' },
-        @{ Text = '="HIGH"';     Bg = '#FFEB9C'; Fg = '#9C6500' },
-        @{ Text = '="MEDIUM"';   Bg = '#FFF2CC'; Fg = '#7F6000' },
-        @{ Text = '="LOW"';      Bg = '#C6EFCE'; Fg = '#006100' }
-    )
-    foreach ($rule in $rules) {
-        $fc = $fcs.Add($script:XL_CELL_VALUE, $script:XL_EQUAL, $rule.Text)
-        $fcInterior = $fc.Interior
-        $fcInterior.Color = ConvertTo-ExcelBgrColor $rule.Bg
-        $fcFont = $fc.Font
-        $fcFont.Color = ConvertTo-ExcelBgrColor $rule.Fg
-        $fcFont.Bold = $true
-        Release-ComObjectSafe $fcFont
-        Release-ComObjectSafe $fcInterior
-        Release-ComObjectSafe $fc
+        $rules = @(
+            @{ Text = '="CRITICAL"'; Bg = '#FFC7CE'; Fg = '#9C0006' },
+            @{ Text = '="HIGH"';     Bg = '#FFEB9C'; Fg = '#9C6500' },
+            @{ Text = '="MEDIUM"';   Bg = '#FFF2CC'; Fg = '#7F6000' },
+            @{ Text = '="LOW"';      Bg = '#C6EFCE'; Fg = '#006100' }
+        )
+        foreach ($rule in $rules) {
+            $fc = $null; $fcInterior = $null; $fcFont = $null
+            try {
+                $fc = $fcs.Add($script:XL_CELL_VALUE, $script:XL_EQUAL, $rule.Text)
+                $fcInterior = $fc.Interior
+                $fcInterior.Color = ConvertTo-ExcelBgrColor $rule.Bg
+                $fcFont = $fc.Font
+                $fcFont.Color = ConvertTo-ExcelBgrColor $rule.Fg
+                $fcFont.Bold = $true
+            }
+            finally {
+                Release-ComObjectSafe $fcFont
+                Release-ComObjectSafe $fcInterior
+                Release-ComObjectSafe $fc
+            }
+        }
     }
-    Release-ComObjectSafe $fcs
-    Release-ComObjectSafe $rng
+    finally {
+        Release-ComObjectSafe $fcs
+        Release-ComObjectSafe $rng
+        Release-ComObjectSafe $cb
+        Release-ComObjectSafe $ca
+        Release-ComObjectSafe $cells
+    }
 }
 
 function Add-ExcelDataBarSafe {
@@ -1375,6 +1393,7 @@ function Export-HeapAnalysisExcelCom {
         try { $excel.Calculation = $script:XL_CALC_AUTOMATIC } catch {}
         $wb.SaveAs($fullOutPath, $script:XL_OPENXML_WORKBOOK)
         $wb.Close($false)
+        $wbClosed = $true
         $excel.Quit()
 
         return $fullOutPath
@@ -1382,7 +1401,12 @@ function Export-HeapAnalysisExcelCom {
     finally {
         [System.Threading.Thread]::CurrentThread.CurrentCulture = $prevCulture
         foreach ($s in $sheetsToRelease) { Release-ComObjectSafe $s }
-        Release-ComObjectSafe $wb
+        if ($null -ne $wb) {
+            if (-not (Get-Variable -Name wbClosed -Scope Local -ErrorAction SilentlyContinue | ForEach-Object { $_.Value })) {
+                try { $wb.Close($false) } catch {}
+            }
+            Release-ComObjectSafe $wb
+        }
         if ($null -ne $excel) {
             try { $excel.Quit() } catch {}
             Release-ComObjectSafe $excel

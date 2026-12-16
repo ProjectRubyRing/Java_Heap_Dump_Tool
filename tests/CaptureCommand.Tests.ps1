@@ -101,7 +101,12 @@ esac
 '@
             df = @'
 #!/bin/sh
-printf 'Avail\n%s\n' "$DISK_FREE"
+case "$DISK_FREE" in
+    ''|*[!0-9]*) avail="$DISK_FREE" ;;
+    *) avail=$(( DISK_FREE / 1024 )) ;;
+esac
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf '/dev/root 99999999 0 %s 1%% /\n' "$avail"
 '@
             sleep = "#!/bin/sh`nexit 0"
             aws = @'

@@ -133,8 +133,8 @@ function New-CaptureCommand {
 function Assert-CaptureExitCode {
     param([string]$Output, [string]$Context)
     if ($DryRun) { return }
-    $plain = [regex]::Replace([string]$Output, '\x1B\[[0-9;]*[A-Za-z]', '')
-    $markers = [regex]::Matches($plain, '(?m)^__CAPTURE_EXIT__=([0-9]+)[ \t]*\r?$')
+    $plain = [regex]::Replace([string]$Output, '\x1B\[[0-9;?]*[A-Za-z]', '')
+    $markers = [regex]::Matches($plain, '(?m)^__CAPTURE_EXIT__=([0-9]+)[ \t]*\r*$')
     if ($markers.Count -ne 1) {
         throw ("{0}: コンテナ内コマンドの終了を確認できませんでした (終了マーカー {1} 件)。取得結果は保存・回収しません。" -f $Context, $markers.Count)
     }
@@ -162,29 +162,30 @@ if ([string]::IsNullOrEmpty($TaskId)) {
     else {
         $tasksJson = Invoke-AwsCli @('ecs', 'list-tasks', '--cluster', $Cluster, '--service-name', $Service, '--desired-status', 'RUNNING', '--output', 'json')
         $tasksObj = $tasksJson | ConvertFrom-Json
-        if ($null -eq $tasksObj.taskArns -or $tasksObj.taskArns.Count -eq 0) {
+        $taskArnList = if ($null -ne $tasksObj -and $null -ne $tasksObj.PSObject.Properties['taskArns']) { @($tasksObj.taskArns) } else { @() }
+        if ($taskArnList.Count -eq 0) {
             throw "実行中の ECS タスクが見つかりません (Cluster=$Cluster, Service=$Service)"
         }
-        $selectedArn = [string]$tasksObj.taskArns[0]
-        if ($tasksObj.taskArns.Count -gt 1) {
+        $selectedArn = [string]$taskArnList[0]
+        if ($taskArnList.Count -gt 1) {
             # 先頭タスクの無条件採用は、意図しない (トラフィック処理中の) タスクへ
             # STW を発生させ得るため、複数稼働時は明示的に選択させる。
             if (-not [Environment]::UserInteractive) {
-                throw ("複数の ECS タスクが稼働しています ({0} 件)。対象を特定できないため -TaskId を明示指定してください。" -f $tasksObj.taskArns.Count)
+                throw ("複数の ECS タスクが稼働しています ({0} 件)。対象を特定できないため -TaskId を明示指定してください。" -f $taskArnList.Count)
             }
             Write-Host '複数のタスクが稼働しています。対象を選択してください:' -ForegroundColor Yellow
-            for ($ti = 0; $ti -lt $tasksObj.taskArns.Count; $ti++) {
-                Write-Host ("  [{0}] {1}" -f $ti, [string]$tasksObj.taskArns[$ti])
+            for ($ti = 0; $ti -lt $taskArnList.Count; $ti++) {
+                Write-Host ("  [{0}] {1}" -f $ti, [string]$taskArnList[$ti])
             }
             $sel = Read-Host '番号を入力してください'
             $selIdx = -1
-            if (-not [int]::TryParse($sel, [ref]$selIdx) -or $selIdx -lt 0 -or $selIdx -ge $tasksObj.taskArns.Count) {
+            if (-not [int]::TryParse($sel, [ref]$selIdx) -or $selIdx -lt 0 -or $selIdx -ge $taskArnList.Count) {
                 throw "タスク選択が不正です: '$sel'"
             }
-            $selectedArn = [string]$tasksObj.taskArns[$selIdx]
+            $selectedArn = [string]$taskArnList[$selIdx]
         }
         $TaskId = $selectedArn.Split('/')[-1]
-        Write-Host ("対象タスク: {0} (稼働タスク数: {1})" -f $TaskId, $tasksObj.taskArns.Count) -ForegroundColor Green
+        Write-Host ("対象タスク: {0} (稼働タスク数: {1})" -f $TaskId, $taskArnList.Count) -ForegroundColor Green
     }
 }
 
@@ -261,7 +262,7 @@ if ($Action -eq 'Histogram' -or $Action -eq 'Both') {
         $inTable = $false
         $hasTotal = $false
         foreach ($line in ($rawOut -split "`r?`n")) {
-            $stripped = [regex]::Replace($line, '\x1B\[[0-9;]*[A-Za-z]', '')
+            $stripped = [regex]::Replace($line, '\x1B\[[0-9;?]*[A-Za-z]', '').TrimEnd("`r")
             if ($stripped -match '^\s*num\s+#instances\s+#bytes') { $inTable = $true }
             if ($inTable) {
                 $cleanLines.Add($stripped)
@@ -278,8 +279,11 @@ if ($Action -eq 'Histogram' -or $Action -eq 'Both') {
 
 # 2. GC.heap_dump (.hprof.gz) 取得＆回収
 if ($Action -eq 'HeapDump' -or $Action -eq 'Both') {
-    if (-not $ContainerDumpDir.StartsWith('/') -or $ContainerDumpDir -match '[\x00-\x1f]') {
-        throw '-ContainerDumpDir は制御文字を含まないコンテナ内の絶対パスを指定してください。'
+    if (-not $ContainerDumpDir.StartsWith('/') -or $ContainerDumpDir -match '[\x00-\x1f]' -or $ContainerDumpDir -match '(^|/)\.\.(/|$)') {
+        throw '-ContainerDumpDir は制御文字や .. を含まないコンテナ内の絶対パスを指定してください。'
+    }
+    if (-not [string]::IsNullOrEmpty($S3Bucket) -and ($S3Bucket -match '[\s/\\]' -or $S3Bucket.StartsWith('s3://', [System.StringComparison]::OrdinalIgnoreCase))) {
+        throw '-S3Bucket には s3:// を除いたバケット名のみを指定してください。'
     }
     $remoteRaw = "{0}/{1}.hprof" -f $ContainerDumpDir.TrimEnd('/'), $baseName
     $remoteGz  = "{0}.gz" -f $remoteRaw
@@ -305,6 +309,10 @@ if ($Action -eq 'HeapDump' -or $Action -eq 'Both') {
         'minimum=' + $MinFreeSpaceMB.ToString([Globalization.CultureInfo]::InvariantCulture)
     ) -join "`n"
     $dumpBody = @'
+trap 'rc=$?; if [ "$rc" -ne 0 ]; then rm -f "$raw" 2>/dev/null || true; if [ "$keep" -eq 0 ] && [ -n "$s3_uri" ]; then rm -f "$gz" 2>/dev/null || true; fi; fi; printf "\n__CAPTURE_EXIT__=%s\n" "$rc"' 0
+if [ -n "$s3_uri" ] && ! command -v aws >/dev/null 2>&1; then
+    printf '%s\n' 'ERR: aws CLI not found inside container' >&2; exit 2
+fi
 mkdir -p "$dump_dir"
 if ! flags=$(jcmd "$PID" VM.flags -all) ||
    ! heap_bytes=$(printf '%s\n' "$flags" | awk '
@@ -315,12 +323,13 @@ if ! flags=$(jcmd "$PID" VM.flags -all) ||
        END { if (seen != 1 || value == "") exit 1; print value }'); then
     printf '%s\n' 'ERR: Unable to read MaxHeapSize' >&2; exit 3
 fi
-if ! disk_info=$(LC_ALL=C df -B1 --output=avail -- "$dump_dir") ||
-   ! free_bytes=$(printf '%s\n' "$disk_info" | awk '
-       NR == 2 && NF == 1 && ($1 == "0" || $1 ~ /^[1-9][0-9]*$/) && length($1) <= 18 { value=$1 }
+if ! disk_info=$(LC_ALL=C df -P -k -- "$dump_dir") ||
+   ! free_kb=$(printf '%s\n' "$disk_info" | awk '
+       NR == 2 && NF >= 6 && ($4 == "0" || $4 ~ /^[1-9][0-9]*$/) && length($4) <= 15 { value=$4 }
        END { if (NR != 2 || value == "") exit 1; print value }'); then
     printf '%s\n' 'ERR: Unable to read available disk space' >&2; exit 3
 fi
+free_bytes=$(( free_kb * 1024 ))
 # raw と gzip は一時共存する。2 * Xmx + 256 MiB は必要量の保守的な目安。
 required_bytes=$(( heap_bytes * 2 + 256 * 1048576 ))
 minimum_bytes=$(( minimum * 1048576 ))

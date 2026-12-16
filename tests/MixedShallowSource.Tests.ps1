@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $out = Join-Path ([IO.Path]::GetTempPath()) ('mixed-shallow-' + [guid]::NewGuid().ToString('N'))

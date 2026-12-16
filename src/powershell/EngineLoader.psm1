@@ -4,7 +4,8 @@ Set-StrictMode -Version Latest
 <#
 .SYNOPSIS
     C# 5.0 コア解析エンジン (HeapDumpEngine / HistogramParser / OpenXml) を
-    PowerShell 5.1 の Add-Type でコンパイル・キャッシュ・ロードするモジュール。
+    PowerShell 5.1 (.NET Framework 4.x) および PowerShell 7 (.NET) の
+    Add-Type でコンパイル・キャッシュ・ロードするモジュール。
 #>
 
 function Initialize-HeapDumpEngine {
@@ -22,8 +23,12 @@ function Initialize-HeapDumpEngine {
         Write-Warning "現在 32bit PowerShell (x86) で実行されています。500MB〜4GB の HPROF 解析には 64bit PowerShell (C:\Windows\System32\WindowsPowerShell\v1.0\powershell.exe) の使用を強く推奨します。"
     }
 
-    # すでにロード済みなら再ロードしない
-    if (-not $ForceRecompile -and ([System.Management.Automation.PSTypeName]'JavaHeapDumpTool.HprofAnalyzer').Type -ne $null) {
+    # すでにロード済みの場合、同一 AppDomain では型のアンロード不可
+    $alreadyLoaded = ([System.Management.Automation.PSTypeName]'JavaHeapDumpTool.HprofAnalyzer').Type -ne $null
+    if ($alreadyLoaded) {
+        if ($ForceRecompile) {
+            Write-Warning 'JavaHeapDumpTool.HprofAnalyzer は現在の PowerShell セッションにロード済みのため、同一プロセス内での再ロードはできません。ソース変更を反映するには新しい PowerShell セッションで -ForceRecompile を実行してください。'
+        }
         return
     }
 
@@ -40,10 +45,19 @@ function Initialize-HeapDumpEngine {
         }
     }
 
-    # ソース群の SHA-256 ハッシュを計算して DLL キャッシュキーを生成
+    $isCoreRuntime = ($PSVersionTable.ContainsKey('PSEdition') -and $PSVersionTable.PSEdition -eq 'Core')
+    $runtimeTag = if ($isCoreRuntime) {
+        "Core_$($PSVersionTable.PSVersion.Major)_$([System.Environment]::Version.Major)"
+    }
+    else {
+        "Desktop_$([System.Environment]::Version.Major).$([System.Environment]::Version.Minor)"
+    }
+
+    # ソース群 + ランタイム識別子の SHA-256 ハッシュを計算して DLL キャッシュキーを生成
     $sha = [System.Security.Cryptography.SHA256]::Create()
     $hashBuilder = New-Object System.Text.StringBuilder
     try {
+        [void]$hashBuilder.Append($runtimeTag).Append('|')
         foreach ($sf in $sourceFiles) {
             $bytes = [System.IO.File]::ReadAllBytes($sf)
             $hBytes = $sha.ComputeHash($bytes)
@@ -56,7 +70,7 @@ function Initialize-HeapDumpEngine {
         $sha.Dispose()
     }
 
-    # .NET Framework 4.5+ 標準アセンブリ (.NET 4.8 Windows 11 標準搭載)
+    # 標準アセンブリ参照 (.NET Framework 4.8 / .NET 6+)
     $refAssemblies = @(
         'System',
         'System.Core',
@@ -72,7 +86,7 @@ function Initialize-HeapDumpEngine {
             if (-not (Test-Path -LiteralPath $CacheDir)) {
                 New-Item -ItemType Directory -Path $CacheDir -Force | Out-Null
             }
-            $dllPath = Join-Path $CacheDir ("JavaHeapDumpTool.Core.{0}.dll" -f $shortHash)
+            $dllPath = Join-Path $CacheDir ("JavaHeapDumpTool.Core.{0}.{1}.dll" -f $runtimeTag, $shortHash)
             if ((-not $ForceRecompile) -and (Test-Path -LiteralPath $dllPath)) {
                 [void][System.Reflection.Assembly]::LoadFrom($dllPath)
                 return
@@ -83,16 +97,58 @@ function Initialize-HeapDumpEngine {
         }
     }
 
-    # コンパイラ最適化 (/optimize+) を有効にして Add-Type 実行
+    if ($isCoreRuntime) {
+        # PowerShell 7+ (.NET): -CompilerParameters は非対応のため -ReferencedAssemblies を使用
+        if (-not [string]::IsNullOrEmpty($dllPath)) {
+            $tmpDll = "{0}.{1}.tmp.dll" -f $dllPath, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
+            try {
+                Add-Type -LiteralPath $sourceFiles -ReferencedAssemblies $refAssemblies -OutputAssembly $tmpDll -OutputType Library -ErrorAction Stop
+                if (Test-Path -LiteralPath $dllPath) {
+                    if ($ForceRecompile) {
+                        Move-Item -LiteralPath $tmpDll -Destination $dllPath -Force
+                    }
+                    else {
+                        Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                else {
+                    try {
+                        Move-Item -LiteralPath $tmpDll -Destination $dllPath -ErrorAction Stop
+                    }
+                    catch {
+                        Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                    }
+                }
+                if (Test-Path -LiteralPath $dllPath) {
+                    [void][System.Reflection.Assembly]::LoadFrom($dllPath)
+                    return
+                }
+            }
+            catch {
+                Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                Write-Verbose "キャッシュDLL生成をスキップしインメモリコンパイルを実行します: $($_.Exception.Message)"
+            }
+        }
+
+        Add-Type -LiteralPath $sourceFiles -ReferencedAssemblies $refAssemblies -ErrorAction Stop
+        return
+    }
+
+    # Windows PowerShell 5.1 (.NET Framework): コンパイラ最適化 (/optimize+) を有効にして Add-Type 実行
     $compilerParams = New-Object System.CodeDom.Compiler.CompilerParameters
     $compilerParams.CompilerOptions = '/optimize+ /nologo'
     $compilerParams.TreatWarningsAsErrors = $false
     foreach ($ra in $refAssemblies) {
         if ($ra -eq 'System.IO.Compression' -or $ra -eq 'System.IO.Compression.FileSystem') {
             try {
-                $asm = [System.Reflection.Assembly]::LoadWithPartialName($ra)
-                if ($null -ne $asm) { [void]$compilerParams.ReferencedAssemblies.Add($asm.Location) }
-                else { [void]$compilerParams.ReferencedAssemblies.Add($ra + '.dll') }
+                Add-Type -AssemblyName $ra -ErrorAction Stop
+                $asm = [AppDomain]::CurrentDomain.GetAssemblies() | Where-Object { $_.GetName().Name -eq $ra } | Select-Object -First 1
+                if ($null -ne $asm -and -not [string]::IsNullOrEmpty($asm.Location)) {
+                    [void]$compilerParams.ReferencedAssemblies.Add($asm.Location)
+                }
+                else {
+                    [void]$compilerParams.ReferencedAssemblies.Add($ra + '.dll')
+                }
             }
             catch {
                 [void]$compilerParams.ReferencedAssemblies.Add($ra + '.dll')
@@ -104,14 +160,34 @@ function Initialize-HeapDumpEngine {
     }
 
     if (-not [string]::IsNullOrEmpty($dllPath)) {
+        $tmpDll = "{0}.{1}.tmp.dll" -f $dllPath, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
         try {
             $compilerParams.GenerateInMemory = $false
-            $compilerParams.OutputAssembly = $dllPath
+            $compilerParams.OutputAssembly = $tmpDll
             Add-Type -LiteralPath $sourceFiles -CompilerParameters $compilerParams -ErrorAction Stop
-            [void][System.Reflection.Assembly]::LoadFrom($dllPath)
-            return
+            if (Test-Path -LiteralPath $dllPath) {
+                if ($ForceRecompile) {
+                    Move-Item -LiteralPath $tmpDll -Destination $dllPath -Force
+                }
+                else {
+                    Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                }
+            }
+            else {
+                try {
+                    Move-Item -LiteralPath $tmpDll -Destination $dllPath -ErrorAction Stop
+                }
+                catch {
+                    Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
+                }
+            }
+            if (Test-Path -LiteralPath $dllPath) {
+                [void][System.Reflection.Assembly]::LoadFrom($dllPath)
+                return
+            }
         }
         catch {
+            Remove-Item -LiteralPath $tmpDll -Force -ErrorAction SilentlyContinue
             # DLL書き出しに失敗した場合(権限等)はインメモリコンパイルへフォールバック
             Write-Verbose "キャッシュDLL生成をスキップしインメモリコンパイルを実行します: $($_.Exception.Message)"
         }

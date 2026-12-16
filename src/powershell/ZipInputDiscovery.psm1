@@ -37,11 +37,10 @@ function Test-IsUnsafeOrMetadataZipPath {
     param([string]$NormalizedPath)
     if ([string]::IsNullOrEmpty($NormalizedPath)) { return $false }
     $segments = $NormalizedPath.Split('/')
-    if ($segments.Length -gt 0 -and $segments[0].Equals('__MACOSX', [System.StringComparison]::OrdinalIgnoreCase)) {
-        return $true
-    }
     foreach ($seg in $segments) {
-        if ($seg -eq '..') { return $true }
+        if ($seg -eq '..' -or $seg.Equals('__MACOSX', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return $true
+        }
     }
     return $false
 }
@@ -168,6 +167,14 @@ function Open-ZipArchiveForRead {
     }
     if ($hasReplacementChar) {
         try {
+            $cpType = [System.Type]::GetType('System.Text.CodePagesEncodingProvider, System.Text.Encoding.CodePages')
+            if ($null -ne $cpType) {
+                $instProp = $cpType.GetProperty('Instance', [System.Reflection.BindingFlags]'Public,Static')
+                if ($null -ne $instProp) {
+                    $provider = $instProp.GetValue($null, $null)
+                    if ($null -ne $provider) { [System.Text.Encoding]::RegisterProvider($provider) }
+                }
+            }
             $sjis = [System.Text.Encoding]::GetEncoding(932)
             $zip.Dispose()
             $zip = [System.IO.Compression.ZipFile]::Open($fullPath, [System.IO.Compression.ZipArchiveMode]::Read, $sjis)
@@ -434,24 +441,30 @@ function Invoke-OnStaThread {
         return (& $ScriptBlock @ArgumentList)
     }
 
-    $box = @{ Result = $null; Error = $null; Script = $ScriptBlock; Args = $ArgumentList }
-    $ts = [System.Threading.ThreadStart]{
-        try {
-            $box.Result = & $box.Script @($box.Args)
+    $rs = [System.Management.Automation.Runspaces.RunspaceFactory]::CreateRunspace()
+    $rs.ApartmentState = [System.Threading.ApartmentState]::STA
+    $rs.ThreadOptions = [System.Management.Automation.Runspaces.PSThreadOptions]::ReuseThread
+    $ps = $null
+    try {
+        $rs.Open()
+        $ps = [powershell]::Create()
+        $ps.Runspace = $rs
+        [void]$ps.AddScript($ScriptBlock.ToString())
+        foreach ($arg in @($ArgumentList)) {
+            [void]$ps.AddArgument($arg)
         }
-        catch {
-            $box.Error = $_
+        $res = $ps.Invoke()
+        if ($ps.HadErrors -and $ps.Streams.Error.Count -gt 0) {
+            throw $ps.Streams.Error[0]
         }
-    }.GetNewClosure()
-    $thread = New-Object System.Threading.Thread($ts)
-    $thread.SetApartmentState([System.Threading.ApartmentState]::STA)
-    $thread.Start()
-    $thread.Join()
-
-    if ($null -ne $box.Error) {
-        throw $box.Error
+        if ($null -eq $res -or $res.Count -eq 0) { return $null }
+        if ($res.Count -eq 1) { return $res[0] }
+        return @($res)
     }
-    return $box.Result
+    finally {
+        if ($null -ne $ps) { $ps.Dispose() }
+        if ($null -ne $rs) { $rs.Dispose() }
+    }
 }
 
 function Show-ZipFileOpenDialog {
@@ -1020,9 +1033,10 @@ function Expand-ZipSelectedTargets {
     }
     if ($totalUncompressedBytes -gt 0) {
         $driveRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($DestinationRoot))
-        if (-not [string]::IsNullOrEmpty($driveRoot)) {
-            $drive = New-Object System.IO.DriveInfo($driveRoot)
-            if ($drive.IsReady -and $drive.AvailableFreeSpace -lt $totalUncompressedBytes) {
+        if (-not [string]::IsNullOrEmpty($driveRoot) -and (-not $driveRoot.StartsWith('\\'))) {
+            $drive = $null
+            try { $drive = New-Object System.IO.DriveInfo($driveRoot) } catch { $drive = $null }
+            if ($null -ne $drive -and $drive.IsReady -and $drive.AvailableFreeSpace -lt $totalUncompressedBytes) {
                 throw ("展開先ドライブ ({0}) の空き容量が不足しています。必要: 約 {1} MB / 空き: 約 {2} MB。不要なファイルを削除するか、TEMP の向き先を変更してください。" -f $driveRoot, [Math]::Ceiling($totalUncompressedBytes / 1MB), [Math]::Floor($drive.AvailableFreeSpace / 1MB))
             }
         }
@@ -1035,12 +1049,13 @@ function Expand-ZipSelectedTargets {
     $destRootFull = [System.IO.Path]::GetFullPath($DestinationRoot).TrimEnd('\', '/')
     $destRootPrefix = $destRootFull + [System.IO.Path]::DirectorySeparatorChar
 
-    $zip = Open-ZipArchiveForRead -ZipPath $ZipPath
+    $zip = $null
     $extracted = New-Object 'System.Collections.Generic.List[object]'
     $beforeFiles = New-Object 'System.Collections.Generic.List[string]'
     $afterFiles = New-Object 'System.Collections.Generic.List[string]'
 
     try {
+        $zip = Open-ZipArchiveForRead -ZipPath $ZipPath
         # エントリを FullName でインデックス化 (重複名がある場合は最初のエントリを保持)
         $entryMap = New-Object 'System.Collections.Generic.Dictionary[string, System.IO.Compression.ZipArchiveEntry]' ([System.StringComparer]::Ordinal)
         foreach ($e in $zip.Entries) {

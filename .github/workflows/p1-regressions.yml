@@ -16,17 +16,28 @@ jobs:
       - name: PowerShell 5.1 leak and capture regressions
         shell: powershell
         run: |
-          .\tests\LeakEvidence.Tests.ps1
-          .\tests\GraphRetention.Tests.ps1
-          .\tests\CaptureCommand.Tests.ps1
-          .\tests\HprofIntegrity.Tests.ps1
-          .\tests\MixedShallowSource.Tests.ps1
-          .\tests\Chronology.Tests.ps1
+          $ErrorActionPreference = 'Stop'
+          foreach ($test in @(
+            '.\tests\LeakEvidence.Tests.ps1',
+            '.\tests\GraphRetention.Tests.ps1',
+            '.\tests\CaptureCommand.Tests.ps1',
+            '.\tests\HprofIntegrity.Tests.ps1',
+            '.\tests\MixedShallowSource.Tests.ps1',
+            '.\tests\Chronology.Tests.ps1',
+            '.\tests\ZipInputDiscovery.Tests.ps1',
+            '.\tests\LauncherDialog.Tests.ps1'
+          )) {
+            & $test
+            if ($LASTEXITCODE -ne 0) { throw "$test exited with code $LASTEXITCODE" }
+          }
       - name: PowerShell 5.1 existing comparison suite
         shell: powershell
         run: |
+          $ErrorActionPreference = 'Stop'
           .\tests\TwoFileComparison.Tests.ps1
+          if ($LASTEXITCODE -ne 0) { throw "TwoFileComparison.Tests.ps1 exited with code $LASTEXITCODE" }
           .\tests\HeapDumpTool.Tests.ps1 -ExcelEngine OpenXml
+          if ($LASTEXITCODE -ne 0) { throw "HeapDumpTool.Tests.ps1 exited with code $LASTEXITCODE" }
 
   powershell-core:
     runs-on: windows-latest
@@ -35,19 +46,28 @@ jobs:
       - name: PowerShell 7 leak and capture regressions
         shell: pwsh
         run: |
-          .\tests\LeakEvidence.Tests.ps1
-          .\tests\GraphRetention.Tests.ps1
-          .\tests\CaptureCommand.Tests.ps1
-          .\tests\HprofIntegrity.Tests.ps1
-          .\tests\MixedShallowSource.Tests.ps1
-          .\tests\Chronology.Tests.ps1
+          $ErrorActionPreference = 'Stop'
+          foreach ($test in @(
+            '.\tests\LeakEvidence.Tests.ps1',
+            '.\tests\GraphRetention.Tests.ps1',
+            '.\tests\CaptureCommand.Tests.ps1',
+            '.\tests\HprofIntegrity.Tests.ps1',
+            '.\tests\MixedShallowSource.Tests.ps1',
+            '.\tests\Chronology.Tests.ps1',
+            '.\tests\ZipInputDiscovery.Tests.ps1',
+            '.\tests\LauncherDialog.Tests.ps1'
+          )) {
+            & $test
+            if ($LASTEXITCODE -ne 0) { throw "$test exited with code $LASTEXITCODE" }
+          }
 
   linux-capture-disk:
     runs-on: ubuntu-latest
     steps:
       - uses: actions/checkout@v4
-      - name: Bash disk preflight and PowerShell remote command
+      - name: POSIX shell syntax, disk preflight, and PowerShell remote command
         shell: bash
         run: |
+          sh -n scripts/ecs/capture_in_container.sh
           bash tests/CaptureDiskGuard.Tests.sh
           pwsh -NoProfile -File tests/CaptureCommand.Tests.ps1

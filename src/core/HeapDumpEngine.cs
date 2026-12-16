@@ -70,12 +70,13 @@ namespace JavaHeapDumpTool
             string s = formatted;
 
             int li = s.IndexOf("$$Lambda$0x", StringComparison.Ordinal);
+            if (li < 0) li = s.IndexOf("$$Lambda+0x", StringComparison.Ordinal);
             if (li >= 0)
             {
-                int keep = li + "$$Lambda$".Length;
+                int keep = li + "$$Lambda$".Length; // same length (9) for "$$Lambda+"
                 int end = keep + 2; // skip "0x"
                 while (end < s.Length && IsHexDigit(s[end])) end++;
-                if (end > keep + 2) s = s.Substring(0, keep) + s.Substring(end);
+                if (end > keep + 2) s = s.Substring(0, li) + "$$Lambda$" + s.Substring(end);
             }
 
             int si = s.LastIndexOf("/0x", StringComparison.Ordinal);
@@ -164,11 +165,11 @@ namespace JavaHeapDumpTool
                     if (colon > 0) depName = depName.Substring(0, colon);
 
                     // If user configured explicit app prefixes and this matches, or if it is not 3rd-party/JBoss
-                    if (MatchesAnyPrefix(baseName, opts.AppPackagePrefixes))
+                    if (opts != null && MatchesAnyPrefix(baseName, opts.AppPackagePrefixes))
                         return "WAR:" + depName;
-                    if (MatchesAnyPrefix(baseName, opts.JBossPackagePrefixes))
+                    if (opts != null && MatchesAnyPrefix(baseName, opts.JBossPackagePrefixes))
                         return "JBOSS_EAP";
-                    if (MatchesAnyPrefix(baseName, opts.ThirdPartyPackagePrefixes))
+                    if (opts != null && MatchesAnyPrefix(baseName, opts.ThirdPartyPackagePrefixes))
                         return "3RD_PARTY(" + depName + ")";
                     return "WAR:" + depName;
                 }
@@ -281,11 +282,9 @@ namespace JavaHeapDumpTool
         private const int ChunkSize = 1 << Shift;
         private const int Mask = ChunkSize - 1;
         private ushort[][] _chunks;
-        private int _length;
 
         public PagedUShortArray(int length)
         {
-            _length = length;
             int chunkCount = (int)(((long)length + ChunkSize - 1) >> Shift);
             if (chunkCount == 0) chunkCount = 1;
             _chunks = new ushort[chunkCount][];
@@ -529,8 +528,8 @@ namespace JavaHeapDumpTool
                     if (comment.StartsWith(marker, StringComparison.Ordinal))
                     {
                         uint blockSize;
-                        if (!uint.TryParse(comment.Substring(marker.Length), out blockSize) ||
-                            _size == 0 || _size > blockSize || _size > 64U * 1024 * 1024)
+                        if (!uint.TryParse(comment.Substring(marker.Length), NumberStyles.None, CultureInfo.InvariantCulture, out blockSize) ||
+                            blockSize == 0 || _size == 0 || _size > 64U * 1024 * 1024)
                             throw new InvalidDataException("Invalid HPROF gzip block size.");
                         _tail = new byte[(int)_size];
                     }
@@ -1070,6 +1069,7 @@ namespace JavaHeapDumpTool
         public long InstanceCount;
         public long ShallowBytes;
         public long RetainedBytes;
+        public bool HasClassDump;
         public bool FieldsResolved;
         public bool IsCollectionClass;
         public int CollectionKind; // 1=HashMap/LinkedHashMap/WeakHashMap, 2=ConcurrentHashMap, 3=ArrayList/Vector, 4=LinkedList, 5=HashSet, 6=Hashtable, 7=ArrayDeque, 8=CopyOnWriteArrayList
@@ -1077,6 +1077,8 @@ namespace JavaHeapDumpTool
         public int FieldOffTableOrElements;
         public int FieldOffMap; // HashSet.map
         public int FieldOffFirst; // LinkedList.first
+        public int FieldOffHead; // ArrayDeque.head
+        public int FieldOffTail; // ArrayDeque.tail
     }
 
     internal struct GcRootRecord
@@ -1119,6 +1121,9 @@ namespace JavaHeapDumpTool
         public long ObjectId;
         public int ClassIdx;
         public int Size;
+        public int Head;
+        public int Tail;
+        public bool IsMapDelegate;
         public long BackingArrayId;
         public long ShallowBytes;
     }
@@ -1178,6 +1183,7 @@ namespace JavaHeapDumpTool
         private const byte TYPE_INT = 10;
         private const byte TYPE_LONG = 11;
 
+        private const ushort FIELD_IDX_CLASS = 0xFFFD;
         private const ushort FIELD_IDX_ARRAY_ELEMENT_OVERFLOW = 0xFFFE;
         private const ushort FIELD_IDX_UNKNOWN = 0xFFFF;
 
@@ -1249,10 +1255,15 @@ namespace JavaHeapDumpTool
             }
         }
 
-        private static int Align8(long size)
+        private static long Align8(long size)
         {
-            if (size <= 16) return 16;
-            long aligned = (size + 7L) & ~7L;
+            if (size <= 16) return 16L;
+            return (size + 7L) & ~7L;
+        }
+
+        private static int Align8Int(long size)
+        {
+            long aligned = Align8(size);
             return aligned > int.MaxValue ? int.MaxValue : (int)aligned;
         }
 
@@ -1489,15 +1500,31 @@ namespace JavaHeapDumpTool
                                     {
                                         classDumpCount++;
                                         ClassMeta cm = ReadClassDump(reader, idSize, utf8Strings, classIdToNameStrId, classList.Count);
-                                        if (!classById.ContainsKey(cm.ClassObjectId))
+                                        cm.HasClassDump = true;
+                                        ClassMeta existing;
+                                        if (!classById.TryGetValue(cm.ClassObjectId, out existing))
                                         {
                                             classById[cm.ClassObjectId] = cm;
                                             classList.Add(cm);
-                                            // Count the Class object itself in the class's shallow total
-                                            // (same model as the Pass 2A class node: 16B header + 8B per
-                                            // static reference field). Previously class objects were
-                                            // included in TotalObjects but contributed 0 shallow bytes.
-                                            cm.ShallowBytes += Align8(16L + (long)cm.StaticRefFields.Length * 8L);
+                                            existing = cm;
+                                            existing.ShallowBytes += Align8(16L + (long)cm.StaticRefFields.Length * 8L);
+                                        }
+                                        else if (!existing.HasClassDump)
+                                        {
+                                            existing.SuperClassId = cm.SuperClassId;
+                                            existing.ClassLoaderId = cm.ClassLoaderId;
+                                            existing.InstanceSize = cm.InstanceSize;
+                                            existing.DeclaredFields = cm.DeclaredFields;
+                                            existing.StaticRefFields = cm.StaticRefFields;
+                                            if (!string.IsNullOrEmpty(cm.RawName)) existing.RawName = cm.RawName;
+                                            if (!string.IsNullOrEmpty(cm.FormattedName)) existing.FormattedName = cm.FormattedName;
+                                            existing.HasClassDump = true;
+                                            existing.ShallowBytes += Align8(16L + (long)cm.StaticRefFields.Length * 8L);
+                                        }
+                                        if (existing.RawName != null && existing.RawName.Length == 2 && existing.RawName[0] == '[' &&
+                                            !primArrayClasses.ContainsKey(existing.RawName))
+                                        {
+                                            primArrayClasses[existing.RawName] = existing;
                                         }
                                     }
                                     break;
@@ -1747,7 +1774,6 @@ namespace JavaHeapDumpTool
             Dictionary<long, long> threadLocalMapToTableId = new Dictionary<long, long>(512);
             Dictionary<long, KeyValuePair<long, long>> tlEntryKeyVal = new Dictionary<long, KeyValuePair<long, long>>(4096);
             Dictionary<long, long[]> tlTableElements = new Dictionary<long, long[]>(512);
-            HashSet<long> interestingTlTableIds = new HashSet<long>();
 
             Dictionary<long, int> arrayLengths = new Dictionary<long, int>(16384);
             List<CollectionCandidate> collectionCandidates = new List<CollectionCandidate>(4096);
@@ -1823,17 +1849,15 @@ namespace JavaHeapDumpTool
                                     long clsId = reader.ReadId();
                                     SkipClassDumpBody(reader, idSize);
                                     ClassMeta cm;
-                                    if (buildDominatorGraph && classById.TryGetValue(clsId, out cm))
+                                    if (buildDominatorGraph && classById.TryGetValue(clsId, out cm) &&
+                                        nextNodeIdx < graphNodeCapacity && idMap.Lookup(clsId) < 0)
                                     {
                                         int ni = nextNodeIdx++;
-                                        if (ni < graphNodeCapacity)
-                                        {
-                                            nodeObjIds[ni] = clsId;
-                                            nodeClassIdx[ni] = cm.Index;
-                                            nodeShallow[ni] = Align8(16L + (long)cm.StaticRefFields.Length * 8L);
-                                            nodeKind[ni] = NODE_KIND_CLASS;
-                                            idMap.Insert(clsId, ni);
-                                        }
+                                        nodeObjIds[ni] = clsId;
+                                        nodeClassIdx[ni] = cm.Index;
+                                        nodeShallow[ni] = Align8Int(16L + (long)cm.StaticRefFields.Length * 8L);
+                                        nodeKind[ni] = NODE_KIND_CLASS;
+                                        idMap.Insert(clsId, ni);
                                     }
                                 }
                                 break;
@@ -1846,19 +1870,17 @@ namespace JavaHeapDumpTool
 
                                     ClassMeta cm;
                                     classById.TryGetValue(clsId, out cm);
-                                    int shallow = Align8(12L + numBytes);
+                                    int shallow = Align8Int(12L + numBytes);
                                     int ni = -1;
-                                    if (buildDominatorGraph && cm != null)
+                                    if (buildDominatorGraph && cm != null &&
+                                        nextNodeIdx < graphNodeCapacity && idMap.Lookup(objId) < 0)
                                     {
                                         ni = nextNodeIdx++;
-                                        if (ni < graphNodeCapacity)
-                                        {
-                                            nodeObjIds[ni] = objId;
-                                            nodeClassIdx[ni] = cm.Index;
-                                            nodeShallow[ni] = shallow;
-                                            nodeKind[ni] = NODE_KIND_INSTANCE;
-                                            idMap.Insert(objId, ni);
-                                        }
+                                        nodeObjIds[ni] = objId;
+                                        nodeClassIdx[ni] = cm.Index;
+                                        nodeShallow[ni] = shallow;
+                                        nodeKind[ni] = NODE_KIND_INSTANCE;
+                                        idMap.Insert(objId, ni);
                                     }
 
                                     // Inspect special classes directly in Pass 2A
@@ -1911,17 +1933,15 @@ namespace JavaHeapDumpTool
 
                                     ClassMeta cm;
                                     classById.TryGetValue(arrClsId, out cm);
-                                    if (buildDominatorGraph && cm != null)
+                                    if (buildDominatorGraph && cm != null &&
+                                        nextNodeIdx < graphNodeCapacity && idMap.Lookup(arrId) < 0)
                                     {
                                         int ni = nextNodeIdx++;
-                                        if (ni < graphNodeCapacity)
-                                        {
-                                            nodeObjIds[ni] = arrId;
-                                            nodeClassIdx[ni] = cm.Index;
-                                            nodeShallow[ni] = Align8(16L + (long)numElems * 4L);
-                                            nodeKind[ni] = NODE_KIND_OBJ_ARRAY;
-                                            idMap.Insert(arrId, ni);
-                                        }
+                                        nodeObjIds[ni] = arrId;
+                                        nodeClassIdx[ni] = cm.Index;
+                                        nodeShallow[ni] = Align8Int(16L + (long)numElems * 4L);
+                                        nodeKind[ni] = NODE_KIND_OBJ_ARRAY;
+                                        idMap.Insert(arrId, ni);
                                     }
 
                                     bool isTlEntryArray = (cm != null && cm.FormattedName == "java.lang.ThreadLocal$ThreadLocalMap$Entry[]");
@@ -1942,7 +1962,6 @@ namespace JavaHeapDumpTool
                                         arrayLengths[arrId] = numElems;
                                         if (sampledArrayElems.Count < 8000)
                                         {
-                                            int cap = Math.Min(numElems, 64);
                                             List<long> sample = new List<long>(24);
                                             for (int i = 0; i < numElems; i++)
                                             {
@@ -1971,14 +1990,14 @@ namespace JavaHeapDumpTool
                                     byte elemType = reader.ReadByte();
                                     int elemSz = GetTypeSize(elemType, idSize);
                                     long dataBytes = (long)numElems * elemSz;
-                                    int shallow = Align8(16L + dataBytes);
+                                    int shallow = Align8Int(16L + dataBytes);
 
                                     if (buildDominatorGraph && includePrimArraysInGraph)
                                     {
                                         ClassMeta cm = primArrayClasses[GetPrimArrayRawName(elemType)];
-                                        int ni = nextNodeIdx++;
-                                        if (ni < graphNodeCapacity)
+                                        if (nextNodeIdx < graphNodeCapacity && idMap.Lookup(arrId) < 0)
                                         {
+                                            int ni = nextNodeIdx++;
                                             nodeObjIds[ni] = arrId;
                                             nodeClassIdx[ni] = cm.Index;
                                             nodeShallow[ni] = shallow;
@@ -2082,7 +2101,6 @@ namespace JavaHeapDumpTool
             smallCharArrays.Clear();
 
             // Assign ClassLoader names and Layer classifications to all classes
-            Dictionary<long, int> clIdToClassIdx = new Dictionary<long, int>(256);
             for (int i = 0; i < classList.Count; i++)
             {
                 ClassMeta cm = classList[i];
@@ -2098,7 +2116,7 @@ namespace JavaHeapDumpTool
                 else
                 {
                     // Check the class of the classLoader object itself if available
-                    if (buildDominatorGraph)
+            if (buildDominatorGraph)
                     {
                         int clNode = idMap.Lookup(cm.ClassLoaderId);
                         if (clNode > 0)
@@ -2137,6 +2155,8 @@ namespace JavaHeapDumpTool
             Dictionary<int, GcRootRecord> nodeToRoot = null;
             int reachableCount = 0;
 
+            Dictionary<string, long> layerRetainedMap = null;
+            Dictionary<string, long> pkgRetainedMap = null;
             if (buildDominatorGraph && nodeCount > 0)
             {
                 // First collect edges in CSR format:
@@ -2297,10 +2317,21 @@ namespace JavaHeapDumpTool
                                         int numBytes = reader.ReadInt32();
 
                                         ClassMeta cm;
-                                        if (classById.TryGetValue(clsId, out cm) && cm.RefFieldOffsets.Length > 0 && numBytes > 0)
+                                        if (classById.TryGetValue(clsId, out cm))
                                         {
                                             int srcNode = idMap.Lookup(objId);
-                                            if (srcNode > 0)
+                                            if (srcNode > 0 && cm.ClassLoaderId != 0)
+                                            {
+                                                int clsNode = idMap.Lookup(clsId);
+                                                if (clsNode > 0 && clsNode != srcNode)
+                                                {
+                                                    edgeSrc.Add(srcNode);
+                                                    edgeDst.Add(clsNode);
+                                                    edgeFld.Add(FIELD_IDX_CLASS);
+                                                    outDeg[srcNode]++;
+                                                }
+                                            }
+                                            if (srcNode > 0 && cm.RefFieldOffsets.Length > 0 && numBytes > 0)
                                             {
                                                 if (scratchBuf.Length < numBytes) scratchBuf = new byte[Math.Max(numBytes, scratchBuf.Length * 2)];
                                                 reader.ReadBytesInto(scratchBuf, numBytes);
@@ -2344,9 +2375,21 @@ namespace JavaHeapDumpTool
                                         long arrId = reader.ReadId();
                                         reader.ReadUInt32();
                                         int numElems = reader.ReadInt32();
-                                        reader.ReadId(); // arrayClsId
+                                        long arrClsId = reader.ReadId();
 
                                         int srcNode = idMap.Lookup(arrId);
+                                        ClassMeta arrCm;
+                                        if (srcNode > 0 && classById.TryGetValue(arrClsId, out arrCm) && arrCm.ClassLoaderId != 0)
+                                        {
+                                            int arrClsNode = idMap.Lookup(arrClsId);
+                                            if (arrClsNode > 0 && arrClsNode != srcNode)
+                                            {
+                                                edgeSrc.Add(srcNode);
+                                                edgeDst.Add(arrClsNode);
+                                                edgeFld.Add(FIELD_IDX_CLASS);
+                                                outDeg[srcNode]++;
+                                            }
+                                        }
                                         if (srcNode > 0 && numElems > 0)
                                         {
                                             for (int i = 0; i < numElems; i++)
@@ -2520,13 +2563,13 @@ namespace JavaHeapDumpTool
                 // not inflate retained percentages by dividing by an incomplete denominator.
                 long retainedHeapReference = includePrimArraysInGraph && reachBytes > 0 ? reachBytes : totalShallow;
 
-                // Compute class and class-loader retained sizes over the selected graph.
+                // Compute class, class-loader, layer, and package retained sizes over the selected graph.
                 Dictionary<long, long> clRetainedMap;
-                Dictionary<int, List<int>> domChildrenSample;
                 ComputeExactClassAndLoaderRetainedSizes(
                     nodeCount, idom, retainedBytes, nodeClassIdx, classList,
                     out clRetainedMap,
-                    out domChildrenSample);
+                    out layerRetainedMap,
+                    out pkgRetainedMap);
 
                 // =============================================================
                 // Extract Top Dominator Suspects + Accumulation Points + GC Root Paths
@@ -2557,7 +2600,7 @@ namespace JavaHeapDumpTool
                 // Build ThreadLocal Diagnostics
                 BuildThreadLocalDiagnostics(
                     result, threadsByObjId, threadLocalMapToTableId, tlTableElements, tlEntryKeyVal,
-                    idMap, retainedBytes, nodeShallow, nodeClassIdx, classList);
+                    idMap, idom, retainedBytes, nodeShallow, nodeClassIdx, classList);
 
                 // Populate sample GC root paths for top classes (for cross-referencing with time-series histogram!)
                 PopulateClassSampleGcRoots(
@@ -2585,7 +2628,7 @@ namespace JavaHeapDumpTool
             }
 
             // Build Class Stats, Layer Summaries, Package Summaries, and JBoss EAP 8.1 Resource Diagnostics
-            BuildClassAndLayerSummaries(result, classList, totalShallow);
+            BuildClassAndLayerSummaries(result, classList, totalShallow, layerRetainedMap, pkgRetainedMap);
             BuildJBossResourceDiagnostics(result, classList, directBufferTotalCap);
 
             sw.Stop();
@@ -2770,7 +2813,7 @@ namespace JavaHeapDumpTool
                         if (fd.Type == TYPE_OBJECT)
                         {
                             if (cur.ClassLoaderId == 0 && cur.FormattedName == "java.lang.ref.Reference" &&
-                                fd.Name == "referent")
+                                fd.Name == "referent" && IsNonStrongReferenceSubclass(cm, classById))
                                 cm.NonStrongReferentFieldIndex = refOffsets.Count;
                             refNames.Add(fd.Name);
                             refOffsets.Add(offset);
@@ -2790,12 +2833,38 @@ namespace JavaHeapDumpTool
             cm.FieldsResolved = true;
         }
 
+        private static bool IsNonStrongReferenceSubclass(ClassMeta cm, Dictionary<long, ClassMeta> classById)
+        {
+            ClassMeta cur = cm;
+            int guard = 0;
+            while (cur != null && guard++ < 64)
+            {
+                if (cur.ClassLoaderId == 0)
+                {
+                    string n = cur.FormattedName;
+                    if (n == "java.lang.ref.SoftReference" ||
+                        n == "java.lang.ref.WeakReference" ||
+                        n == "java.lang.ref.PhantomReference")
+                        return true;
+                    if (n == "java.lang.ref.FinalReference" || n == "java.lang.ref.Finalizer")
+                        return false;
+                }
+                if (cur.SuperClassId == 0) break;
+                ClassMeta sup;
+                if (!classById.TryGetValue(cur.SuperClassId, out sup)) break;
+                cur = sup;
+            }
+            return false;
+        }
+
         private static void ConfigureCollectionMeta(ClassMeta cm)
         {
             cm.FieldOffSize = -1;
             cm.FieldOffTableOrElements = -1;
             cm.FieldOffMap = -1;
             cm.FieldOffFirst = -1;
+            cm.FieldOffHead = -1;
+            cm.FieldOffTail = -1;
 
             string n = cm.FormattedName;
             if (n == "java.util.HashMap" || n == "java.util.LinkedHashMap" || n == "java.util.WeakHashMap")
@@ -2844,6 +2913,8 @@ namespace JavaHeapDumpTool
                 cm.IsCollectionClass = true;
                 cm.CollectionKind = 7;
                 cm.FieldOffTableOrElements = FindFieldOffset(cm, "elements", TYPE_OBJECT);
+                cm.FieldOffHead = FindFieldOffset(cm, "head", TYPE_INT);
+                cm.FieldOffTail = FindFieldOffset(cm, "tail", TYPE_INT);
             }
             else if (n == "java.util.concurrent.CopyOnWriteArrayList")
             {
@@ -3072,6 +3143,10 @@ namespace JavaHeapDumpTool
                 int elemCount = -1;
                 long backingId = 0;
 
+                int headIdx = -1;
+                int tailIdx = -1;
+                bool isMapDelegate = false;
+
                 if (cm.CollectionKind == 2) // ConcurrentHashMap: baseCount is long
                 {
                     if (cm.FieldOffSize >= 0 && cm.FieldOffSize + 8 <= numBytes)
@@ -3084,8 +3159,18 @@ namespace JavaHeapDumpTool
                 }
                 else if (cm.CollectionKind == 5) // HashSet: delegates to map
                 {
+                    isMapDelegate = true;
                     if (cm.FieldOffMap >= 0 && cm.FieldOffMap + idSize <= numBytes)
                         backingId = ReadIdFromBuffer(buf, cm.FieldOffMap, idSize);
+                }
+                else if (cm.CollectionKind == 7) // ArrayDeque: elements + head/tail
+                {
+                    if (cm.FieldOffTableOrElements >= 0 && cm.FieldOffTableOrElements + idSize <= numBytes)
+                        backingId = ReadIdFromBuffer(buf, cm.FieldOffTableOrElements, idSize);
+                    if (cm.FieldOffHead >= 0 && cm.FieldOffHead + 4 <= numBytes)
+                        headIdx = ReadInt32FromBuffer(buf, cm.FieldOffHead);
+                    if (cm.FieldOffTail >= 0 && cm.FieldOffTail + 4 <= numBytes)
+                        tailIdx = ReadInt32FromBuffer(buf, cm.FieldOffTail);
                 }
                 else
                 {
@@ -3096,7 +3181,7 @@ namespace JavaHeapDumpTool
                 }
 
                 // Keep candidates that have significant size or backing array
-                if (elemCount >= 100 || (cm.CollectionKind == 2 && backingId != 0) || cm.CollectionKind == 7 || cm.CollectionKind == 8)
+                if (elemCount >= 100 || (cm.CollectionKind == 2 && backingId != 0) || (cm.CollectionKind == 5 && backingId != 0) || cm.CollectionKind == 7 || cm.CollectionKind == 8)
                 {
                     if (collectionCandidates.Count < 50000)
                     {
@@ -3106,6 +3191,9 @@ namespace JavaHeapDumpTool
                             ObjectId = objId,
                             ClassIdx = ci,
                             Size = elemCount,
+                            Head = headIdx,
+                            Tail = tailIdx,
+                            IsMapDelegate = isMapDelegate,
                             BackingArrayId = backingId,
                             // Same shallow model as the graph node for this instance.
                             ShallowBytes = Align8(12L + numBytes)
@@ -3416,10 +3504,12 @@ namespace JavaHeapDumpTool
             PagedIntArray nodeClassIdx,
             List<ClassMeta> classList,
             out Dictionary<long, long> clRetainedMap,
-            out Dictionary<int, List<int>> unused)
+            out Dictionary<string, long> layerRetainedMap,
+            out Dictionary<string, long> pkgRetainedMap)
         {
-            unused = null;
             clRetainedMap = new Dictionary<long, long>(256);
+            layerRetainedMap = new Dictionary<string, long>(32);
+            pkgRetainedMap = new Dictionary<string, long>(256);
 
             // Build dominator-tree child linked lists: domHead[parent] -> first child, domNext[child] -> sibling
             PagedIntArray domHead = new PagedIntArray(nodeCount + 1);
@@ -3434,13 +3524,23 @@ namespace JavaHeapDumpTool
                 }
             }
 
-            // Map unique classLoaderIds to dense indices for O(1) ancestor tracking
+            // Map unique classLoaderIds, layers, and packages to dense indices for O(1) ancestor tracking
             Dictionary<long, int> clToDense = new Dictionary<long, int>(256);
             List<long> denseToCl = new List<long>(256);
             int[] classToClDense = new int[classList.Count];
+
+            Dictionary<string, int> layerToDense = new Dictionary<string, int>(32);
+            List<string> denseToLayer = new List<string>(32);
+            int[] classToLayerDense = new int[classList.Count];
+
+            Dictionary<string, int> pkgToDense = new Dictionary<string, int>(256);
+            List<string> denseToPkg = new List<string>(256);
+            int[] classToPkgDense = new int[classList.Count];
+
             for (int i = 0; i < classList.Count; i++)
             {
-                long clId = classList[i].ClassLoaderId;
+                ClassMeta cm = classList[i];
+                long clId = cm.ClassLoaderId;
                 int d;
                 if (!clToDense.TryGetValue(clId, out d))
                 {
@@ -3449,11 +3549,35 @@ namespace JavaHeapDumpTool
                     denseToCl.Add(clId);
                 }
                 classToClDense[i] = d;
+
+                string layer = cm.Layer ?? "UNKNOWN";
+                int ld;
+                if (!layerToDense.TryGetValue(layer, out ld))
+                {
+                    ld = denseToLayer.Count;
+                    layerToDense[layer] = ld;
+                    denseToLayer.Add(layer);
+                }
+                classToLayerDense[i] = ld;
+
+                string pkgKey = layer + "|" + ClassClassifier.ExtractPackagePrefix(cm.FormattedName, 3);
+                int pd;
+                if (!pkgToDense.TryGetValue(pkgKey, out pd))
+                {
+                    pd = denseToPkg.Count;
+                    pkgToDense[pkgKey] = pd;
+                    denseToPkg.Add(pkgKey);
+                }
+                classToPkgDense[i] = pd;
             }
 
             int[] classDepthCount = new int[classList.Count];
             int[] clDepthCount = new int[denseToCl.Count];
             long[] clRetained = new long[denseToCl.Count];
+            int[] layerDepthCount = new int[denseToLayer.Count];
+            long[] layerRetained = new long[denseToLayer.Count];
+            int[] pkgDepthCount = new int[denseToPkg.Count];
+            long[] pkgRetained = new long[denseToPkg.Count];
 
             // Iterative DFS on dominator tree rooted at 0 (SUPER_ROOT)
             int[] stackNode = new int[4096];
@@ -3482,6 +3606,16 @@ namespace JavaHeapDumpTool
                         if (clDepthCount[clD] == 0)
                             clRetained[clD] += retainedBytes[child];
                         clDepthCount[clD]++;
+
+                        int lD = classToLayerDense[cIdx];
+                        if (layerDepthCount[lD] == 0)
+                            layerRetained[lD] += retainedBytes[child];
+                        layerDepthCount[lD]++;
+
+                        int pD = classToPkgDense[cIdx];
+                        if (pkgDepthCount[pD] == 0)
+                            pkgRetained[pD] += retainedBytes[child];
+                        pkgDepthCount[pD]++;
                     }
 
                     if (sp >= stackNode.Length)
@@ -3504,6 +3638,8 @@ namespace JavaHeapDumpTool
                         {
                             classDepthCount[cIdx]--;
                             clDepthCount[classToClDense[cIdx]]--;
+                            layerDepthCount[classToLayerDense[cIdx]]--;
+                            pkgDepthCount[classToPkgDense[cIdx]]--;
                         }
                     }
                 }
@@ -3511,6 +3647,10 @@ namespace JavaHeapDumpTool
 
             for (int i = 0; i < denseToCl.Count; i++)
                 clRetainedMap[denseToCl[i]] = clRetained[i];
+            for (int i = 0; i < denseToLayer.Count; i++)
+                layerRetainedMap[denseToLayer[i]] = layerRetained[i];
+            for (int i = 0; i < denseToPkg.Count; i++)
+                pkgRetainedMap[denseToPkg[i]] = pkgRetained[i];
         }
 
         // =====================================================================
@@ -3863,16 +4003,17 @@ namespace JavaHeapDumpTool
                 if (outTargets[e] == dstNode)
                 {
                     ushort fidx = outFieldIdx[e];
+                    if (fidx == FIELD_IDX_CLASS) return "<class>";
                     ClassMeta cm = classList[nodeClassIdx[srcNode]];
-                    if (cm.FormattedName.EndsWith("[]"))
-                    {
-                        if (fidx == FIELD_IDX_ARRAY_ELEMENT_OVERFLOW || fidx == FIELD_IDX_UNKNOWN) return "[element]";
-                        return "[" + fidx + "]";
-                    }
                     if (cm.ClassObjectId == nodeObjIds[srcNode])
                     {
                         if (fidx < cm.StaticRefFields.Length) return "static " + cm.StaticRefFields[fidx].Name;
                         return "<class-ref>";
+                    }
+                    if (cm.FormattedName.EndsWith("[]"))
+                    {
+                        if (fidx == FIELD_IDX_ARRAY_ELEMENT_OVERFLOW || fidx == FIELD_IDX_UNKNOWN) return "[element]";
+                        return "[" + fidx + "]";
                     }
                     if (fidx < cm.RefFieldNames.Length) return cm.RefFieldNames[fidx];
                     return "<ref>";
@@ -4102,16 +4243,37 @@ namespace JavaHeapDumpTool
             long heapDenominator)
         {
             List<CollectionDiagnostic> diags = new List<CollectionDiagnostic>(256);
+            Dictionary<long, CollectionCandidate> candByObjId = new Dictionary<long, CollectionCandidate>(candidates.Count);
+            for (int i = 0; i < candidates.Count; i++)
+                candByObjId[candidates[i].ObjectId] = candidates[i];
 
             for (int i = 0; i < candidates.Count; i++)
             {
                 CollectionCandidate cc = candidates[i];
                 if (cc.NodeIdx <= 0 || idom[cc.NodeIdx] < 0) continue;
 
-                int cap = 0;
-                if (cc.BackingArrayId != 0) arrayLengths.TryGetValue(cc.BackingArrayId, out cap);
+                long effectiveBackingId = cc.BackingArrayId;
                 int elemCnt = cc.Size;
-                if (elemCnt < 0 && cap > 0) elemCnt = cap;
+                if (cc.IsMapDelegate && cc.BackingArrayId != 0)
+                {
+                    CollectionCandidate backingMap;
+                    if (!candByObjId.TryGetValue(cc.BackingArrayId, out backingMap)) continue;
+                    elemCnt = backingMap.Size;
+                    effectiveBackingId = backingMap.BackingArrayId;
+                }
+
+                int cap = 0;
+                if (effectiveBackingId != 0) arrayLengths.TryGetValue(effectiveBackingId, out cap);
+                if (elemCnt < 0 && cc.Head >= 0 && cc.Tail >= 0 && cap > 0)
+                {
+                    int diff = cc.Tail - cc.Head;
+                    elemCnt = diff >= 0 ? diff : (diff + cap);
+                    if (elemCnt > cap) elemCnt = cap;
+                }
+                else if (elemCnt < 0 && cap > 0)
+                {
+                    elemCnt = cap;
+                }
 
                 long ret = retainedBytes[cc.NodeIdx];
                 if (elemCnt < _opts.MinCollectionElements && ret < Math.Max(256 * 1024L, heapDenominator / 200L))
@@ -4131,7 +4293,7 @@ namespace JavaHeapDumpTool
 
                 // Sample entry content types
                 long[] sampleIds;
-                if (cc.BackingArrayId != 0 && sampledArrayElems.TryGetValue(cc.BackingArrayId, out sampleIds) && sampleIds.Length > 0)
+                if (effectiveBackingId != 0 && sampledArrayElems.TryGetValue(effectiveBackingId, out sampleIds) && sampleIds.Length > 0)
                 {
                     Dictionary<string, int> contentTypes = new Dictionary<string, int>();
                     for (int s = 0; s < sampleIds.Length; s++)
@@ -4212,6 +4374,7 @@ namespace JavaHeapDumpTool
             Dictionary<long, long[]> tlTableElements,
             Dictionary<long, KeyValuePair<long, long>> tlEntryKeyVal,
             PagedObjectIdMap idMap,
+            PagedIntArray idom,
             PagedLongArray retainedBytes,
             PagedIntArray nodeShallow,
             PagedIntArray nodeClassIdx,
@@ -4222,6 +4385,11 @@ namespace JavaHeapDumpTool
             foreach (ThreadRecord tr in threadsByObjId.Values)
             {
                 if (tr.ThreadLocalsId == 0) continue;
+                if (idom != null && idMap != null)
+                {
+                    int tn = idMap.Lookup(tr.ThreadObjId);
+                    if (tn <= 0 || idom[tn] < 0) continue;
+                }
                 long tblId;
                 if (!threadLocalMapToTableId.TryGetValue(tr.ThreadLocalsId, out tblId)) continue;
                 long[] entryIds;
@@ -4521,7 +4689,7 @@ namespace JavaHeapDumpTool
             }
         }
 
-        private void BuildClassAndLayerSummaries(HprofAnalysisResult result, List<ClassMeta> classList, long totalShallow)
+        private void BuildClassAndLayerSummaries(HprofAnalysisResult result, List<ClassMeta> classList, long totalShallow, Dictionary<string, long> layerRetainedMap, Dictionary<string, long> pkgRetainedMap)
         {
             Dictionary<string, LayerSummary> layerMap = new Dictionary<string, LayerSummary>(StringComparer.Ordinal);
             Dictionary<string, PackageSummary> pkgMap = new Dictionary<string, PackageSummary>(StringComparer.Ordinal);
@@ -4579,6 +4747,9 @@ namespace JavaHeapDumpTool
 
             foreach (LayerSummary ls in layerMap.Values)
             {
+                long exactRet;
+                if (layerRetainedMap != null && layerRetainedMap.TryGetValue(ls.Layer, out exactRet))
+                    ls.RetainedBytes = exactRet;
                 ls.ShallowPercent = totalShallow > 0 ? Math.Round(100.0 * ls.ShallowBytes / totalShallow, 2) : 0.0;
                 result.LayerSummaries.Add(ls);
             }
@@ -4586,7 +4757,12 @@ namespace JavaHeapDumpTool
 
             List<PackageSummary> pkgs = new List<PackageSummary>(pkgMap.Values);
             foreach (PackageSummary ps in pkgs)
+            {
+                long exactRet;
+                if (pkgRetainedMap != null && pkgRetainedMap.TryGetValue(ps.Layer + "|" + ps.PackagePrefix, out exactRet))
+                    ps.RetainedBytes = exactRet;
                 ps.ShallowPercent = totalShallow > 0 ? Math.Round(100.0 * ps.ShallowBytes / totalShallow, 2) : 0.0;
+            }
             pkgs.Sort(delegate(PackageSummary a, PackageSummary b)
             {
                 int c = b.ShallowBytes.CompareTo(a.ShallowBytes);
@@ -4599,10 +4775,11 @@ namespace JavaHeapDumpTool
         private void BuildJBossResourceDiagnostics(HprofAnalysisResult result, List<ClassMeta> classList, long directBufferCap)
         {
             // Duplicate WAR ClassLoader check
+            HashSet<string> reportedDupModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
             for (int i = 0; i < result.ClassLoaders.Count; i++)
             {
                 ClassLoaderDiagnostic cld = result.ClassLoaders[i];
-                if (cld.IsWarDeployment && cld.DuplicateCountForSameModule > 1)
+                if (cld.IsWarDeployment && cld.DuplicateCountForSameModule > 1 && reportedDupModules.Add(cld.ModuleName ?? ""))
                 {
                     result.JBossDiagnostics.Add(new JBossResourceDiagnostic
                     {
@@ -4615,7 +4792,6 @@ namespace JavaHeapDumpTool
                         Detail = string.Format("同一WAR ({0}) の ModuleClassLoader が {1} 個存在します。", cld.ModuleName, cld.DuplicateCountForSameModule),
                         Remediation = "再デプロイ時のJDBCドライバ登録・ThreadLocal・Logger・MBean・Timerスレッド未停止を確認してください。"
                     });
-                    break;
                 }
             }
 

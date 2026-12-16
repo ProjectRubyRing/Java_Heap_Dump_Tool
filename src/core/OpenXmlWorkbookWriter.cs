@@ -4,7 +4,6 @@ using System.Globalization;
 using System.IO;
 using System.IO.Compression;
 using System.Text;
-using System.Xml;
 
 namespace JavaHeapDumpTool
 {
@@ -102,24 +101,37 @@ namespace JavaHeapDumpTool
             Cells = new SortedDictionary<long, XlsxCell>();
         }
 
-        private static string SanitizeSheetName(string name)
+        internal static string SanitizeSheetName(string name)
         {
-            if (string.IsNullOrEmpty(name)) return "Sheet";
-            string s = name.Replace(":", "_").Replace("\\", "_").Replace("/", "_")
-                           .Replace("?", "_").Replace("*", "_").Replace("[", "(").Replace("]", ")");
-            if (s.Length > 31) s = s.Substring(0, 31);
-            return s;
+            string s = OpenXmlWorkbookWriter.CleanXmlString(name ?? "", 0)
+                .Replace(":", "_").Replace("\\", "_").Replace("/", "_")
+                .Replace("?", "_").Replace("*", "_").Replace("[", "(").Replace("]", ")")
+                .Trim('\'').Trim();
+            if (s.Length == 0 || string.Equals(s, "History", StringComparison.OrdinalIgnoreCase)) s = "Sheet";
+            if (s.Length > 31)
+            {
+                int cut = 31;
+                if (s[cut - 1] >= 0xD800 && s[cut - 1] <= 0xDBFF) cut--;
+                s = s.Substring(0, cut).TrimEnd('\'');
+            }
+            return s.Length == 0 ? "Sheet" : s;
         }
 
         public void SetCell(int row, int col, object value, XlsxCellStyle style)
         {
-            long key = ((long)row << 20) | (long)col;
+            if (row < 1 || row > 1048576) throw new ArgumentOutOfRangeException("row");
+            if (col < 1 || col > 16384) throw new ArgumentOutOfRangeException("col");
+            if ((int)style < 0 || (int)style > (int)XlsxCellStyle.BoldLabel) style = XlsxCellStyle.Normal;
+            long key = ((long)row << 20) | (uint)col;
             Cells[key] = new XlsxCell { Row = row, Col = col, Value = value, Style = style };
         }
 
         public void SetFormula(int row, int col, string formula, XlsxCellStyle style)
         {
-            long key = ((long)row << 20) | (long)col;
+            if (row < 1 || row > 1048576) throw new ArgumentOutOfRangeException("row");
+            if (col < 1 || col > 16384) throw new ArgumentOutOfRangeException("col");
+            if ((int)style < 0 || (int)style > (int)XlsxCellStyle.BoldLabel) style = XlsxCellStyle.Normal;
+            long key = ((long)row << 20) | (uint)col;
             Cells[key] = new XlsxCell { Row = row, Col = col, Formula = formula, Style = style };
         }
 
@@ -152,8 +164,27 @@ namespace JavaHeapDumpTool
         public XlsxSheet AddSheet(string name, string tabColorHex)
         {
             XlsxSheet s = new XlsxSheet(name, tabColorHex);
+            string baseName = s.Name;
+            int suffix = 2;
+            while (SheetNameExists(s.Name))
+            {
+                string tag = "_" + suffix.ToString(CultureInfo.InvariantCulture);
+                int maxBase = 31 - tag.Length;
+                string prefix = baseName.Length > maxBase ? baseName.Substring(0, maxBase) : baseName;
+                if (prefix.Length > 0 && prefix[prefix.Length - 1] >= 0xD800 && prefix[prefix.Length - 1] <= 0xDBFF)
+                    prefix = prefix.Substring(0, prefix.Length - 1);
+                s.Name = prefix.TrimEnd('\'') + tag;
+                suffix++;
+            }
             _sheets.Add(s);
             return s;
+        }
+
+        private bool SheetNameExists(string name)
+        {
+            for (int i = 0; i < _sheets.Count; i++)
+                if (string.Equals(_sheets[i].Name, name, StringComparison.OrdinalIgnoreCase)) return true;
+            return false;
         }
 
         public static string ToColLetter(int col)
@@ -174,7 +205,12 @@ namespace JavaHeapDumpTool
             return ToColLetter(col) + row.ToString(CultureInfo.InvariantCulture);
         }
 
-        private static string CleanXmlString(string s)
+        internal static string CleanXmlString(string s)
+        {
+            return CleanXmlString(s, 32000);
+        }
+
+        internal static string CleanXmlString(string s, int maxLen)
         {
             if (string.IsNullOrEmpty(s)) return "";
             StringBuilder sb = new StringBuilder(s.Length);
@@ -187,20 +223,15 @@ namespace JavaHeapDumpTool
                 }
                 else if (ch >= 0xD800 && ch <= 0xDBFF && i + 1 < s.Length && s[i + 1] >= 0xDC00 && s[i + 1] <= 0xDFFF)
                 {
-                    // Valid surrogate pair (supplementary-plane character, e.g. rare kanji or
-                    // emoji in file/environment names): keep both halves. Judging each char
-                    // independently would silently delete such characters from the report.
                     sb.Append(ch);
                     sb.Append(s[i + 1]);
                     i++;
                 }
-                // Lone surrogates and other XML-1.0-invalid characters are dropped.
             }
             string cleaned = sb.ToString();
-            if (cleaned.Length > 32000)
+            if (maxLen > 0 && cleaned.Length > maxLen)
             {
-                int cut = 32000;
-                // Do not split a surrogate pair at the truncation boundary.
+                int cut = maxLen;
                 if (cleaned[cut - 1] >= 0xD800 && cleaned[cut - 1] <= 0xDBFF) cut--;
                 cleaned = cleaned.Substring(0, cut) + "...";
             }
@@ -211,13 +242,11 @@ namespace JavaHeapDumpTool
         {
             string dir = Path.GetDirectoryName(outputPath);
             if (!string.IsNullOrEmpty(dir) && !Directory.Exists(dir)) Directory.CreateDirectory(dir);
-            if (File.Exists(outputPath)) File.Delete(outputPath);
-
-            // Count drawings and charts
-            int totalCharts = 0;
-            for (int i = 0; i < _sheets.Count; i++) totalCharts += _sheets[i].Charts.Count;
-
-            using (FileStream fs = new FileStream(outputPath, FileMode.Create, FileAccess.Write))
+            string tmpPath = outputPath + "." + Guid.NewGuid().ToString("N").Substring(0, 8) + ".tmp";
+            bool moved = false;
+            try
+            {
+                using (FileStream fs = new FileStream(tmpPath, FileMode.Create, FileAccess.Write))
             using (ZipArchive zip = new ZipArchive(fs, ZipArchiveMode.Create))
             {
                 WriteEntry(zip, "[Content_Types].xml", BuildContentTypesXml());
@@ -255,6 +284,17 @@ namespace JavaHeapDumpTool
                         WriteEntry(zip, string.Format("xl/drawings/_rels/drawing{0}.xml.rels", thisDrawingId),
                             BuildDrawingRelsXml(sheetChartIds));
                     }
+                }
+            }
+                if (File.Exists(outputPath)) File.Delete(outputPath);
+                File.Move(tmpPath, outputPath);
+                moved = true;
+            }
+            finally
+            {
+                if (!moved && File.Exists(tmpPath))
+                {
+                    try { File.Delete(tmpPath); } catch { }
                 }
             }
         }
@@ -316,7 +356,7 @@ namespace JavaHeapDumpTool
                 sb.AppendFormat("<sheet name=\"{0}\" sheetId=\"{1}\" r:id=\"rId{1}\"/>",
                     EscapeXmlAttr(_sheets[i].Name), i + 1);
             }
-            sb.Append("</sheets></workbook>");
+            sb.Append("</sheets><calcPr calcId=\"171027\" fullCalcOnLoad=\"1\"/></workbook>");
             return sb.ToString();
         }
 
@@ -423,6 +463,8 @@ namespace JavaHeapDumpTool
             sb.Append("<xf numFmtId=\"0\" fontId=\"10\" fillId=\"11\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 29 WarHighlight
             sb.Append("<xf numFmtId=\"0\" fontId=\"10\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 30 BoldLabel
             sb.Append("</cellXfs>");
+            sb.Append("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
+            sb.Append("<dxfs count=\"0\"/>");
 
             sb.Append("</styleSheet>");
             return sb.ToString();
@@ -449,10 +491,13 @@ namespace JavaHeapDumpTool
             if (sheet.FreezeRow > 0 || sheet.FreezeCol > 0)
             {
                 string topLeft = ToCellRef(sheet.FreezeRow + 1, sheet.FreezeCol + 1);
+                string activePane = (sheet.FreezeRow > 0 && sheet.FreezeCol > 0) ? "bottomRight"
+                                  : (sheet.FreezeCol > 0 ? "topRight" : "bottomLeft");
                 sb.Append("<pane");
                 if (sheet.FreezeCol > 0) sb.AppendFormat(" xSplit=\"{0}\"", sheet.FreezeCol);
                 if (sheet.FreezeRow > 0) sb.AppendFormat(" ySplit=\"{0}\"", sheet.FreezeRow);
-                sb.AppendFormat(" topLeftCell=\"{0}\" activePane=\"bottomLeft\" state=\"frozen\"/>", topLeft);
+                sb.AppendFormat(" topLeftCell=\"{0}\" activePane=\"{1}\" state=\"frozen\"/>", topLeft, activePane);
+                sb.AppendFormat("<selection pane=\"{0}\" activeCell=\"{1}\" sqref=\"{1}\"/>", activePane, topLeft);
             }
             sb.Append("</sheetView></sheetViews>");
 
@@ -498,7 +543,13 @@ namespace JavaHeapDumpTool
                 {
                     sb.AppendFormat("<c r=\"{0}\" s=\"{1}\"/>", cellRef, styleId);
                 }
-                else if (cell.Value is int || cell.Value is long || cell.Value is double || cell.Value is float || cell.Value is decimal)
+                else if (cell.Value is int || cell.Value is long || cell.Value is short || cell.Value is ushort ||
+                         cell.Value is uint || cell.Value is ulong || cell.Value is byte || cell.Value is sbyte || cell.Value is decimal)
+                {
+                    string numStr = Convert.ToString(cell.Value, CultureInfo.InvariantCulture);
+                    sb.AppendFormat(CultureInfo.InvariantCulture, "<c r=\"{0}\" s=\"{1}\"><v>{2}</v></c>", cellRef, styleId, numStr);
+                }
+                else if (cell.Value is double || cell.Value is float)
                 {
                     double dv = Convert.ToDouble(cell.Value, CultureInfo.InvariantCulture);
                     if (double.IsNaN(dv) || double.IsInfinity(dv)) dv = 0.0;
@@ -642,7 +693,7 @@ namespace JavaHeapDumpTool
         private static string EscapeXmlText(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+            return CleanXmlString(s, 0).Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
         }
 
         private static string EscapeXmlAttr(string s)

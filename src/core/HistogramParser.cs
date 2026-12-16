@@ -203,7 +203,7 @@ namespace JavaHeapDumpTool
         // A line that starts like a class row ("<rank>:") but does not match RowRegex is a
         // candidate data row that would otherwise be dropped silently; it is counted and warned.
         private static readonly Regex RowCandidateRegex = new Regex(
-            @"^\s*\d+:",
+            @"^\s*\d+:(?!\d{2}:\d{2})",
             RegexOptions.Compiled);
 
         public static SnapshotData ParseFile(string filePath, string phase, string snapshotId, DateTime? explicitTimestampUtc, AnalysisOptions opts)
@@ -218,7 +218,19 @@ namespace JavaHeapDumpTool
             snap.SnapshotId = string.IsNullOrEmpty(snapshotId) ? Path.GetFileNameWithoutExtension(fi.Name) : snapshotId;
             snap.SourceType = "HISTOGRAM";
             snap.Phase = string.IsNullOrEmpty(phase) ? "Unknown" : phase;
-            snap.TimestampUtc = explicitTimestampUtc.HasValue ? explicitTimestampUtc.Value : fi.LastWriteTimeUtc;
+            if (explicitTimestampUtc.HasValue)
+            {
+                DateTime ts = explicitTimestampUtc.Value;
+                snap.TimestampUtc = (ts.Kind == DateTimeKind.Local)
+                    ? ts.ToUniversalTime()
+                    : DateTime.SpecifyKind(ts, DateTimeKind.Utc);
+                snap.HasReliableTimestamp = true;
+            }
+            else
+            {
+                snap.TimestampUtc = fi.LastWriteTimeUtc;
+                snap.HasReliableTimestamp = false;
+            }
             snap.FileSizeBytes = fi.Length;
             snap.AnalysisMode = "Histogram-Text";
 
@@ -232,10 +244,19 @@ namespace JavaHeapDumpTool
             bool foundRowAfterTotal = false;
             bool foundHeader = false;
 
-            using (FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.Read))
-            using (Stream input = filePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)
-                ? (Stream)new GZipStream(fs, CompressionMode.Decompress, false)
-                : (Stream)fs)
+            FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
+            Stream input = null;
+            try
+            {
+                input = filePath.EndsWith(".gz", StringComparison.OrdinalIgnoreCase)
+                    ? (Stream)new GZipStream(fs, CompressionMode.Decompress, false)
+                    : (Stream)fs;
+            }
+            catch
+            {
+                fs.Dispose();
+                throw;
+            }
             // detectEncodingFromByteOrderMarks=true handles BOTH Linux UTF-8 and Windows PowerShell 5.1 '>' UTF-16LE output!
             using (StreamReader sr = new StreamReader(input, Encoding.UTF8, true, 65536))
             {
@@ -262,11 +283,20 @@ namespace JavaHeapDumpTool
                         int rank;
                         long inst;
                         long bytes;
+                        long nextSumInst;
+                        long nextSumBytes;
                         try
                         {
                             rank = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
                             inst = long.Parse(m.Groups[2].Value.Replace(",", ""), CultureInfo.InvariantCulture);
                             bytes = long.Parse(m.Groups[3].Value.Replace(",", ""), CultureInfo.InvariantCulture);
+                            if (inst < 0 || bytes < 0)
+                            {
+                                skippedRows++;
+                                continue;
+                            }
+                            nextSumInst = checked(sumInstances + inst);
+                            nextSumBytes = checked(sumBytes + bytes);
                         }
                         catch (FormatException)
                         {
@@ -291,8 +321,13 @@ namespace JavaHeapDumpTool
                         HistogramEntry existing;
                         if (snap.Classes.TryGetValue(formatted, out existing))
                         {
-                            existing.Instances += inst;
-                            existing.Bytes += bytes;
+                            existing.Instances = checked(existing.Instances + inst);
+                            existing.Bytes = checked(existing.Bytes + bytes);
+                            if (string.IsNullOrEmpty(existing.ModuleName) && !string.IsNullOrEmpty(mod))
+                            {
+                                existing.ModuleName = mod;
+                                if (string.IsNullOrEmpty(existing.ClassLoaderName)) existing.ClassLoaderName = mod;
+                            }
                         }
                         else
                         {
@@ -310,8 +345,8 @@ namespace JavaHeapDumpTool
                         }
 
                         if (totalLines > 0) foundRowAfterTotal = true;
-                        sumInstances = checked(sumInstances + inst);
-                        sumBytes = checked(sumBytes + bytes);
+                        sumInstances = nextSumInst;
+                        sumBytes = nextSumBytes;
                         parsedRows++;
                         continue;
                     }
@@ -342,7 +377,7 @@ namespace JavaHeapDumpTool
 
                     // Data-row-shaped line that matched neither the row nor the Total pattern:
                     // never drop it silently, otherwise totals are quietly understated.
-                    if (RowCandidateRegex.IsMatch(line))
+                    if (foundHeader && RowCandidateRegex.IsMatch(line))
                         skippedRows++;
                 }
             }
@@ -504,7 +539,9 @@ namespace JavaHeapDumpTool
             {
                 int cmp = a.SequenceOrder.CompareTo(b.SequenceOrder);
                 if (cmp != 0) return cmp;
-                return a.TimestampUtc.CompareTo(b.TimestampUtc);
+                cmp = a.TimestampUtc.CompareTo(b.TimestampUtc);
+                if (cmp != 0) return cmp;
+                return StringComparer.Ordinal.Compare(a.SnapshotId ?? "", b.SnapshotId ?? "");
             });
             for (int i = 0; i < ordered.Count; i++)
             {
@@ -535,6 +572,13 @@ namespace JavaHeapDumpTool
             else {
                 if (phaseBefore >= 0) beforeIdx = phaseBefore;
                 if (phaseAfter >= 0) afterIdx = phaseAfter;
+                if (ordered.Count >= 2 && beforeIdx == afterIdx)
+                {
+                    if (phaseBefore >= 0 && phaseAfter < 0)
+                        afterIdx = (beforeIdx == ordered.Count - 1) ? 0 : ordered.Count - 1;
+                    else if (phaseAfter >= 0 && phaseBefore < 0)
+                        beforeIdx = (afterIdx == 0) ? ordered.Count - 1 : 0;
+                }
             }
             SnapshotData beforeTime = ordered[beforeIdx];
             SnapshotData afterTime = ordered[afterIdx];
@@ -706,8 +750,8 @@ namespace JavaHeapDumpTool
                         hprofClassLoader.TryGetValue(cs.ClassName, out prevLoader);
                         bool prevApp = ClassClassifier.IsActionableAppLayer(prevLayer);
                         bool curApp = ClassClassifier.IsActionableAppLayer(cs.Layer);
-                        if (prevApp != curApp &&
-                            !string.Equals(prevLoader ?? "", cs.ClassLoaderName ?? "", StringComparison.Ordinal))
+                        if ((prevApp || curApp) &&
+                            !string.Equals(prevLayer ?? "", cs.Layer ?? "", StringComparison.Ordinal))
                         {
                             ambiguousLayerClasses.Add(cs.ClassName);
                         }
@@ -1081,7 +1125,7 @@ namespace JavaHeapDumpTool
                 if (other.HprofDetail == null || !other.HasReliableTimestamp ||
                     !string.Equals(other.Phase, phase, StringComparison.OrdinalIgnoreCase) ||
                     !string.Equals(other.CaptureGroup, at.CaptureGroup, StringComparison.Ordinal)) continue;
-                if (opposite.HasReliableTimestamp && (phase == "After"
+                if (opposite.HasReliableTimestamp && (string.Equals(phase, "After", StringComparison.OrdinalIgnoreCase)
                     ? other.TimestampUtc <= opposite.TimestampUtc : other.TimestampUtc >= opposite.TimestampUtc)) continue;
                 long ticks = Math.Abs((other.TimestampUtc - at.TimestampUtc).Ticks);
                 if (ticks < closestTicks) { closest = other; closestTicks = ticks; }
@@ -1281,10 +1325,11 @@ namespace JavaHeapDumpTool
             // 1. Duplicate WAR ClassLoader Leak (highest priority!)
             if (report.PrimaryHprof != null)
             {
+                HashSet<string> reportedWarModules = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
                 for (int i = 0; i < report.PrimaryHprof.ClassLoaders.Count; i++)
                 {
                     ClassLoaderDiagnostic cld = report.PrimaryHprof.ClassLoaders[i];
-                    if (cld.IsWarDeployment && cld.DuplicateCountForSameModule > 1)
+                    if (cld.IsWarDeployment && cld.DuplicateCountForSameModule > 1 && reportedWarModules.Add(cld.ModuleName ?? ""))
                     {
                         prio++;
                         report.Findings.Add(new ExecutiveFinding
@@ -1297,7 +1342,6 @@ namespace JavaHeapDumpTool
                             RootCausePath = string.IsNullOrEmpty(cld.GcRootPath) ? cld.Warning : cld.GcRootPath,
                             RecommendedAction = "再デプロイ時のThreadLocal/JDBCドライバ/Timer/MBean解除漏れを修正してください。"
                         });
-                        break;
                     }
                 }
 

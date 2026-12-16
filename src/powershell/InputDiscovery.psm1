@@ -9,32 +9,33 @@ Set-StrictMode -Version Latest
 
 function Test-IsHistogramTextFile {
     param([Parameter(Mandatory = $true)][string]$FilePath)
+    $fs = $null
+    $stream = $null
+    $sr = $null
     try {
-        $fs = [System.IO.File]::OpenRead($FilePath)
+        $fs = New-Object System.IO.FileStream($FilePath, [System.IO.FileMode]::Open, [System.IO.FileAccess]::Read, [System.IO.FileShare]::ReadWrite)
         $stream = $fs
         if ($FilePath.EndsWith('.gz', [System.StringComparison]::OrdinalIgnoreCase)) {
             $stream = New-Object System.IO.Compression.GZipStream($fs, [System.IO.Compression.CompressionMode]::Decompress)
         }
         $sr = New-Object System.IO.StreamReader($stream, [System.Text.Encoding]::UTF8, $true)
-        try {
-            $linesChecked = 0
-            while ($linesChecked -lt 80 -and (-not $sr.EndOfStream)) {
-                $line = $sr.ReadLine()
-                $linesChecked++
-                if ($line -match '#instances\s+#bytes\s+class name' -or $line -match '^\s*1:\s+\d+\s+\d+\s+\S+') {
-                    return $true
-                }
+        $linesChecked = 0
+        while ($linesChecked -lt 80 -and (-not $sr.EndOfStream)) {
+            $line = $sr.ReadLine()
+            $linesChecked++
+            if ($line -match '#instances\s+#bytes\s+class name' -or $line -match '^\s*1:\s+\d+\s+\d+\s+\S+') {
+                return $true
             }
-            return $false
         }
-        finally {
-            $sr.Dispose()
-            if ($stream -ne $fs) { $stream.Dispose() }
-            $fs.Dispose()
-        }
+        return $false
     }
     catch {
         return $false
+    }
+    finally {
+        if ($null -ne $sr) { $sr.Dispose() }
+        if ($null -ne $stream -and $stream -ne $fs) { $stream.Dispose() }
+        if ($null -ne $fs) { $fs.Dispose() }
     }
 }
 
@@ -75,15 +76,15 @@ function Resolve-TimestampFromName {
     param([string]$FilePath)
     $name = [System.IO.Path]::GetFileName($FilePath)
     # 20261214_103045 / 2026-12-14_10-30-45 / 20261214T103045
-    if ($name -match '(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[T_\-]?(\d{2})[-_:]?(\d{2})[-_:]?(\d{2})') {
+    foreach ($m in [regex]::Matches($name, '(?:^|[^0-9])(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[T_\-]?(\d{2})[-_:]?(\d{2})[-_:]?(\d{2})(?![0-9])')) {
         try {
-            return (New-Object DateTime([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4], [int]$Matches[5], [int]$Matches[6], [System.DateTimeKind]::Utc))
+            return (New-Object DateTime([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, [int]$m.Groups[4].Value, [int]$m.Groups[5].Value, [int]$m.Groups[6].Value, [System.DateTimeKind]::Utc))
         }
         catch {}
     }
-    if ($name -match '(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[T_\-]?(\d{2})[-_:]?(\d{2})') {
+    foreach ($m in [regex]::Matches($name, '(?:^|[^0-9])(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[T_\-]?(\d{2})[-_:]?(\d{2})(?![0-9])')) {
         try {
-            return (New-Object DateTime([int]$Matches[1], [int]$Matches[2], [int]$Matches[3], [int]$Matches[4], [int]$Matches[5], 0, [System.DateTimeKind]::Utc))
+            return (New-Object DateTime([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, [int]$m.Groups[4].Value, [int]$m.Groups[5].Value, 0, [System.DateTimeKind]::Utc))
         }
         catch {}
     }
@@ -114,11 +115,12 @@ function Get-OptionalJsonValue {
 }
 
 function Test-IsSnapshotCandidateName {
-    # -InputDir 探索で解析候補とするファイル名 (拡張子) か
+    # -InputDir 探索で解析候補とするファイル名 (拡張子) か (Resolve-InputFileType と一致させる)
     param([string]$FileName)
     $low = $FileName.ToLowerInvariant()
     return ($low.EndsWith('.hprof') -or $low.EndsWith('.hprof.gz') -or
-        $low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or $low.EndsWith('.histo'))
+        $low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or
+        $low.EndsWith('.histo') -or $low.EndsWith('.log'))
 }
 
 function ConvertTo-ManifestUtcTimestamp {
@@ -247,15 +249,18 @@ function Get-SnapshotInputs {
         [psobject]$PhaseConfig = $null
     )
 
-    $beforePats = if ($null -ne $PhaseConfig -and $null -ne $PhaseConfig.beforePatterns) { [string[]]$PhaseConfig.beforePatterns } else { @() }
-    $duringPats = if ($null -ne $PhaseConfig -and $null -ne $PhaseConfig.duringPatterns) { [string[]]$PhaseConfig.duringPatterns } else { @() }
-    $afterPats  = if ($null -ne $PhaseConfig -and $null -ne $PhaseConfig.afterPatterns)  { [string[]]$PhaseConfig.afterPatterns }  else { @() }
+    $bpVal = Get-OptionalJsonValue -Object $PhaseConfig -Name 'beforePatterns'
+    $dpVal = Get-OptionalJsonValue -Object $PhaseConfig -Name 'duringPatterns'
+    $apVal = Get-OptionalJsonValue -Object $PhaseConfig -Name 'afterPatterns'
+    $beforePats = if ($null -ne $bpVal) { [string[]]$bpVal } else { @() }
+    $duringPats = if ($null -ne $dpVal) { [string[]]$dpVal } else { @() }
+    $afterPats  = if ($null -ne $apVal) { [string[]]$apVal } else { @() }
 
     $items = New-Object System.Collections.ArrayList
     $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
     $addEntry = {
-        param([string]$Path, [string]$ExplicitPhase, [string]$ExplicitId, [Nullable[DateTime]]$ExplicitTs, [int]$ManualOrder, [string]$CaptureGroup)
+        param([string]$Path, [string]$ExplicitPhase, [string]$ExplicitId, [Nullable[DateTime]]$ExplicitTs, [int]$ManualOrder, [string]$CaptureGroup, [bool]$IsFromManifest = $false)
         if (-not (Test-Path -LiteralPath $Path)) {
             throw "入力ファイルが存在しません: $Path"
         }
@@ -292,6 +297,7 @@ function Get-SnapshotInputs {
             HasManifestTimestamp = ($null -ne $ExplicitTs)
             CaptureGroup = $CaptureGroup
             ManualOrder   = $ManualOrder
+            ManifestOrder = if ($IsFromManifest) { $ManualOrder } else { [int]::MaxValue }
         })
     }
 
@@ -335,7 +341,7 @@ function Get-SnapshotInputs {
             }
             $sid = if ($null -ne $sidRaw) { [string]$sidRaw } else { '' }
             $captureGroup = [string](Get-OptionalJsonValue -Object $entry -Name 'captureGroup')
-            & $addEntry $p $ph $sid $tsObj $order $captureGroup.Trim()
+            & $addEntry $p $ph $sid $tsObj $order $captureGroup.Trim() $true
             $order++
         }
     }
@@ -359,7 +365,7 @@ function Get-SnapshotInputs {
         }
         $gciParams = @{ LiteralPath = $InputDir; File = $true }
         if ($Recurse) { $gciParams['Recurse'] = $true }
-        $candidates = Get-ChildItem @gciParams | Sort-Object Name
+        $candidates = Get-ChildItem @gciParams | Sort-Object FullName
         foreach ($fi in $candidates) {
             if (Test-IsSnapshotCandidateName -FileName $fi.Name) {
                 & $addEntry $fi.FullName '' '' $null 1000
@@ -369,10 +375,11 @@ function Get-SnapshotInputs {
 
     # Sort: Manifest explicit order -> PhaseRank (Before->During->After) -> TimestampUtc -> FileName
     $sorted = @($items | Sort-Object `
-        @{ Expression = { if ($_.ManualOrder -lt 100) { $_.ManualOrder } else { 9999 } } }, `
+        @{ Expression = { $_.ManifestOrder } }, `
         @{ Expression = { $_.PhaseRank } }, `
         @{ Expression = { $_.TimestampUtc } }, `
-        @{ Expression = { $_.FileName } })
+        @{ Expression = { $_.FileName } }, `
+        @{ Expression = { $_.FilePath } })
 
     # 2 snapshots only (試験前・試験後の2ファイル比較): always Before -> After.
     #  - manifest order After -> Before is swapped back by phase label

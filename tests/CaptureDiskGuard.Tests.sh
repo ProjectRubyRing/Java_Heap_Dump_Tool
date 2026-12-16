@@ -17,7 +17,12 @@ esac
 STUB
 cat >"$TMP/bin/df" <<'STUB'
 #!/bin/sh
-printf 'Avail\n%s\n' "$FREE_BYTES"
+case "$FREE_BYTES" in
+    ''|*[!0-9]*) avail="$FREE_BYTES" ;;
+    *) avail=$(( FREE_BYTES / 1024 )) ;;
+esac
+printf 'Filesystem 1024-blocks Used Available Capacity Mounted on\n'
+printf '/dev/root 99999999 0 %s 1%% /\n' "$avail"
 STUB
 chmod +x "$TMP/bin/"*
 export PATH="$TMP/bin:$PATH" DUMP_CALLED="$TMP/dump" GC_CALLED="$TMP/gc"
@@ -26,7 +31,7 @@ run() {
     local expectation="$1" label="$2" rc=0
     shift 2
     rm -f "$DUMP_CALLED" "$GC_CALLED"
-    bash "$ROOT/scripts/ecs/capture_in_container.sh" before hprof "$TMP/$label" "$@" > "$TMP/log" 2>&1 || rc=$?
+    sh "$ROOT/scripts/ecs/capture_in_container.sh" before hprof "$TMP/$label" "$@" > "$TMP/log" 2>&1 || rc=$?
     if [[ "$rc" != "$expectation" ]] ||
        { [[ "$expectation" == 0 ]] && [[ ! -f "$DUMP_CALLED" ]]; } ||
        { [[ "$expectation" != 0 ]] && [[ -e "$DUMP_CALLED" || -e "$GC_CALLED" ]]; }; then

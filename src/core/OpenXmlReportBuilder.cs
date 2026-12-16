@@ -15,6 +15,7 @@ namespace JavaHeapDumpTool
 
         public static void Generate(CombinedAnalysisReport report, string outputPath, string fontName, bool includeCharts)
         {
+            if (report == null) throw new ArgumentNullException("report");
             OpenXmlWorkbookWriter wb = new OpenXmlWorkbookWriter(fontName);
 
             BuildSheet01ExecutiveSummary(wb, report, includeCharts);
@@ -118,9 +119,10 @@ namespace JavaHeapDumpTool
             ws.SetCell(4, 5, "試験後 残存率 (Unreclaimed)", XlsxCellStyle.KpiLabel);
             ws.SetCell(4, 6, "", XlsxCellStyle.KpiLabel);
             ws.MergeCells(4, 5, 4, 6);
-            ws.SetCell(5, 5, r.HasTotalUnreclaimedRatio ? string.Format("{0:0.0}%", r.TotalUnreclaimedRatio * 100.0) : "N/A",
-                (r.HasTotalUnreclaimedRatio && r.TotalUnreclaimedRatio >= 0.70) ? XlsxCellStyle.KpiValueCritical : XlsxCellStyle.KpiValue);
-            ws.SetCell(5, 6, "", XlsxCellStyle.KpiValue);
+            XlsxCellStyle unreclaimedStyle = (r.HasTotalUnreclaimedRatio && r.TotalUnreclaimedRatio >= 0.70)
+                ? XlsxCellStyle.KpiValueCritical : XlsxCellStyle.KpiValue;
+            ws.SetCell(5, 5, r.HasTotalUnreclaimedRatio ? string.Format("{0:0.0}%", r.TotalUnreclaimedRatio * 100.0) : "N/A", unreclaimedStyle);
+            ws.SetCell(5, 6, "", unreclaimedStyle);
             ws.MergeCells(5, 5, 5, 6);
 
             ws.SetCell(4, 7, "WAR/APP領域 純増", XlsxCellStyle.KpiLabel);
@@ -204,10 +206,8 @@ namespace JavaHeapDumpTool
 
             // Section 2: Chart Source Data Table - Heap Trend Across Snapshots
             row++;
-            int trendSectionRow = row;
             WriteSectionBar(ws, row, "2. スナップショット別 ヒープ集計 (種別を個別に参照)", 10);
             row++;
-            int trendHeaderRow = row;
             string[] tHeaders = new string[] { "スナップショット", "フェーズ", "種別", "総ヒープ(MB)", "WAR/APP(MB)", "JBoss EAP(MB)", "3rdParty(MB)", "JDK(MB)", "インスタンス数", "取得日時(UTC)" };
             for (int c = 0; c < tHeaders.Length; c++) ws.SetCell(row, c + 1, tHeaders[c], XlsxCellStyle.TableHeader);
             ws.SetRowHeight(row, 22);
@@ -247,7 +247,8 @@ namespace JavaHeapDumpTool
             {
                 TimeSeriesClassRow s = r.LeakSuspects[i];
                 bool z = (i % 2 == 1);
-                string shortName = s.ClassName.Length > 42 ? ("..." + s.ClassName.Substring(s.ClassName.Length - 39)) : s.ClassName;
+                string cn = s.ClassName ?? "";
+                string shortName = cn.Length > 42 ? ("..." + cn.Substring(cn.Length - 39)) : cn;
                 ws.SetCell(row, 1, shortName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
                 ws.SetCell(row, 2, s.Layer, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
                 ws.SetCell(row, 3, s.LeakScore, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
@@ -270,7 +271,7 @@ namespace JavaHeapDumpTool
             if (includeCharts)
             {
                 int chartRowStart = row + 1;
-                string sheetRef = "'" + ws.Name + "'!";
+                string sheetRef = "'" + ws.Name.Replace("'", "''") + "'!";
 
                 if (r.CanChartShallowTrend && trendDataEnd >= trendDataStart)
                 {
@@ -294,17 +295,28 @@ namespace JavaHeapDumpTool
 
                 if (topEnd >= topStart)
                 {
+                    bool hasTrendChart = r.CanChartShallowTrend && trendDataEnd >= trendDataStart;
                     bool hasRetainedSeries = false;
                     for (int i = 0; i < topCount; i++) hasRetainedSeries |= r.LeakSuspects[i].HasLatestRetained;
                     XlsxChartSpec c2 = new XlsxChartSpec();
-                    c2.Title = hasRetainedSeries ? "リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)" : "リーク容疑クラス TOP10: 純増(MB)";
                     c2.ChartType = "bar";
-                    c2.FromCol = 5; c2.FromRow = chartRowStart;
-                    c2.ToCol = 10; c2.ToRow = chartRowStart + 16;
+                    c2.FromCol = hasTrendChart ? 5 : 0; c2.FromRow = chartRowStart;
+                    c2.ToCol = hasTrendChart ? 10 : 6; c2.ToRow = chartRowStart + 16;
                     c2.CategoryRangeFormula = string.Format("{0}$A${1}:$A${2}", sheetRef, topStart, topEnd);
-                    c2.SeriesNames.Add("純増(MB)");
-                    c2.SeriesValueFormulas.Add(string.Format("{0}$E${1}:$E${2}", sheetRef, topStart, topEnd));
-                    c2.SeriesColorsHex.Add("C00000");
+                    if (r.HasComparableShallow)
+                    {
+                        c2.Title = hasRetainedSeries ? "リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)" : "リーク容疑クラス TOP10: 純増(MB)";
+                        c2.SeriesNames.Add("純増(MB)");
+                        c2.SeriesValueFormulas.Add(string.Format("{0}$E${1}:$E${2}", sheetRef, topStart, topEnd));
+                        c2.SeriesColorsHex.Add("C00000");
+                    }
+                    else
+                    {
+                        c2.Title = hasRetainedSeries ? "リーク容疑クラス TOP10: 使用量(MB) vs Retained(MB)" : "リーク容疑クラス TOP10: 使用量(MB)";
+                        c2.SeriesNames.Add("After(MB)");
+                        c2.SeriesValueFormulas.Add(string.Format("{0}$I${1}:$I${2}", sheetRef, topStart, topEnd));
+                        c2.SeriesColorsHex.Add("C00000");
+                    }
                     if (hasRetainedSeries)
                     {
                         c2.SeriesNames.Add("Retained(MB)");
@@ -530,7 +542,10 @@ namespace JavaHeapDumpTool
                     ws.SetCell(row, 10, d.DominatedChildCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                     ws.SetCell(row, 11, d.TopDominatedSummary, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
                     ws.SetCell(row, 12, d.GcRootType, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
-                    ws.SetCell(row, 13, d.ShortestPathToGcRoot + "\n[" + d.DiagnosisHint + "]", z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    string gcCol = string.IsNullOrEmpty(d.DiagnosisHint)
+                        ? (d.ShortestPathToGcRoot ?? "")
+                        : ((d.ShortestPathToGcRoot ?? "") + "\n[" + d.DiagnosisHint + "]");
+                    ws.SetCell(row, 13, gcCol, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
                     ws.SetRowHeight(row, 42);
                     row++;
                 }
