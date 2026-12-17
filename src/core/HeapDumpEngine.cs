@@ -1079,6 +1079,15 @@ namespace JavaHeapDumpTool
         public int FieldOffFirst; // LinkedList.first
         public int FieldOffHead; // ArrayDeque.head
         public int FieldOffTail; // ArrayDeque.tail
+
+        // Precomputed Pass 2A/2B hot-path caches (eliminates per-instance superclass walks & linear field scans)
+        public byte SpecialKind;      // 0=None, 1=String, 2=ModuleCl, 3=Module, 4=ModuleId, 5=Thread, 6=ThreadLocalMap, 7=ThreadLocalEntry, 8=DirectByteBuffer, 9=HttpSession, 10=HashMapNode, 11=ChmNode, 12=Collection
+        public byte ArraySpecialKind; // 0=None, 1=ThreadLocalMap$Entry[], 2=Object[]/MapNode[]
+        public int ClassNodeIdx;      // Graph node index of this class object (cached in Pass 2A for Pass 2B)
+        public int SpOff1 = -1;       // Primary special field offset
+        public int SpOff2 = -1;       // Secondary special field offset
+        public int SpOff3 = -1;       // Tertiary special field offset
+        public bool SpFlag;           // DirectByteBuffer: true when capacity is long (8 bytes) instead of int (4 bytes)
     }
 
     internal struct GcRootRecord
@@ -1191,6 +1200,26 @@ namespace JavaHeapDumpTool
         private const byte NODE_KIND_INSTANCE = 2;
         private const byte NODE_KIND_OBJ_ARRAY = 3;
         private const byte NODE_KIND_PRIM_ARRAY = 4;
+
+        // Precomputed ClassMeta.SpecialKind values
+        private const byte SPECIAL_NONE = 0;
+        private const byte SPECIAL_STRING = 1;
+        private const byte SPECIAL_MODULE_CL = 2;
+        private const byte SPECIAL_MODULE = 3;
+        private const byte SPECIAL_MODULE_ID = 4;
+        private const byte SPECIAL_THREAD = 5;
+        private const byte SPECIAL_THREAD_LOCAL_MAP = 6;
+        private const byte SPECIAL_THREAD_LOCAL_ENTRY = 7;
+        private const byte SPECIAL_DIRECT_BYTE_BUFFER = 8;
+        private const byte SPECIAL_HTTP_SESSION = 9;
+        private const byte SPECIAL_HASH_MAP_NODE = 10;
+        private const byte SPECIAL_CHM_NODE = 11;
+        private const byte SPECIAL_COLLECTION = 12;
+
+        // Precomputed ClassMeta.ArraySpecialKind values
+        private const byte ARR_SPECIAL_NONE = 0;
+        private const byte ARR_SPECIAL_TL_ENTRY = 1;
+        private const byte ARR_SPECIAL_MAP_OR_OBJ = 2;
 
         private readonly AnalysisOptions _opts;
 
@@ -1754,6 +1783,89 @@ namespace JavaHeapDumpTool
             int idxHashMapNode = FindClassIdx(classList, "java.util.HashMap$Node");
             int idxChmNode = FindClassIdx(classList, "java.util.concurrent.ConcurrentHashMap$Node");
 
+            // Precompute per-class special flags & field offsets once (O(classes) instead of O(objects))
+            for (int ci = 0; ci < classList.Count; ci++)
+            {
+                ClassMeta cm = classList[ci];
+                string fn = cm.FormattedName;
+                if (fn == "java.lang.ThreadLocal$ThreadLocalMap$Entry[]")
+                    cm.ArraySpecialKind = ARR_SPECIAL_TL_ENTRY;
+                else if (fn == "java.lang.Object[]" ||
+                         fn == "java.util.HashMap$Node[]" ||
+                         fn == "java.util.concurrent.ConcurrentHashMap$Node[]" ||
+                         fn == "java.util.Hashtable$Entry[]")
+                    cm.ArraySpecialKind = ARR_SPECIAL_MAP_OR_OBJ;
+
+                if (ci == idxString)
+                {
+                    cm.SpecialKind = SPECIAL_STRING;
+                    cm.SpOff1 = FindFieldOffset(cm, "value", TYPE_OBJECT);
+                    cm.SpOff2 = FindFieldOffset(cm, "coder", TYPE_BYTE);
+                }
+                else if (ci == idxModuleCl || IsSubclassOf(cm, idxModuleCl, classById))
+                {
+                    cm.SpecialKind = SPECIAL_MODULE_CL;
+                    cm.SpOff1 = FindFieldOffset(cm, "module", TYPE_OBJECT);
+                }
+                else if (ci == idxModule)
+                {
+                    cm.SpecialKind = SPECIAL_MODULE;
+                    cm.SpOff1 = FindFieldOffset(cm, "name", TYPE_OBJECT);
+                    cm.SpOff2 = FindFieldOffset(cm, "identifier", TYPE_OBJECT);
+                }
+                else if (ci == idxModuleId)
+                {
+                    cm.SpecialKind = SPECIAL_MODULE_ID;
+                    cm.SpOff1 = FindFieldOffset(cm, "name", TYPE_OBJECT);
+                }
+                else if (ci == idxThread || IsSubclassOf(cm, idxThread, classById))
+                {
+                    cm.SpecialKind = SPECIAL_THREAD;
+                    cm.SpOff1 = FindFieldOffset(cm, "name", TYPE_OBJECT);
+                    cm.SpOff2 = FindFieldOffset(cm, "threadLocals", TYPE_OBJECT);
+                    cm.SpOff3 = FindFieldOffset(cm, "contextClassLoader", TYPE_OBJECT);
+                }
+                else if (ci == idxThreadLocalMap)
+                {
+                    cm.SpecialKind = SPECIAL_THREAD_LOCAL_MAP;
+                    cm.SpOff1 = FindFieldOffset(cm, "table", TYPE_OBJECT);
+                }
+                else if (ci == idxThreadLocalEntry)
+                {
+                    cm.SpecialKind = SPECIAL_THREAD_LOCAL_ENTRY;
+                    cm.SpOff1 = FindFieldOffset(cm, "referent", TYPE_OBJECT);
+                    cm.SpOff2 = FindFieldOffset(cm, "value", TYPE_OBJECT);
+                }
+                else if (ci == idxDirectByteBuffer)
+                {
+                    cm.SpecialKind = SPECIAL_DIRECT_BYTE_BUFFER;
+                    cm.SpOff1 = FindFieldOffset(cm, "att", TYPE_OBJECT);
+                    int offCap = FindFieldOffset(cm, "capacity", TYPE_INT);
+                    if (offCap >= 0) { cm.SpOff2 = offCap; cm.SpFlag = false; }
+                    else { cm.SpOff2 = FindFieldOffset(cm, "capacity", TYPE_LONG); cm.SpFlag = true; }
+                }
+                else if (IsHttpSessionClass(cm, idxUndertowSession))
+                {
+                    cm.SpecialKind = SPECIAL_HTTP_SESSION;
+                }
+                else if (ci == idxHashMapNode)
+                {
+                    cm.SpecialKind = SPECIAL_HASH_MAP_NODE;
+                    cm.SpOff1 = FindFieldOffset(cm, "key", TYPE_OBJECT);
+                    cm.SpOff2 = FindFieldOffset(cm, "value", TYPE_OBJECT);
+                }
+                else if (ci == idxChmNode)
+                {
+                    cm.SpecialKind = SPECIAL_CHM_NODE;
+                    cm.SpOff1 = FindFieldOffset(cm, "key", TYPE_OBJECT);
+                    cm.SpOff2 = FindFieldOffset(cm, "val", TYPE_OBJECT);
+                }
+                else if (cm.IsCollectionClass)
+                {
+                    cm.SpecialKind = SPECIAL_COLLECTION;
+                }
+            }
+
             // =================================================================
             // PASS 2: Build Compact Graph Nodes & Special Metadata Extraction
             // =================================================================
@@ -1858,6 +1970,7 @@ namespace JavaHeapDumpTool
                                         nodeShallow[ni] = Align8Int(16L + (long)cm.StaticRefFields.Length * 8L);
                                         nodeKind[ni] = NODE_KIND_CLASS;
                                         idMap.Insert(clsId, ni);
+                                        cm.ClassNodeIdx = ni;
                                     }
                                 }
                                 break;
@@ -1883,44 +1996,46 @@ namespace JavaHeapDumpTool
                                         idMap.Insert(objId, ni);
                                     }
 
-                                    // Inspect special classes directly in Pass 2A
-                                    bool needPayload = false;
-                                    if (cm != null)
+                                    // Inspect special classes directly in Pass 2A using O(1) precomputed flags
+                                    byte spKind = cm != null ? cm.SpecialKind : SPECIAL_NONE;
+                                    if (spKind == SPECIAL_HTTP_SESSION)
                                     {
-                                        int ci = cm.Index;
-                                        if (ci == idxString || ci == idxThread || ci == idxModuleCl || ci == idxModule ||
-                                            ci == idxModuleId || ci == idxThreadLocalMap || ci == idxThreadLocalEntry ||
-                                            ci == idxDirectByteBuffer || IsHttpSessionClass(cm, idxUndertowSession) ||
-                                            cm.IsCollectionClass ||
-                                            (ci == idxHashMapNode && sampledMapNodes.Count < 60000) ||
-                                            (ci == idxChmNode && sampledMapNodes.Count < 60000) ||
-                                            threadsByObjId.ContainsKey(objId) ||
-                                            IsSubclassOf(cm, idxThread, classById) ||
-                                            IsSubclassOf(cm, idxModuleCl, classById))
-                                        {
-                                            needPayload = true;
-                                        }
-                                    }
-
-                                    if (needPayload && numBytes > 0)
-                                    {
-                                        if (scratchBuf.Length < numBytes) scratchBuf = new byte[Math.Max(numBytes, scratchBuf.Length * 2)];
-                                        reader.ReadBytesInto(scratchBuf, numBytes);
-
-                                        InspectSpecialInstance(
-                                            objId, ni, cm, scratchBuf, numBytes, idSize,
-                                            classById, idxString, idxThread, idxModuleCl, idxModule, idxModuleId,
-                                            idxThreadLocalMap, idxThreadLocalEntry, idxDirectByteBuffer, idxUndertowSession,
-                                            idxHashMapNode, idxChmNode,
-                                            threadsByObjId, moduleClToModuleId, moduleObjs, moduleIdentToNameStrId,
-                                            stringToArray, threadLocalMapToTableId, tlEntryKeyVal,
-                                            collectionCandidates, sampledMapNodes,
-                                            ref directBufferTotalCap, ref httpSessionCount, httpSessionIds,
-                                            ref nameResolutionCacheCapped);
+                                        httpSessionCount++;
+                                        if (httpSessionIds.Count < 100000) httpSessionIds.Add(objId);
+                                        reader.Skip(numBytes);
                                     }
                                     else
                                     {
-                                        reader.Skip(numBytes);
+                                        bool needPayload = false;
+                                        if (spKind != SPECIAL_NONE)
+                                        {
+                                            if (spKind == SPECIAL_HASH_MAP_NODE || spKind == SPECIAL_CHM_NODE)
+                                                needPayload = (sampledMapNodes.Count < 60000);
+                                            else
+                                                needPayload = true;
+                                        }
+                                        else if (cm != null && threadsByObjId.Count > 0 && threadsByObjId.ContainsKey(objId))
+                                        {
+                                            needPayload = true;
+                                        }
+
+                                        if (needPayload && numBytes > 0)
+                                        {
+                                            if (scratchBuf.Length < numBytes) scratchBuf = new byte[Math.Max(numBytes, scratchBuf.Length * 2)];
+                                            reader.ReadBytesInto(scratchBuf, numBytes);
+
+                                            InspectSpecialInstance(
+                                                objId, ni, cm, spKind, scratchBuf, numBytes, idSize,
+                                                threadsByObjId, moduleClToModuleId, moduleObjs, moduleIdentToNameStrId,
+                                                stringToArray, threadLocalMapToTableId, tlEntryKeyVal,
+                                                collectionCandidates, sampledMapNodes,
+                                                ref directBufferTotalCap,
+                                                ref nameResolutionCacheCapped);
+                                        }
+                                        else
+                                        {
+                                            reader.Skip(numBytes);
+                                        }
                                     }
                                 }
                                 break;
@@ -1944,12 +2059,9 @@ namespace JavaHeapDumpTool
                                         idMap.Insert(arrId, ni);
                                     }
 
-                                    bool isTlEntryArray = (cm != null && cm.FormattedName == "java.lang.ThreadLocal$ThreadLocalMap$Entry[]");
-                                    bool isMapOrObjArray = (numElems >= 64 && cm != null &&
-                                        (cm.FormattedName == "java.lang.Object[]" ||
-                                         cm.FormattedName == "java.util.HashMap$Node[]" ||
-                                         cm.FormattedName == "java.util.concurrent.ConcurrentHashMap$Node[]" ||
-                                         cm.FormattedName == "java.util.Hashtable$Entry[]"));
+                                    byte arrSp = cm != null ? cm.ArraySpecialKind : ARR_SPECIAL_NONE;
+                                    bool isTlEntryArray = (arrSp == ARR_SPECIAL_TL_ENTRY);
+                                    bool isMapOrObjArray = (numElems >= 64 && arrSp == ARR_SPECIAL_MAP_OR_OBJ);
 
                                     if (isTlEntryArray)
                                     {
@@ -2322,7 +2434,7 @@ namespace JavaHeapDumpTool
                                             int srcNode = idMap.Lookup(objId);
                                             if (srcNode > 0 && cm.ClassLoaderId != 0)
                                             {
-                                                int clsNode = idMap.Lookup(clsId);
+                                                int clsNode = cm.ClassNodeIdx;
                                                 if (clsNode > 0 && clsNode != srcNode)
                                                 {
                                                     edgeSrc.Add(srcNode);
@@ -2381,7 +2493,7 @@ namespace JavaHeapDumpTool
                                         ClassMeta arrCm;
                                         if (srcNode > 0 && classById.TryGetValue(arrClsId, out arrCm) && arrCm.ClassLoaderId != 0)
                                         {
-                                            int arrClsNode = idMap.Lookup(arrClsId);
+                                            int arrClsNode = arrCm.ClassNodeIdx;
                                             if (arrClsNode > 0 && arrClsNode != srcNode)
                                             {
                                                 edgeSrc.Add(srcNode);
@@ -2392,21 +2504,30 @@ namespace JavaHeapDumpTool
                                         }
                                         if (srcNode > 0 && numElems > 0)
                                         {
-                                            for (int i = 0; i < numElems; i++)
+                                            int chunkMaxElems = scratchBuf.Length / idSize;
+                                            int elemIdx = 0;
+                                            while (elemIdx < numElems)
                                             {
-                                                long refId = reader.ReadId();
-                                                if (refId == 0) continue;
-                                                int dstNode = idMap.Lookup(refId);
-                                                if (dstNode > 0 && dstNode != srcNode)
+                                                int batch = numElems - elemIdx;
+                                                if (batch > chunkMaxElems) batch = chunkMaxElems;
+                                                int byteLen = batch * idSize;
+                                                reader.ReadBytesInto(scratchBuf, byteLen);
+                                                for (int b = 0, off = 0; b < batch; b++, off += idSize, elemIdx++)
                                                 {
-                                                    edgeSrc.Add(srcNode);
-                                                    edgeDst.Add(dstNode);
-                                                    edgeFld.Add((ushort)(i < 65000 ? i : FIELD_IDX_ARRAY_ELEMENT_OVERFLOW));
-                                                    outDeg[srcNode]++;
-                                                }
-                                                else if (dstNode < 0)
-                                                {
-                                                    NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
+                                                    long refId = ReadIdFromBuffer(scratchBuf, off, idSize);
+                                                    if (refId == 0) continue;
+                                                    int dstNode = idMap.Lookup(refId);
+                                                    if (dstNode > 0 && dstNode != srcNode)
+                                                    {
+                                                        edgeSrc.Add(srcNode);
+                                                        edgeDst.Add(dstNode);
+                                                        edgeFld.Add((ushort)(elemIdx < 65000 ? elemIdx : FIELD_IDX_ARRAY_ELEMENT_OVERFLOW));
+                                                        outDeg[srcNode]++;
+                                                    }
+                                                    else if (dstNode < 0)
+                                                    {
+                                                        NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
+                                                    }
                                                 }
                                             }
                                         }
@@ -2563,10 +2684,23 @@ namespace JavaHeapDumpTool
                 // not inflate retained percentages by dividing by an incomplete denominator.
                 long retainedHeapReference = includePrimArraysInGraph && reachBytes > 0 ? reachBytes : totalShallow;
 
+                // Build dominator-tree child linked lists ONCE and share across exact retained-size DFS & Top Dominator suspects
+                PagedIntArray domHead = new PagedIntArray(nodeCount + 1);
+                PagedIntArray domNext = new PagedIntArray(nodeCount + 1);
+                for (int v = 1; v <= nodeCount; v++)
+                {
+                    int p = idom[v];
+                    if (p >= 0)
+                    {
+                        domNext[v] = domHead[p];
+                        domHead[p] = v;
+                    }
+                }
+
                 // Compute class, class-loader, layer, and package retained sizes over the selected graph.
                 Dictionary<long, long> clRetainedMap;
                 ComputeExactClassAndLoaderRetainedSizes(
-                    nodeCount, idom, retainedBytes, nodeClassIdx, classList,
+                    domHead, domNext, retainedBytes, nodeClassIdx, classList,
                     out clRetainedMap,
                     out layerRetainedMap,
                     out pkgRetainedMap);
@@ -2575,9 +2709,11 @@ namespace JavaHeapDumpTool
                 // Extract Top Dominator Suspects + Accumulation Points + GC Root Paths
                 // =============================================================
                 BuildTopDominatorSuspects(
-                    result, nodeCount, idom, retainedBytes, nodeObjIds, nodeClassIdx, nodeShallow,
+                    result, nodeCount, idom, domHead, domNext, retainedBytes, nodeObjIds, nodeClassIdx, nodeShallow,
                     outOffsets, outTargets, outFieldIdx, predOffsets, predSources,
                     classList, nodeToRoot, threadsBySerial, retainedHeapReference);
+                domHead = null;
+                domNext = null;
 
                 // Build ClassLoader Diagnostics (WAR attribution + Duplicate ClassLoader Leak detection)
                 BuildClassLoaderDiagnostics(
@@ -2981,11 +3117,7 @@ namespace JavaHeapDumpTool
         }
 
         private static void InspectSpecialInstance(
-            long objId, int nodeIdx, ClassMeta cm, byte[] buf, int numBytes, int idSize,
-            Dictionary<long, ClassMeta> classById,
-            int idxString, int idxThread, int idxModuleCl, int idxModule, int idxModuleId,
-            int idxThreadLocalMap, int idxThreadLocalEntry, int idxDirectByteBuffer, int idxUndertowSession,
-            int idxHashMapNode, int idxChmNode,
+            long objId, int nodeIdx, ClassMeta cm, byte spKind, byte[] buf, int numBytes, int idSize,
             Dictionary<long, ThreadRecord> threadsByObjId,
             Dictionary<long, long> moduleClToModuleId,
             Dictionary<long, ModuleObjInfo> moduleObjs,
@@ -2996,13 +3128,11 @@ namespace JavaHeapDumpTool
             List<CollectionCandidate> collectionCandidates,
             Dictionary<long, KeyValuePair<long, long>> sampledMapNodes,
             ref long directBufferTotalCap,
-            ref int httpSessionCount,
-            List<long> httpSessionIds,
             ref bool nameResolutionCacheCapped)
         {
             int ci = cm.Index;
 
-            if (ci == idxString)
+            if (spKind == SPECIAL_STRING)
             {
                 if (stringToArray.Count >= 300000)
                 {
@@ -3010,8 +3140,8 @@ namespace JavaHeapDumpTool
                 }
                 else
                 {
-                    int offVal = FindFieldOffset(cm, "value", TYPE_OBJECT);
-                    int offCoder = FindFieldOffset(cm, "coder", TYPE_BYTE);
+                    int offVal = cm.SpOff1;
+                    int offCoder = cm.SpOff2;
                     if (offVal >= 0 && offVal + idSize <= numBytes)
                     {
                         long arrId = ReadIdFromBuffer(buf, offVal, idSize);
@@ -3023,9 +3153,9 @@ namespace JavaHeapDumpTool
                 return;
             }
 
-            if (ci == idxModuleCl || IsSubclassOf(cm, idxModuleCl, classById))
+            if (spKind == SPECIAL_MODULE_CL)
             {
-                int offMod = FindFieldOffset(cm, "module", TYPE_OBJECT);
+                int offMod = cm.SpOff1;
                 if (offMod >= 0 && offMod + idSize <= numBytes)
                 {
                     long modId = ReadIdFromBuffer(buf, offMod, idSize);
@@ -3034,28 +3164,28 @@ namespace JavaHeapDumpTool
                 return;
             }
 
-            if (ci == idxModule)
+            if (spKind == SPECIAL_MODULE)
             {
                 ModuleObjInfo mi = new ModuleObjInfo { ModuleObjId = objId };
-                int offName = FindFieldOffset(cm, "name", TYPE_OBJECT);
+                int offName = cm.SpOff1;
                 if (offName >= 0 && offName + idSize <= numBytes)
                     mi.NameStrId = ReadIdFromBuffer(buf, offName, idSize);
-                int offIdent = FindFieldOffset(cm, "identifier", TYPE_OBJECT);
+                int offIdent = cm.SpOff2;
                 if (offIdent >= 0 && offIdent + idSize <= numBytes)
                     mi.IdentifierObjId = ReadIdFromBuffer(buf, offIdent, idSize);
                 moduleObjs[objId] = mi;
                 return;
             }
 
-            if (ci == idxModuleId)
+            if (spKind == SPECIAL_MODULE_ID)
             {
-                int offName = FindFieldOffset(cm, "name", TYPE_OBJECT);
+                int offName = cm.SpOff1;
                 if (offName >= 0 && offName + idSize <= numBytes)
                     moduleIdentToNameStrId[objId] = ReadIdFromBuffer(buf, offName, idSize);
                 return;
             }
 
-            if (ci == idxThread || threadsByObjId.ContainsKey(objId) || IsSubclassOf(cm, idxThread, classById))
+            if (spKind == SPECIAL_THREAD || spKind == SPECIAL_NONE)
             {
                 ThreadRecord tr;
                 if (!threadsByObjId.TryGetValue(objId, out tr))
@@ -3063,72 +3193,67 @@ namespace JavaHeapDumpTool
                     tr = new ThreadRecord { ThreadObjId = objId };
                     threadsByObjId[objId] = tr;
                 }
-                int offName = FindFieldOffset(cm, "name", TYPE_OBJECT);
+                int offName = spKind == SPECIAL_THREAD ? cm.SpOff1 : FindFieldOffset(cm, "name", TYPE_OBJECT);
                 if (offName >= 0 && offName + idSize <= numBytes)
                     tr.NameStrId = ReadIdFromBuffer(buf, offName, idSize);
-                int offTl = FindFieldOffset(cm, "threadLocals", TYPE_OBJECT);
+                int offTl = spKind == SPECIAL_THREAD ? cm.SpOff2 : FindFieldOffset(cm, "threadLocals", TYPE_OBJECT);
                 if (offTl >= 0 && offTl + idSize <= numBytes)
                     tr.ThreadLocalsId = ReadIdFromBuffer(buf, offTl, idSize);
-                int offCcl = FindFieldOffset(cm, "contextClassLoader", TYPE_OBJECT);
+                int offCcl = spKind == SPECIAL_THREAD ? cm.SpOff3 : FindFieldOffset(cm, "contextClassLoader", TYPE_OBJECT);
                 if (offCcl >= 0 && offCcl + idSize <= numBytes)
                     tr.ContextClassLoaderId = ReadIdFromBuffer(buf, offCcl, idSize);
                 return;
             }
 
-            if (ci == idxThreadLocalMap)
+            if (spKind == SPECIAL_THREAD_LOCAL_MAP)
             {
-                int offTbl = FindFieldOffset(cm, "table", TYPE_OBJECT);
+                int offTbl = cm.SpOff1;
                 if (offTbl >= 0 && offTbl + idSize <= numBytes)
                     threadLocalMapToTableId[objId] = ReadIdFromBuffer(buf, offTbl, idSize);
                 return;
             }
 
-            if (ci == idxThreadLocalEntry)
+            if (spKind == SPECIAL_THREAD_LOCAL_ENTRY)
             {
-                int offRef = FindFieldOffset(cm, "referent", TYPE_OBJECT);
-                int offVal = FindFieldOffset(cm, "value", TYPE_OBJECT);
+                int offRef = cm.SpOff1;
+                int offVal = cm.SpOff2;
                 long k = (offRef >= 0 && offRef + idSize <= numBytes) ? ReadIdFromBuffer(buf, offRef, idSize) : 0;
                 long v = (offVal >= 0 && offVal + idSize <= numBytes) ? ReadIdFromBuffer(buf, offVal, idSize) : 0;
                 if (v != 0) tlEntryKeyVal[objId] = new KeyValuePair<long, long>(k, v);
                 return;
             }
 
-            if (ci == idxDirectByteBuffer)
+            if (spKind == SPECIAL_DIRECT_BYTE_BUFFER)
             {
                 // Skip sliced/duplicate views (att != null) so native memory is not double-counted
-                int offAtt = FindFieldOffset(cm, "att", TYPE_OBJECT);
+                int offAtt = cm.SpOff1;
                 if (offAtt >= 0 && offAtt + idSize <= numBytes && ReadIdFromBuffer(buf, offAtt, idSize) != 0)
                     return;
 
-                int offCap = FindFieldOffset(cm, "capacity", TYPE_INT);
-                if (offCap >= 0 && offCap + 4 <= numBytes)
+                int offCap = cm.SpOff2;
+                if (!cm.SpFlag)
                 {
-                    int cap = ReadInt32FromBuffer(buf, offCap);
-                    if (cap > 0) directBufferTotalCap += cap;
+                    if (offCap >= 0 && offCap + 4 <= numBytes)
+                    {
+                        int cap = ReadInt32FromBuffer(buf, offCap);
+                        if (cap > 0) directBufferTotalCap += cap;
+                    }
                 }
                 else
                 {
-                    int offCapL = FindFieldOffset(cm, "capacity", TYPE_LONG);
-                    if (offCapL >= 0 && offCapL + 8 <= numBytes)
+                    if (offCap >= 0 && offCap + 8 <= numBytes)
                     {
-                        long cap = ReadInt64FromBuffer(buf, offCapL);
+                        long cap = ReadInt64FromBuffer(buf, offCap);
                         if (cap > 0) directBufferTotalCap += cap;
                     }
                 }
                 return;
             }
 
-            if (IsHttpSessionClass(cm, idxUndertowSession))
+            if (spKind == SPECIAL_HASH_MAP_NODE || spKind == SPECIAL_CHM_NODE)
             {
-                httpSessionCount++;
-                if (httpSessionIds.Count < 100000) httpSessionIds.Add(objId);
-                return;
-            }
-
-            if (ci == idxHashMapNode || ci == idxChmNode)
-            {
-                int offK = FindFieldOffset(cm, "key", TYPE_OBJECT);
-                int offV = FindFieldOffset(cm, ci == idxChmNode ? "val" : "value", TYPE_OBJECT);
+                int offK = cm.SpOff1;
+                int offV = cm.SpOff2;
                 if (offK >= 0 && offK + idSize <= numBytes && offV >= 0 && offV + idSize <= numBytes)
                 {
                     long k = ReadIdFromBuffer(buf, offK, idSize);
@@ -3138,7 +3263,7 @@ namespace JavaHeapDumpTool
                 return;
             }
 
-            if (cm.IsCollectionClass)
+            if (spKind == SPECIAL_COLLECTION)
             {
                 int elemCount = -1;
                 long backingId = 0;
@@ -3498,8 +3623,8 @@ namespace JavaHeapDumpTool
         }
 
         private static void ComputeExactClassAndLoaderRetainedSizes(
-            int nodeCount,
-            PagedIntArray idom,
+            PagedIntArray domHead,
+            PagedIntArray domNext,
             PagedLongArray retainedBytes,
             PagedIntArray nodeClassIdx,
             List<ClassMeta> classList,
@@ -3510,19 +3635,6 @@ namespace JavaHeapDumpTool
             clRetainedMap = new Dictionary<long, long>(256);
             layerRetainedMap = new Dictionary<string, long>(32);
             pkgRetainedMap = new Dictionary<string, long>(256);
-
-            // Build dominator-tree child linked lists: domHead[parent] -> first child, domNext[child] -> sibling
-            PagedIntArray domHead = new PagedIntArray(nodeCount + 1);
-            PagedIntArray domNext = new PagedIntArray(nodeCount + 1);
-            for (int v = 1; v <= nodeCount; v++)
-            {
-                int p = idom[v];
-                if (p >= 0)
-                {
-                    domNext[v] = domHead[p];
-                    domHead[p] = v;
-                }
-            }
 
             // Map unique classLoaderIds, layers, and packages to dense indices for O(1) ancestor tracking
             Dictionary<long, int> clToDense = new Dictionary<long, int>(256);
@@ -3719,6 +3831,8 @@ namespace JavaHeapDumpTool
             HprofAnalysisResult result,
             int nodeCount,
             PagedIntArray idom,
+            PagedIntArray domHead,
+            PagedIntArray domNext,
             PagedLongArray retainedBytes,
             PagedLongArray nodeObjIds,
             PagedIntArray nodeClassIdx,
@@ -3733,18 +3847,6 @@ namespace JavaHeapDumpTool
             Dictionary<uint, ThreadRecord> threadsBySerial,
             long heapDenominator)
         {
-            // Build dominator children index for walking accumulation points
-            PagedIntArray domHead = new PagedIntArray(nodeCount + 1);
-            PagedIntArray domNext = new PagedIntArray(nodeCount + 1);
-            for (int v = 1; v <= nodeCount; v++)
-            {
-                int p = idom[v];
-                if (p >= 0)
-                {
-                    domNext[v] = domHead[p];
-                    domHead[p] = v;
-                }
-            }
 
             // Collect top retained nodes (both top-level dominated by SUPER_ROOT and significant sub-dominators)
             int limit = Math.Max(20, _opts.TopDominators);

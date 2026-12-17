@@ -92,7 +92,7 @@ namespace JavaHeapDumpTool
         // =====================================================================
         private static void BuildSheet01ExecutiveSummary(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r, bool includeCharts)
         {
-            XlsxSheet ws = wb.AddSheet("01_エグゼクティブサマリー", "1F4E79");
+            XlsxSheet ws = wb.AddSheet("01_エグゼクティブサマリー", "1A1A1A");
             WriteBanner(ws,
                 "Java ヒープダンプ / メモリリーク分析レポート (エグゼクティブサマリー)",
                 string.Format("対象環境: {0} | 出力日時: {1:yyyy-MM-dd HH:mm:ss} | 検出WAR: {2}",
@@ -283,13 +283,13 @@ namespace JavaHeapDumpTool
                     c1.CategoryRangeFormula = string.Format("{0}$A${1}:$A${2}", sheetRef, trendDataStart, trendDataEnd);
                     c1.SeriesNames.Add("総ヒープ(MB)");
                     c1.SeriesValueFormulas.Add(string.Format("{0}$D${1}:$D${2}", sheetRef, trendDataStart, trendDataEnd));
-                    c1.SeriesColorsHex.Add("1F4E79");
+                    c1.SeriesColorsHex.Add("1F1F1F");
                     c1.SeriesNames.Add("WAR/APP(MB)");
                     c1.SeriesValueFormulas.Add(string.Format("{0}$E${1}:$E${2}", sheetRef, trendDataStart, trendDataEnd));
-                    c1.SeriesColorsHex.Add("C00000");
+                    c1.SeriesColorsHex.Add("666666");
                     c1.SeriesNames.Add("JDK(MB)");
                     c1.SeriesValueFormulas.Add(string.Format("{0}$H${1}:$H${2}", sheetRef, trendDataStart, trendDataEnd));
-                    c1.SeriesColorsHex.Add("70AD47");
+                    c1.SeriesColorsHex.Add("A3A3A3");
                     ws.Charts.Add(c1);
                 }
 
@@ -308,20 +308,20 @@ namespace JavaHeapDumpTool
                         c2.Title = hasRetainedSeries ? "リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)" : "リーク容疑クラス TOP10: 純増(MB)";
                         c2.SeriesNames.Add("純増(MB)");
                         c2.SeriesValueFormulas.Add(string.Format("{0}$E${1}:$E${2}", sheetRef, topStart, topEnd));
-                        c2.SeriesColorsHex.Add("C00000");
+                        c2.SeriesColorsHex.Add("262626");
                     }
                     else
                     {
                         c2.Title = hasRetainedSeries ? "リーク容疑クラス TOP10: 使用量(MB) vs Retained(MB)" : "リーク容疑クラス TOP10: 使用量(MB)";
                         c2.SeriesNames.Add("After(MB)");
                         c2.SeriesValueFormulas.Add(string.Format("{0}$I${1}:$I${2}", sheetRef, topStart, topEnd));
-                        c2.SeriesColorsHex.Add("C00000");
+                        c2.SeriesColorsHex.Add("262626");
                     }
                     if (hasRetainedSeries)
                     {
                         c2.SeriesNames.Add("Retained(MB)");
                         c2.SeriesValueFormulas.Add(string.Format("{0}$F${1}:$F${2}", sheetRef, topStart, topEnd));
-                        c2.SeriesColorsHex.Add("2E75B6");
+                        c2.SeriesColorsHex.Add("737373");
                     }
                     ws.Charts.Add(c2);
                 }
@@ -336,7 +336,7 @@ namespace JavaHeapDumpTool
         // =====================================================================
         private static void BuildSheet02LeakSuspects(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
         {
-            XlsxSheet ws = wb.AddSheet("02_リーク容疑ランキング", "C00000");
+            XlsxSheet ws = wb.AddSheet("02_リーク容疑ランキング", "2E2E2E");
             WriteBanner(ws,
                 "リーク容疑クラス ランキング (時系列推移 × HPROF Retained Size × GC Root経路)",
                 "WAR/APPクラスと増加・滞留の大きいクラスをリークスコア(0-100)順にランク付けし、保持元(Holder)とGC Root経路を特定します。",
@@ -413,7 +413,7 @@ namespace JavaHeapDumpTool
         // =====================================================================
         private static void BuildSheet03TimeSeriesHistogram(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
         {
-            XlsxSheet ws = wb.AddSheet("03_ヒストグラム時系列推移", "2E75B6");
+            XlsxSheet ws = wb.AddSheet("03_ヒストグラム時系列推移", "424242");
             int snapCount = r.Snapshots.Count;
             int totalCols = 6 + snapCount * 2 + 5;
 
@@ -502,7 +502,7 @@ namespace JavaHeapDumpTool
         // =====================================================================
         private static void BuildSheet04HprofDominator(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
         {
-            XlsxSheet ws = wb.AddSheet("04_HPROF_Dominator分析", "3F51B5");
+            XlsxSheet ws = wb.AddSheet("04_HPROF_Dominator分析", "575757");
             WriteBanner(ws,
                 "HPROF Dominator Tree 分析 (Retained Size 上位オブジェクト / 蓄積点 / GC Root経路)",
                 r.PrimaryHprof != null
@@ -568,7 +568,7 @@ namespace JavaHeapDumpTool
         // =====================================================================
         private static void BuildSheet05WarClassLoader(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
         {
-            XlsxSheet ws = wb.AddSheet("05_WAR_ClassLoader分析", "00897B");
+            XlsxSheet ws = wb.AddSheet("05_WAR_ClassLoader分析", "6B6B6B");
             WriteBanner(ws,
                 "JBoss EAP 8.1.9 WAR / ModuleClassLoader・レイヤー・パッケージ別 ヒープ内訳",
                 "org.jboss.modules.ModuleClassLoader (deployment.<app>.war) を自動検出し、WAR別メモリ占有とClassLoaderリークを診断します。",
@@ -671,7 +671,7 @@ namespace JavaHeapDumpTool
         // =====================================================================
         private static void BuildSheet06StaticAndCollections(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
         {
-            XlsxSheet ws = wb.AddSheet("06_Static保持_コレクション分析", "EF6C00");
+            XlsxSheet ws = wb.AddSheet("06_Static保持_コレクション分析", "808080");
             WriteBanner(ws,
                 "Staticフィールド保持 & 肥大化コレクション (Map / List / Set) 分析",
                 "WARアプリのStatic変数・シングルトンキャッシュおよび要素数の肥大化したコレクションと保持元GC Rootを一覧表示します。",
@@ -758,7 +758,7 @@ namespace JavaHeapDumpTool
         // =====================================================================
         private static void BuildSheet07JBossWarDiagnostics(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
         {
-            XlsxSheet ws = wb.AddSheet("07_JBoss_WAR特化診断", "6A1B9A");
+            XlsxSheet ws = wb.AddSheet("07_JBoss_WAR特化診断", "949494");
             WriteBanner(ws,
                 "JBoss EAP 8.1.9 / OpenJDK 21 / ECS 特化リーク診断 (ThreadLocal・Session・CDI・Hibernate・JDBC・Off-Heap)",
                 "Undertowワーカースレッド上のThreadLocal解放漏れ、HTTPセッション肥大化、CDI/JPA/JDBCリソース、ECS OOMKill要因となるDirectBufferを診断します。",
@@ -841,7 +841,7 @@ namespace JavaHeapDumpTool
         // =====================================================================
         private static void BuildSheet08SnapshotAudit(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
         {
-            XlsxSheet ws = wb.AddSheet("08_スナップショット比較一覧", "546E7A");
+            XlsxSheet ws = wb.AddSheet("08_スナップショット比較一覧", "A8A8A8");
             WriteBanner(ws,
                 "入力スナップショット監査ログ (性能試験エビデンス一覧)",
                 "本レポートのインプットとなったHPROF / GC.class_histogramファイルのメタデータと解析所要時間一覧です。",
@@ -896,7 +896,7 @@ namespace JavaHeapDumpTool
         // =====================================================================
         private static void BuildSheet09Guide(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
         {
-            XlsxSheet ws = wb.AddSheet("09_分析ガイド・凡例", "78909C");
+            XlsxSheet ws = wb.AddSheet("09_分析ガイド・凡例", "BFBFBF");
             WriteBanner(ws,
                 "分析指標・判定基準・JBoss EAP 8.1.9 / ECS メモリリーク調査プレイブック",
                 "本Excelレポートの各指標の読み方と、原因プログラム特定〜修正までの標準手順をまとめています。",

@@ -107,9 +107,9 @@ function Set-ExcelBanner {
         [int]$SpanCols,
         [string]$FontName
     )
-    $navyBg  = ConvertTo-ExcelBgrColor '#1F4E79'
+    $navyBg  = ConvertTo-ExcelBgrColor '#1F1F1F'
     $whiteFg = ConvertTo-ExcelBgrColor '#FFFFFF'
-    $subFg   = ConvertTo-ExcelBgrColor '#D9E1F2'
+    $subFg   = ConvertTo-ExcelBgrColor '#D4D4D4'
 
     # 中間 COM オブジェクト (Cells / Font / Interior / Rows 等) も変数に保持して解放する。
     # 解放しない RCW は Excel プロセスへの参照を保持し続けるため、共有ヘルパーでは徹底する。
@@ -166,11 +166,11 @@ function Set-ExcelSectionBar {
         $rng = $Sheet.Range($ca, $cb)
         $rng.Merge()
         Set-ExcelCellValueSafe -TargetRange $rng -Value (Protect-ExcelCellText $Title)
-        $interior = $rng.Interior; $interior.Color = ConvertTo-ExcelBgrColor '#D9E1F2'
-        $font = $rng.Font; $font.Name = $FontName; $font.Size = 11; $font.Bold = $true; $font.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+        $interior = $rng.Interior; $interior.Color = ConvertTo-ExcelBgrColor '#E5E5E5'
+        $font = $rng.Font; $font.Name = $FontName; $font.Size = 11; $font.Bold = $true; $font.Color = ConvertTo-ExcelBgrColor '#171717'
         $rng.HorizontalAlignment = $script:XL_HALIGN_LEFT
         $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
-        $borders = $rng.Borders; $borders.LineStyle = $script:XL_CONTINUOUS; $borders.Weight = $script:XL_THIN; $borders.Color = ConvertTo-ExcelBgrColor '#B4C6E7'
+        $borders = $rng.Borders; $borders.LineStyle = $script:XL_CONTINUOUS; $borders.Weight = $script:XL_THIN; $borders.Color = ConvertTo-ExcelBgrColor '#BDBDBD'
         $rows = $Sheet.Rows; $rowObj = $rows.Item($Row); $rowObj.RowHeight = 22
     }
     finally {
@@ -351,12 +351,12 @@ function Set-ExcelTableHeader {
         $ca = $cells.Item($Row, 1); $cb = $cells.Item($Row, $cols)
         $rng = $Sheet.Range($ca, $cb)
         Set-ExcelRangeMatrixSafe -Sheet $Sheet -Range $rng -StartRow $Row -StartCol 1 -Matrix $matrix
-        $interior = $rng.Interior; $interior.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+        $interior = $rng.Interior; $interior.Color = ConvertTo-ExcelBgrColor '#1F1F1F'
         $font = $rng.Font; $font.Name = $FontName; $font.Size = 9.5; $font.Bold = $true; $font.Color = ConvertTo-ExcelBgrColor '#FFFFFF'
         $rng.HorizontalAlignment = $script:XL_HALIGN_CENTER
         $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
         $rng.WrapText = $true
-        $borders = $rng.Borders; $borders.LineStyle = $script:XL_CONTINUOUS; $borders.Weight = $script:XL_THIN; $borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+        $borders = $rng.Borders; $borders.LineStyle = $script:XL_CONTINUOUS; $borders.Weight = $script:XL_THIN; $borders.Color = ConvertTo-ExcelBgrColor '#D4D4D4'
         $rows = $Sheet.Rows; $rowObj = $rows.Item($Row); $rowObj.RowHeight = $RowHeight
     }
     finally {
@@ -389,12 +389,12 @@ function Write-ExcelBulkMatrix {
         $font = $rng.Font
         $font.Name = $FontName
         $font.Size = 9.5
-        $font.Color = ConvertTo-ExcelBgrColor '#1F2937'
+        $font.Color = ConvertTo-ExcelBgrColor '#1F1F1F'
         $rng.VerticalAlignment = $script:XL_VALIGN_CENTER
         $borders = $rng.Borders
         $borders.LineStyle = $script:XL_CONTINUOUS
         $borders.Weight = $script:XL_THIN
-        $borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+        $borders.Color = ConvertTo-ExcelBgrColor '#D4D4D4'
         $succeeded = $true
         return $rng
     }
@@ -426,10 +426,10 @@ function Add-ExcelRiskConditionalFormatting {
         $fcs = $rng.FormatConditions
 
         $rules = @(
-            @{ Text = '="CRITICAL"'; Bg = '#FFC7CE'; Fg = '#9C0006' },
-            @{ Text = '="HIGH"';     Bg = '#FFEB9C'; Fg = '#9C6500' },
-            @{ Text = '="MEDIUM"';   Bg = '#FFF2CC'; Fg = '#7F6000' },
-            @{ Text = '="LOW"';      Bg = '#C6EFCE'; Fg = '#006100' }
+            @{ Text = '="CRITICAL"'; Bg = '#262626'; Fg = '#FFFFFF' },
+            @{ Text = '="HIGH"';     Bg = '#595959'; Fg = '#FFFFFF' },
+            @{ Text = '="MEDIUM"';   Bg = '#D4D4D4'; Fg = '#1F1F1F' },
+            @{ Text = '="LOW"';      Bg = '#EDEDED'; Fg = '#404040' }
         )
         foreach ($rule in $rules) {
             $fc = $null; $fcInterior = $null; $fcFont = $null
@@ -512,7 +512,7 @@ function Set-ExcelColumnWidths {
 function Set-ExcelZebraShading {
     param([object]$Sheet, [int]$StartRow, [int]$EndRow, [int]$LastCol)
     if ($EndRow -lt $StartRow) { return }
-    $zebraColor = ConvertTo-ExcelBgrColor '#F5F7FA'
+    $zebraColor = ConvertTo-ExcelBgrColor '#F7F7F7'
     # 行数が多い場合は条件付き書式 (=MOD(ROW(),2)=0) で一括ストライプ適用 (高速!)
     $cells = $Sheet.Cells
     $ca = $cells.Item($StartRow, 1)
@@ -802,48 +802,47 @@ function Export-HeapAnalysisExcelCom {
         $ws01.Rows.Item(5).RowHeight = 36
 
         foreach ($kpi in $kpiDefs) {
-            $lbl = $ws01.Range($ws01.Cells.Item(4, $kpi.C1), $ws01.Cells.Item(4, $kpi.C2))
+            $c4a = $ws01.Cells.Item(4, $kpi.C1); $c4b = $ws01.Cells.Item(4, $kpi.C2)
+            $lbl = $ws01.Range($c4a, $c4b)
             $lbl.Merge()
             Set-ExcelCellValueSafe -TargetRange $lbl -Value $kpi.Label
-            $lbl.Interior.Color = ConvertTo-ExcelBgrColor '#D9E1F2'
-            $lbl.Font.Name = $FontName
-            $lbl.Font.Size = 9.5
-            $lbl.Font.Bold = $true
+            $lblInt = $lbl.Interior; $lblInt.Color = ConvertTo-ExcelBgrColor '#E5E5E5'
+            $lblFnt = $lbl.Font; $lblFnt.Name = $FontName; $lblFnt.Size = 9.5; $lblFnt.Bold = $true; $lblFnt.Color = ConvertTo-ExcelBgrColor '#1F1F1F'
             $lbl.HorizontalAlignment = $script:XL_HALIGN_CENTER
             $lbl.VerticalAlignment = $script:XL_VALIGN_CENTER
-            $lbl.Borders.LineStyle = $script:XL_CONTINUOUS
-            $lbl.Borders.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+            $lblBdr = $lbl.Borders; $lblBdr.LineStyle = $script:XL_CONTINUOUS; $lblBdr.Color = ConvertTo-ExcelBgrColor '#404040'
 
-            $val = $ws01.Range($ws01.Cells.Item(5, $kpi.C1), $ws01.Cells.Item(5, $kpi.C2))
+            $c5a = $ws01.Cells.Item(5, $kpi.C1); $c5b = $ws01.Cells.Item(5, $kpi.C2)
+            $val = $ws01.Range($c5a, $c5b)
             $val.Merge()
             Set-ExcelCellValueSafe -TargetRange $val -Value $kpi.Value
-            $val.Font.Name = $FontName
-            $val.Font.Size = 11.5
-            $val.Font.Bold = $true
+            $valFnt = $val.Font; $valFnt.Name = $FontName; $valFnt.Size = 11.5; $valFnt.Bold = $true
             $val.WrapText = $true
             $val.HorizontalAlignment = $script:XL_HALIGN_CENTER
             $val.VerticalAlignment = $script:XL_VALIGN_CENTER
-            $val.Borders.LineStyle = $script:XL_CONTINUOUS
-            $val.Borders.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+            $valBdr = $val.Borders; $valBdr.LineStyle = $script:XL_CONTINUOUS; $valBdr.Color = ConvertTo-ExcelBgrColor '#404040'
+            $valInt = $val.Interior
 
             if ($kpi.Verdict -eq 'CRITICAL') {
-                $val.Interior.Color = ConvertTo-ExcelBgrColor '#FFC7CE'
-                $val.Font.Color = ConvertTo-ExcelBgrColor '#9C0006'
+                $valInt.Color = ConvertTo-ExcelBgrColor '#262626'
+                $valFnt.Color = ConvertTo-ExcelBgrColor '#FFFFFF'
             }
             elseif ($kpi.Verdict -eq 'HIGH') {
-                $val.Interior.Color = ConvertTo-ExcelBgrColor '#FFEB9C'
-                $val.Font.Color = ConvertTo-ExcelBgrColor '#9C6500'
+                $valInt.Color = ConvertTo-ExcelBgrColor '#595959'
+                $valFnt.Color = ConvertTo-ExcelBgrColor '#FFFFFF'
             }
             elseif ($kpi.Verdict -eq 'LOW') {
-                $val.Interior.Color = ConvertTo-ExcelBgrColor '#C6EFCE'
-                $val.Font.Color = ConvertTo-ExcelBgrColor '#006100'
+                $valInt.Color = ConvertTo-ExcelBgrColor '#EDEDED'
+                $valFnt.Color = ConvertTo-ExcelBgrColor '#404040'
             }
             else {
-                $val.Interior.Color = ConvertTo-ExcelBgrColor '#EDF2F8'
-                $val.Font.Color = ConvertTo-ExcelBgrColor '#1F4E79'
+                $valInt.Color = ConvertTo-ExcelBgrColor '#F5F5F5'
+                $valFnt.Color = ConvertTo-ExcelBgrColor '#171717'
             }
-            Release-ComObjectSafe $lbl
-            Release-ComObjectSafe $val
+            Release-ComObjectSafe $lblBdr; Release-ComObjectSafe $lblFnt; Release-ComObjectSafe $lblInt
+            Release-ComObjectSafe $valBdr; Release-ComObjectSafe $valFnt; Release-ComObjectSafe $valInt
+            Release-ComObjectSafe $lbl; Release-ComObjectSafe $val
+            Release-ComObjectSafe $c4a; Release-ComObjectSafe $c4b; Release-ComObjectSafe $c5a; Release-ComObjectSafe $c5b
         }
 
         # Row 6: 分析モード注記 (2時点 Before/After 比較など)。通常の時系列入力では出力しない。
@@ -851,14 +850,13 @@ function Export-HeapAnalysisExcelCom {
             $noteRng = $ws01.Range('A6:J6')
             $noteRng.Merge()
             Set-ExcelCellValueSafe -TargetRange $noteRng -Value (Protect-ExcelCellText ('【分析モード注記】 ' + [string]::Join(' / ', [string[]]@($Report.AnalysisNotes))))
-            $noteRng.Font.Name = $FontName
-            $noteRng.Font.Size = 9.5
+            $noteFnt = $noteRng.Font; $noteFnt.Name = $FontName; $noteFnt.Size = 9.5; $noteFnt.Color = ConvertTo-ExcelBgrColor '#1F1F1F'
             $noteRng.WrapText = $true
             $noteRng.VerticalAlignment = $script:XL_VALIGN_CENTER
-            $noteRng.Interior.Color = ConvertTo-ExcelBgrColor '#FFF2CC'
-            $noteRng.Borders.LineStyle = $script:XL_CONTINUOUS
-            $ws01.Rows.Item(6).RowHeight = 46
-            Release-ComObjectSafe $noteRng
+            $noteInt = $noteRng.Interior; $noteInt.Color = ConvertTo-ExcelBgrColor '#EDEDED'
+            $noteBdr = $noteRng.Borders; $noteBdr.LineStyle = $script:XL_CONTINUOUS; $noteBdr.Color = ConvertTo-ExcelBgrColor '#BDBDBD'
+            $row6 = $ws01.Rows.Item(6); $row6.RowHeight = 46
+            Release-ComObjectSafe $row6; Release-ComObjectSafe $noteBdr; Release-ComObjectSafe $noteInt; Release-ComObjectSafe $noteFnt; Release-ComObjectSafe $noteRng
         }
 
         # Section 1: Priority Findings
@@ -903,7 +901,7 @@ function Export-HeapAnalysisExcelCom {
             $fRng.VerticalAlignment = $script:XL_VALIGN_CENTER
             $fRng.Borders.LineStyle = $script:XL_CONTINUOUS
             $fRng.Borders.Weight = $script:XL_THIN
-            $fRng.Borders.Color = ConvertTo-ExcelBgrColor '#D0D7DE'
+            $fRng.Borders.Color = ConvertTo-ExcelBgrColor '#D4D4D4'
             Release-ComObjectSafe $fRng
             Add-ExcelRiskConditionalFormatting -Sheet $ws01 -Col 2 -StartRow $fStart -EndRow ($r01 - 1)
         }
@@ -992,7 +990,7 @@ function Export-HeapAnalysisExcelCom {
                     $xr = $ws01.Range("A${trendStart}:A${trendEnd}"); $s1.XValues = $xr; Release-ComObjectSafe $xr
                     $vr = $ws01.Range("D${trendStart}:D${trendEnd}"); $s1.Values = $vr; Release-ComObjectSafe $vr
                     $fmt = $s1.Format; $ln = $fmt.Line; $fcObj = $ln.ForeColor
-                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#1F4E79'
+                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#1F1F1F'
                     Release-ComObjectSafe $fcObj; Release-ComObjectSafe $ln; Release-ComObjectSafe $fmt
 
                     $s2 = $sc1.NewSeries()
@@ -1000,7 +998,7 @@ function Export-HeapAnalysisExcelCom {
                     $xr = $ws01.Range("A${trendStart}:A${trendEnd}"); $s2.XValues = $xr; Release-ComObjectSafe $xr
                     $vr = $ws01.Range("E${trendStart}:E${trendEnd}"); $s2.Values = $vr; Release-ComObjectSafe $vr
                     $fmt = $s2.Format; $ln = $fmt.Line; $fcObj = $ln.ForeColor
-                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#C00000'
+                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#666666'
                     Release-ComObjectSafe $fcObj; Release-ComObjectSafe $ln; Release-ComObjectSafe $fmt
 
                     $s3 = $sc1.NewSeries()
@@ -1008,7 +1006,7 @@ function Export-HeapAnalysisExcelCom {
                     $xr = $ws01.Range("A${trendStart}:A${trendEnd}"); $s3.XValues = $xr; Release-ComObjectSafe $xr
                     $vr = $ws01.Range("H${trendStart}:H${trendEnd}"); $s3.Values = $vr; Release-ComObjectSafe $vr
                     $fmt = $s3.Format; $ln = $fmt.Line; $fcObj = $ln.ForeColor
-                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#70AD47'
+                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#A3A3A3'
                     Release-ComObjectSafe $fcObj; Release-ComObjectSafe $ln; Release-ComObjectSafe $fmt
                 }
                 catch {}
@@ -1024,24 +1022,37 @@ function Export-HeapAnalysisExcelCom {
                 $b1 = $null; $b2 = $null
                 try {
                     $chartObjs2 = $ws01.ChartObjects()
-                    $chObj2 = $chartObjs2.Add(485, $chartTopPt, 470, 270)
+                    $chart2Left = if ($hasTrendChart) { 485 } else { 10 }
+                    $chObj2 = $chartObjs2.Add($chart2Left, $chartTopPt, 470, 270)
                     $ch2 = $chObj2.Chart
                     $ch2.ChartType = $script:XL_BAR_CLUSTERED
                     $ch2.HasTitle = $true
                     $ct2 = $ch2.ChartTitle
                     $hasRetainedSeries = (Get-ComSafeCount ($Report.LeakSuspects | Select-Object -First 10 | Where-Object { $_.HasLatestRetained })) -gt 0
-                    $ct2.Text = if ($hasRetainedSeries) { 'リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)' } else { 'リーク容疑クラス TOP10: 純増(MB)' }
+                    if ($Report.HasComparableShallow) {
+                        $ct2.Text = if ($hasRetainedSeries) { 'リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)' } else { 'リーク容疑クラス TOP10: 純増(MB)' }
+                    }
+                    else {
+                        $ct2.Text = if ($hasRetainedSeries) { 'リーク容疑クラス TOP10: After(MB) vs Retained(MB)' } else { 'リーク容疑クラス TOP10: After(MB)' }
+                    }
                     $ch2.HasLegend = $true
                     $lg2 = $ch2.Legend
                     $lg2.Position = $script:XL_LEGEND_BOTTOM
                     $sc2 = $ch2.SeriesCollection()
 
                     $b1 = $sc2.NewSeries()
-                    $b1.Name = '純増(MB)'
+                    if ($Report.HasComparableShallow) {
+                        $b1.Name = '純増(MB)'
+                        $b1Col = 'E'
+                    }
+                    else {
+                        $b1.Name = 'After(MB)'
+                        $b1Col = 'I'
+                    }
                     $xr = $ws01.Range("A${topStart}:A${topEnd}"); $b1.XValues = $xr; Release-ComObjectSafe $xr
-                    $vr = $ws01.Range("E${topStart}:E${topEnd}"); $b1.Values = $vr; Release-ComObjectSafe $vr
+                    $vr = $ws01.Range("${b1Col}${topStart}:${b1Col}${topEnd}"); $b1.Values = $vr; Release-ComObjectSafe $vr
                     $fmt = $b1.Format; $fl = $fmt.Fill; $fcObj = $fl.ForeColor
-                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#C00000'
+                    $fcObj.RGB = ConvertTo-ExcelBgrColor '#262626'
                     Release-ComObjectSafe $fcObj; Release-ComObjectSafe $fl; Release-ComObjectSafe $fmt
 
                     if ($hasRetainedSeries) {
@@ -1050,7 +1061,7 @@ function Export-HeapAnalysisExcelCom {
                         $xr = $ws01.Range("A${topStart}:A${topEnd}"); $b2.XValues = $xr; Release-ComObjectSafe $xr
                         $vr = $ws01.Range("F${topStart}:F${topEnd}"); $b2.Values = $vr; Release-ComObjectSafe $vr
                         $fmt = $b2.Format; $fl = $fmt.Fill; $fcObj = $fl.ForeColor
-                        $fcObj.RGB = ConvertTo-ExcelBgrColor '#2E75B6'
+                        $fcObj.RGB = ConvertTo-ExcelBgrColor '#737373'
                         Release-ComObjectSafe $fcObj; Release-ComObjectSafe $fl; Release-ComObjectSafe $fmt
                     }
                 }
@@ -1064,7 +1075,7 @@ function Export-HeapAnalysisExcelCom {
         }
 
         Set-ExcelColumnWidths -Sheet $ws01 -Widths @(22, 13, 18, 30, 16, 16, 18, 18, 18, 18)
-        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws01 -TabColorHex '#1F4E79'
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws01 -TabColorHex '#1A1A1A'
 
         # =====================================================================
         # Sheet 02: リーク容疑ランキング
@@ -1100,14 +1111,14 @@ function Export-HeapAnalysisExcelCom {
             $ws02.Range("Q5:R${r02End}").WrapText = $true
 
             Add-ExcelRiskConditionalFormatting -Sheet $ws02 -Col 2 -StartRow 5 -EndRow $r02End
-            Add-ExcelDataBarSafe -Sheet $ws02 -Col 10 -StartRow 5 -EndRow $r02End -BarHexColor '#E06666'
-            Add-ExcelDataBarSafe -Sheet $ws02 -Col 15 -StartRow 5 -EndRow $r02End -BarHexColor '#4A86E8'
+            Add-ExcelDataBarSafe -Sheet $ws02 -Col 10 -StartRow 5 -EndRow $r02End -BarHexColor '#525252'
+            Add-ExcelDataBarSafe -Sheet $ws02 -Col 15 -StartRow 5 -EndRow $r02End -BarHexColor '#8C8C8C'
             Set-ExcelZebraShading -Sheet $ws02 -StartRow 5 -EndRow $r02End -LastCol 18
         }
         else { $r02End = 4 }
 
         Set-ExcelColumnWidths -Sheet $ws02 -Widths @(7, 11, 8, 18, 40, 24, 12, 14, 12, 13, 14, 11, 12, 11, 13, 13, 34, 58)
-        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws02 -TabColorHex '#C00000' -FreezeRow 4 -FreezeCol 5 -FilterHeaderRow 4 -FilterLastCol 18 -FilterLastRow $r02End
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws02 -TabColorHex '#2E2E2E' -FreezeRow 4 -FreezeCol 5 -FilterHeaderRow 4 -FilterLastCol 18 -FilterLastRow $r02End
 
         # =====================================================================
         # Sheet 03: ヒストグラム時系列推移
@@ -1148,7 +1159,7 @@ function Export-HeapAnalysisExcelCom {
             $ws03.Range($ws03.Cells.Item(5, $dBase), $ws03.Cells.Item($r03End, $dBase + 2)).NumberFormat = '+#,##0.00;-#,##0.00;0.00'
             $ws03.Range($ws03.Cells.Item(5, $dBase + 3), $ws03.Cells.Item($r03End, $dBase + 4)).NumberFormat = '0.0%'
             Add-ExcelRiskConditionalFormatting -Sheet $ws03 -Col 1 -StartRow 5 -EndRow $r03End
-            Add-ExcelDataBarSafe -Sheet $ws03 -Col ($dBase + 2) -StartRow 5 -EndRow $r03End -BarHexColor '#E06666'
+            Add-ExcelDataBarSafe -Sheet $ws03 -Col ($dBase + 2) -StartRow 5 -EndRow $r03End -BarHexColor '#525252'
             Set-ExcelZebraShading -Sheet $ws03 -StartRow 5 -EndRow $r03End -LastCol $tsTotalCols
         }
         else { $r03End = 4 }
@@ -1157,7 +1168,7 @@ function Export-HeapAnalysisExcelCom {
         $w03[0] = 10; $w03[1] = 8; $w03[2] = 18; $w03[3] = 44; $w03[4] = 24; $w03[5] = 22
         for ($c = 6; $c -lt $tsTotalCols; $c++) { $w03[$c] = 14 }
         Set-ExcelColumnWidths -Sheet $ws03 -Widths $w03
-        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws03 -TabColorHex '#2E75B6' -FreezeRow 4 -FreezeCol 4 -FilterHeaderRow 4 -FilterLastCol $tsTotalCols -FilterLastRow $r03End
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws03 -TabColorHex '#424242' -FreezeRow 4 -FreezeCol 4 -FilterHeaderRow 4 -FilterLastCol $tsTotalCols -FilterLastRow $r03End
 
         # =====================================================================
         # Sheet 04: HPROF_Dominator分析
@@ -1193,7 +1204,8 @@ function Export-HeapAnalysisExcelCom {
                 $mat4[$i, 9]  = $d.DominatedChildCount
                 $mat4[$i, 10] = Protect-ExcelCellText $d.TopDominatedSummary
                 $mat4[$i, 11] = $d.GcRootType
-                $mat4[$i, 12] = Protect-ExcelCellText ($d.ShortestPathToGcRoot + "`n[" + $d.DiagnosisHint + "]")
+                $pathWithHint = if ([string]::IsNullOrEmpty($d.DiagnosisHint)) { $d.ShortestPathToGcRoot } else { $d.ShortestPathToGcRoot + "`n[" + $d.DiagnosisHint + "]" }
+                $mat4[$i, 12] = Protect-ExcelCellText $pathWithHint
             }
             $r04End = 4 + $n04
             $rng04 = Write-ExcelBulkMatrix -Sheet $ws04 -StartRow 5 -StartCol 1 -Matrix $mat4 -FontName $FontName
@@ -1202,7 +1214,7 @@ function Export-HeapAnalysisExcelCom {
             $ws04.Range("H5:H${r04End}").NumberFormat = '0.0%'
             $ws04.Range("J5:J${r04End}").NumberFormat = '#,##0'
             $ws04.Range("K5:M${r04End}").WrapText = $true
-            Add-ExcelDataBarSafe -Sheet $ws04 -Col 7 -StartRow 5 -EndRow $r04End -BarHexColor '#3F51B5'
+            Add-ExcelDataBarSafe -Sheet $ws04 -Col 7 -StartRow 5 -EndRow $r04End -BarHexColor '#525252'
             Set-ExcelZebraShading -Sheet $ws04 -StartRow 5 -EndRow $r04End -LastCol 13
         }
         else {
@@ -1210,7 +1222,7 @@ function Export-HeapAnalysisExcelCom {
             Set-ExcelSheetCellValueSafe -Sheet $ws04 -Row 5 -Col 1 -Value 'HPROF Dominatorデータなし (HPROFファイル指定、またはStreamingモード以外で解析してください)'
         }
         Set-ExcelColumnWidths -Sheet $ws04 -Widths @(7, 16, 18, 38, 22, 12, 13, 12, 34, 14, 30, 18, 60)
-        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws04 -TabColorHex '#3F51B5' -FreezeRow 4 -FilterHeaderRow 4 -FilterLastCol 13 -FilterLastRow $r04End
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws04 -TabColorHex '#575757' -FreezeRow 4 -FilterHeaderRow 4 -FilterLastCol 13 -FilterLastRow $r04End
 
         # =====================================================================
         # Sheet 05: WAR_ClassLoader分析
@@ -1316,7 +1328,7 @@ function Export-HeapAnalysisExcelCom {
             Set-ExcelZebraShading -Sheet $ws05 -StartRow $r05 -EndRow $pEnd -LastCol 7
         }
         Set-ExcelColumnWidths -Sheet $ws05 -Widths @(34, 14, 14, 34, 16, 14, 14, 13, 13, 12, 46)
-        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws05 -TabColorHex '#00897B'
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws05 -TabColorHex '#6B6B6B'
 
         # =====================================================================
         # Sheet 06: Static保持_コレクション分析
@@ -1355,7 +1367,7 @@ function Export-HeapAnalysisExcelCom {
             $ws06.Range("H${r06}:I${sEnd}").NumberFormat = '#,##0.00'
             $ws06.Range("J${r06}:J${sEnd}").NumberFormat = '0.0%'
             $ws06.Range("K${r06}:K${sEnd}").WrapText = $true
-            Add-ExcelDataBarSafe -Sheet $ws06 -Col 9 -StartRow $r06 -EndRow $sEnd -BarHexColor '#EF6C00'
+            Add-ExcelDataBarSafe -Sheet $ws06 -Col 9 -StartRow $r06 -EndRow $sEnd -BarHexColor '#525252'
             Set-ExcelZebraShading -Sheet $ws06 -StartRow $r06 -EndRow $sEnd -LastCol 11
             $r06 = $sEnd + 2
         }
@@ -1401,7 +1413,7 @@ function Export-HeapAnalysisExcelCom {
             Set-ExcelSheetCellValueSafe -Sheet $ws06 -Row $r06 -Col 1 -Value '閾値以上の肥大化コレクションは検出されませんでした。'
         }
         Set-ExcelColumnWidths -Sheet $ws06 -Widths @(7, 16, 36, 22, 18, 30, 15, 12, 30, 26, 52)
-        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws06 -TabColorHex '#EF6C00'
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws06 -TabColorHex '#808080'
 
         # =====================================================================
         # Sheet 07: JBoss_WAR特化診断
@@ -1480,7 +1492,7 @@ function Export-HeapAnalysisExcelCom {
             Set-ExcelSheetCellValueSafe -Sheet $ws07 -Row $r07 -Col 1 -Value 'JBoss EAP / オフヒープの閾値超過項目は検出されませんでした。'
         }
         Set-ExcelColumnWidths -Sheet $ws07 -Widths @(11, 24, 34, 24, 30, 16, 15, 36, 46)
-        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws07 -TabColorHex '#6A1B9A'
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws07 -TabColorHex '#949494'
 
         # =====================================================================
         # Sheet 08: スナップショット比較一覧
@@ -1527,16 +1539,16 @@ function Export-HeapAnalysisExcelCom {
             $ws08.Cells.Item($sumRow, 9).Formula = "=MAX(I5:I${r08End})"
             $ws08.Cells.Item($sumRow, 10).Formula = "=MAX(J5:J${r08End})"
             $sumRng = $ws08.Range("A${sumRow}:M${sumRow}")
-            $sumRng.Font.Name = $FontName
-            $sumRng.Font.Bold = $true
-            $sumRng.Interior.Color = ConvertTo-ExcelBgrColor '#EDF2F8'
-            $sumRng.Borders.LineStyle = $script:XL_CONTINUOUS
-            $ws08.Range("F${sumRow}:F${sumRow}").NumberFormat = '#,##0.00'
-            $ws08.Range("I${sumRow}:J${sumRow}").NumberFormat = '#,##0.00'
-            Release-ComObjectSafe $sumRng
+            $sumFnt = $sumRng.Font; $sumFnt.Name = $FontName; $sumFnt.Bold = $true; $sumFnt.Color = ConvertTo-ExcelBgrColor '#171717'
+            $sumInt = $sumRng.Interior; $sumInt.Color = ConvertTo-ExcelBgrColor '#E5E5E5'
+            $sumBdr = $sumRng.Borders; $sumBdr.LineStyle = $script:XL_CONTINUOUS; $sumBdr.Color = ConvertTo-ExcelBgrColor '#BDBDBD'
+            $rF = $ws08.Range("F${sumRow}:F${sumRow}"); $rF.NumberFormat = '#,##0.00'
+            $rIJ = $ws08.Range("I${sumRow}:J${sumRow}"); $rIJ.NumberFormat = '#,##0.00'
+            Release-ComObjectSafe $rIJ; Release-ComObjectSafe $rF
+            Release-ComObjectSafe $sumBdr; Release-ComObjectSafe $sumInt; Release-ComObjectSafe $sumFnt; Release-ComObjectSafe $sumRng
         }
         Set-ExcelColumnWidths -Sheet $ws08 -Widths @(6, 22, 12, 13, 30, 15, 20, 16, 13, 13, 11, 24, 38)
-        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws08 -TabColorHex '#546E7A' -FreezeRow 4
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws08 -TabColorHex '#A8A8A8' -FreezeRow 4
 
         # =====================================================================
         # Sheet 09: 分析ガイド・凡例
@@ -1568,11 +1580,13 @@ function Export-HeapAnalysisExcelCom {
         $rng9 = Write-ExcelBulkMatrix -Sheet $ws09 -StartRow 5 -StartCol 1 -Matrix $mat9 -FontName $FontName
         $rng9.WrapText = $true
         Release-ComObjectSafe $rng9
-        $ws09.Range("A5:A${r09End}").Font.Bold = $true
-        $ws09.Range("A5:A${r09End}").Interior.Color = ConvertTo-ExcelBgrColor '#F5F7FA'
+        $rng9A = $ws09.Range("A5:A${r09End}")
+        $rng9AFnt = $rng9A.Font; $rng9AFnt.Bold = $true
+        $rng9AInt = $rng9A.Interior; $rng9AInt.Color = ConvertTo-ExcelBgrColor '#F7F7F7'
+        Release-ComObjectSafe $rng9AInt; Release-ComObjectSafe $rng9AFnt; Release-ComObjectSafe $rng9A
         for ($r = 5; $r -le $r09End; $r++) { $ws09.Rows.Item($r).RowHeight = 42 }
         Set-ExcelColumnWidths -Sheet $ws09 -Widths @(28, 44, 38, 52)
-        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws09 -TabColorHex '#78909C'
+        Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws09 -TabColorHex '#BFBFBF'
 
         # 先頭シートをアクティブ化して保存
         Write-Host '  -> Excel ファイルを保存しています...' -ForegroundColor Gray

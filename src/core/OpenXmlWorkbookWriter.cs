@@ -389,42 +389,42 @@ namespace JavaHeapDumpTool
             sb.Append("<numFmt numFmtId=\"167\" formatCode=\"0.0%\"/>");
             sb.Append("</numFmts>");
 
-            // Fonts (0..10)
+            // Fonts (0..10) - Monotone Palette
             sb.Append("<fonts count=\"11\">");
-            sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FF1F2937\"/><name val=\"{0}\"/></font>", f); // 0 Normal
+            sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FF1F1F1F\"/><name val=\"{0}\"/></font>", f); // 0 Normal Charcoal
             sb.AppendFormat("<font><b/><sz val=\"15\"/><color rgb=\"FFFFFFFF\"/><name val=\"{0}\"/></font>", f); // 1 Title White
-            sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FFD9E1F2\"/><name val=\"{0}\"/></font>", f); // 2 Subtitle Light
-            sb.AppendFormat("<font><b/><sz val=\"11\"/><color rgb=\"FF1F4E79\"/><name val=\"{0}\"/></font>", f); // 3 Section Navy
+            sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FFD4D4D4\"/><name val=\"{0}\"/></font>", f); // 2 Subtitle Silver
+            sb.AppendFormat("<font><b/><sz val=\"11\"/><color rgb=\"FF171717\"/><name val=\"{0}\"/></font>", f); // 3 Section Dark Charcoal
             sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FFFFFFFF\"/><name val=\"{0}\"/></font>", f); // 4 Table Header White
-            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF9C0006\"/><name val=\"{0}\"/></font>", f); // 5 Critical Red
-            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF9C6500\"/><name val=\"{0}\"/></font>", f); // 6 High Amber
-            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF7F6000\"/><name val=\"{0}\"/></font>", f); // 7 Medium Ochre
-            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF006100\"/><name val=\"{0}\"/></font>", f); // 8 Low Green
-            sb.AppendFormat("<font><b/><sz val=\"14\"/><color rgb=\"FF1F4E79\"/><name val=\"{0}\"/></font>", f); // 9 KPI Value
-            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF1F2937\"/><name val=\"{0}\"/></font>", f); // 10 Bold Label
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FFFFFFFF\"/><name val=\"{0}\"/></font>", f); // 5 Critical White (on #262626)
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FFFFFFFF\"/><name val=\"{0}\"/></font>", f); // 6 High White (on #595959)
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF1F1F1F\"/><name val=\"{0}\"/></font>", f); // 7 Medium Charcoal (on #D4D4D4)
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF404040\"/><name val=\"{0}\"/></font>", f); // 8 Low Dark Gray (on #EDEDED)
+            sb.AppendFormat("<font><b/><sz val=\"14\"/><color rgb=\"FF171717\"/><name val=\"{0}\"/></font>", f); // 9 KPI Value Near-Black
+            sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF1F1F1F\"/><name val=\"{0}\"/></font>", f); // 10 Bold Label Charcoal
             sb.Append("</fonts>");
 
-            // Fills (0..11)
+            // Fills (0..11) - Monotone Palette
             sb.Append("<fills count=\"12\">");
             sb.Append("<fill><patternFill patternType=\"none\"/></fill>"); // 0
             sb.Append("<fill><patternFill patternType=\"gray125\"/></fill>"); // 1
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF1F4E79\"/></patternFill></fill>"); // 2 Deep Navy
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFD9E1F2\"/></patternFill></fill>"); // 3 Soft Blue
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF5F7FA\"/></patternFill></fill>"); // 4 Zebra Gray
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFC7CE\"/></patternFill></fill>"); // 5 Critical Pink/Red
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFEB9C\"/></patternFill></fill>"); // 6 High Orange/Yellow
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFFF2CC\"/></patternFill></fill>"); // 7 Medium Pale Yellow
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFC6EFCE\"/></patternFill></fill>"); // 8 Low Green
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFE9ECEF\"/></patternFill></fill>"); // 9 Info Gray
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFEDF2F8\"/></patternFill></fill>"); // 10 KPI Bg
-            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFE8F4FD\"/></patternFill></fill>"); // 11 WAR Highlight
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF1F1F1F\"/></patternFill></fill>"); // 2 Deep Charcoal Header
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFE5E5E5\"/></patternFill></fill>"); // 3 Neutral Light Gray Section
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF7F7F7\"/></patternFill></fill>"); // 4 Zebra Off-White
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF262626\"/></patternFill></fill>"); // 5 Critical Inverted Charcoal
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF595959\"/></patternFill></fill>"); // 6 High Dark Slate Gray
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFD4D4D4\"/></patternFill></fill>"); // 7 Medium Neutral Gray
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFEDEDED\"/></patternFill></fill>"); // 8 Low Soft Gray
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF5F5F5\"/></patternFill></fill>"); // 9 Info Subtle Gray
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF5F5F5\"/></patternFill></fill>"); // 10 KPI Bg
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFEBEBEB\"/></patternFill></fill>"); // 11 WAR Highlight Gray
             sb.Append("</fills>");
 
-            // Borders (0..2)
+            // Borders (0..2) - Monotone Palette
             sb.Append("<borders count=\"3\">");
             sb.Append("<border><left/><right/><top/><bottom/><diagonal/></border>"); // 0 None
-            sb.Append("<border><left style=\"thin\"><color rgb=\"FFD0D7DE\"/></left><right style=\"thin\"><color rgb=\"FFD0D7DE\"/></right><top style=\"thin\"><color rgb=\"FFD0D7DE\"/></top><bottom style=\"thin\"><color rgb=\"FFD0D7DE\"/></bottom><diagonal/></border>"); // 1 Thin Grid
-            sb.Append("<border><left style=\"medium\"><color rgb=\"FF1F4E79\"/></left><right style=\"medium\"><color rgb=\"FF1F4E79\"/></right><top style=\"medium\"><color rgb=\"FF1F4E79\"/></top><bottom style=\"medium\"><color rgb=\"FF1F4E79\"/></bottom><diagonal/></border>"); // 2 KPI Box
+            sb.Append("<border><left style=\"thin\"><color rgb=\"FFD4D4D4\"/></left><right style=\"thin\"><color rgb=\"FFD4D4D4\"/></right><top style=\"thin\"><color rgb=\"FFD4D4D4\"/></top><bottom style=\"thin\"><color rgb=\"FFD4D4D4\"/></bottom><diagonal/></border>"); // 1 Thin Grid
+            sb.Append("<border><left style=\"medium\"><color rgb=\"FF404040\"/></left><right style=\"medium\"><color rgb=\"FF404040\"/></right><top style=\"medium\"><color rgb=\"FF404040\"/></top><bottom style=\"medium\"><color rgb=\"FF404040\"/></bottom><diagonal/></border>"); // 2 KPI Box
             sb.Append("</borders>");
 
             sb.Append("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
@@ -636,7 +636,7 @@ namespace JavaHeapDumpTool
 
         private static string BuildChartXml(XlsxChartSpec spec)
         {
-            string[] defaultPalette = new string[] { "1F4E79", "C00000", "2E75B6", "ED7D31", "70AD47" };
+            string[] defaultPalette = new string[] { "1F1F1F", "666666", "A3A3A3", "404040", "8C8C8C" };
             bool isBar = string.Equals(spec.ChartType, "bar", StringComparison.OrdinalIgnoreCase);
 
             StringBuilder sb = new StringBuilder();

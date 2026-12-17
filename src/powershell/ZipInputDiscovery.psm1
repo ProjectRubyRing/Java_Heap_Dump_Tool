@@ -1021,7 +1021,9 @@ function New-ZipTargetSelectionForm {
         }
 
         $bCnt = 0
+        $dCnt = 0
         $aCnt = 0
+        $uCnt = 0
         $hCnt = 0
         $tCnt = 0
         $totalBytes = [long]0
@@ -1029,14 +1031,24 @@ function New-ZipTargetSelectionForm {
 
         foreach ($lvi in $checked) {
             $it = $lvi.Tag
-            if ($it.Phase -eq 'Before') { $bCnt++ } else { $aCnt++ }
+            switch ($it.Phase) {
+                'Before' { $bCnt++ }
+                'During' { $dCnt++ }
+                'After'  { $aCnt++ }
+                default  { $uCnt++ }
+            }
             if ($it.SourceType -eq 'HPROF') { $hCnt++ } else { $tCnt++ }
             $totalBytes += [long]$it.UncompressedBytes
             [void]$folderSet.Add($it.BaseDir)
         }
 
         $sizeText = Format-ZipByteSize -Bytes $totalBytes
-        $msg = '選択中: {0} 件 (Before: {1} / After: {2} | HPROF: {3}, Histogram: {4} | 展開サイズ: {5})' -f $cnt, $bCnt, $aCnt, $hCnt, $tCnt, $sizeText
+        $phaseParts = New-Object System.Collections.Generic.List[string]
+        $phaseParts.Add(('Before: {0}' -f $bCnt))
+        if ($dCnt -gt 0) { $phaseParts.Add(('During: {0}' -f $dCnt)) }
+        $phaseParts.Add(('After: {0}' -f $aCnt))
+        if ($uCnt -gt 0) { $phaseParts.Add(('Unknown: {0}' -f $uCnt)) }
+        $msg = '選択中: {0} 件 ({1} | HPROF: {2}, Histogram: {3} | 展開サイズ: {4})' -f $cnt, ($phaseParts -join ' / '), $hCnt, $tCnt, $sizeText
         if ((Get-ZipSafeCount $folderSet) -gt 1) {
             $msg += '  ※ 複数フォルダが選択されています'
             $st.SummaryLabel.ForeColor = [System.Drawing.Color]::DarkOrange
@@ -1221,8 +1233,9 @@ function New-ZipTargetSelectionForm {
         if ($sender.DialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
             $st = $sender.Tag
             if ((Get-ZipSafeCount $st.ListView.CheckedItems) -eq 0) {
-                # 未選択のまま「解析開始」が押された場合は閉じず、サマリー欄の注意表示で知らせる
+                # 未選択のまま「解析開始」が押された場合は閉じず、DialogResult をリセットしてサマリー欄で知らせる
                 & $st.UpdateSummary $st
+                $sender.DialogResult = [System.Windows.Forms.DialogResult]::None
                 $e.Cancel = $true
             }
         }
