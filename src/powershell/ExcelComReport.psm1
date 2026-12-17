@@ -120,7 +120,7 @@ function Set-ExcelBanner {
         $c1a = $cells.Item(1, 1); $c1b = $cells.Item(1, $SpanCols)
         $r1 = $Sheet.Range($c1a, $c1b)
         $r1.Merge()
-        $r1.Value2 = Protect-ExcelCellText $Title
+        Set-ExcelCellValueSafe -TargetRange $r1 -Value (Protect-ExcelCellText $Title)
         $i1 = $r1.Interior; $i1.Color = $navyBg
         $f1 = $r1.Font; $f1.Name = $FontName; $f1.Size = 15; $f1.Bold = $true; $f1.Color = $whiteFg
         $r1.HorizontalAlignment = $script:XL_HALIGN_LEFT
@@ -130,7 +130,7 @@ function Set-ExcelBanner {
         $r2 = $Sheet.Range($c2a, $c2b)
         $r2.Merge()
         # Subtitle には環境名・検出WAR名 (ファイル名由来) が含まれるため数式インジェクション対策を適用する
-        $r2.Value2 = Protect-ExcelCellText $Subtitle
+        Set-ExcelCellValueSafe -TargetRange $r2 -Value (Protect-ExcelCellText $Subtitle)
         $i2 = $r2.Interior; $i2.Color = $navyBg
         $f2 = $r2.Font; $f2.Name = $FontName; $f2.Size = 9.5; $f2.Color = $subFg
         $r2.HorizontalAlignment = $script:XL_HALIGN_LEFT
@@ -164,7 +164,7 @@ function Set-ExcelSectionBar {
         $ca = $cells.Item($Row, 1); $cb = $cells.Item($Row, $SpanCols)
         $rng = $Sheet.Range($ca, $cb)
         $rng.Merge()
-        $rng.Value2 = Protect-ExcelCellText $Title
+        Set-ExcelCellValueSafe -TargetRange $rng -Value (Protect-ExcelCellText $Title)
         $interior = $rng.Interior; $interior.Color = ConvertTo-ExcelBgrColor '#D9E1F2'
         $font = $rng.Font; $font.Name = $FontName; $font.Size = 11; $font.Bold = $true; $font.Color = ConvertTo-ExcelBgrColor '#1F4E79'
         $rng.HorizontalAlignment = $script:XL_HALIGN_LEFT
@@ -176,6 +176,74 @@ function Set-ExcelSectionBar {
         Release-ComObjectSafe $rowObj; Release-ComObjectSafe $rows; Release-ComObjectSafe $borders
         Release-ComObjectSafe $font; Release-ComObjectSafe $interior; Release-ComObjectSafe $rng
         Release-ComObjectSafe $cb; Release-ComObjectSafe $ca; Release-ComObjectSafe $cells
+    }
+}
+
+function Set-ExcelCellValueSafe {
+    param(
+        [object]$TargetRange,
+        [object]$Value
+    )
+    $v = $Value
+    if ($null -ne $v -and $v -is [psobject]) {
+        $v = $v.BaseObject
+    }
+    if ($v -is [long] -or $v -is [uint64] -or $v -is [float] -or $v -is [decimal] -or $v -is [uint32]) {
+        $v = [double]$v
+    }
+    elseif ($v -is [int16] -or $v -is [uint16] -or $v -is [byte] -or $v -is [sbyte]) {
+        $v = [int]$v
+    }
+    $target = if ($null -ne $TargetRange -and $TargetRange -is [psobject]) { $TargetRange.BaseObject } else { $TargetRange }
+    try {
+        $invokeArgs = New-Object 'object[]' 1
+        $invokeArgs[0] = $v
+        [void]$target.GetType().InvokeMember(
+            'Value2',
+            [System.Reflection.BindingFlags]::SetProperty,
+            $null,
+            $target,
+            $invokeArgs
+        )
+        return
+    }
+    catch {
+        # PowerShell 5.1 の DLR COM バインダは同一代入式で先頭要素の型 (例: String) をキャッシュし、
+        # 後続の Double/Int 代入時に InvalidCastException を投げるため、型別に独立した CallSite で代入する
+        if ($null -eq $v) {
+            $TargetRange.Value2 = $null
+        }
+        elseif ($v -is [double]) {
+            $TargetRange.Value2 = [double]$v
+        }
+        elseif ($v -is [int]) {
+            $TargetRange.Value2 = [int]$v
+        }
+        elseif ($v -is [bool]) {
+            $TargetRange.Value2 = [bool]$v
+        }
+        else {
+            $TargetRange.Value2 = [string]$v
+        }
+    }
+}
+
+function Set-ExcelSheetCellValueSafe {
+    param(
+        [object]$Sheet,
+        [int]$Row,
+        [int]$Col,
+        [object]$Value
+    )
+    $cells = $null; $cell = $null
+    try {
+        $cells = $Sheet.Cells
+        $cell = $cells.Item($Row, $Col)
+        Set-ExcelCellValueSafe -TargetRange $cell -Value $Value
+    }
+    finally {
+        Release-ComObjectSafe $cell
+        Release-ComObjectSafe $cells
     }
 }
 
@@ -199,34 +267,38 @@ function Set-ExcelRangeMatrixSafe {
             if ($null -ne $v -and $v -is [psobject]) {
                 $v = $v.BaseObject
             }
-            if ($v -is [long] -or $v -is [uint64]) {
+            if ($v -is [long] -or $v -is [uint64] -or $v -is [float] -or $v -is [decimal] -or $v -is [uint32]) {
                 $v = [double]$v
+            }
+            elseif ($v -is [int16] -or $v -is [uint16] -or $v -is [byte] -or $v -is [sbyte]) {
+                $v = [int]$v
             }
             $clean[$r, $c] = $v
         }
     }
 
     if ($rows -eq 1 -and $cols -eq 1) {
-        $Range.Value2 = $clean[0, 0]
+        Set-ExcelCellValueSafe -TargetRange $Range -Value $clean[0, 0]
         return
     }
 
     # PowerShell 5.1 の COM プロパティバインダが object[,] を string に誤キャストする不具合を回避するため、
-    # Reflection.InvokeMember (IDispatch SetProperty) で直接 Value2 を設定し、失敗時はセル単位へフォールバックする
+    # BaseObject をアンラップした上で Reflection.InvokeMember (IDispatch SetProperty) で直接 Value2 を設定する
+    $target = if ($null -ne $Range -and $Range -is [psobject]) { $Range.BaseObject } else { $Range }
     try {
         $invokeArgs = New-Object 'object[]' 1
         $invokeArgs[0] = $clean
-        [void]$Range.GetType().InvokeMember(
+        [void]$target.GetType().InvokeMember(
             'Value2',
             [System.Reflection.BindingFlags]::SetProperty,
             $null,
-            $Range,
+            $target,
             $invokeArgs
         )
         return
     }
     catch {
-        # 環境依存 (Office PIA 構成等) で配列一括設定が失敗した場合はセル単位書き込みにフォールバック
+        # 環境依存 (Office PIA 構成等) で配列一括設定が失敗した場合は型安全なセル単位書き込みへフォールバック
     }
 
     $cells = $null
@@ -237,7 +309,7 @@ function Set-ExcelRangeMatrixSafe {
                 $cell = $null
                 try {
                     $cell = $cells.Item($StartRow + $r, $StartCol + $c)
-                    $cell.Value2 = $clean[$r, $c]
+                    Set-ExcelCellValueSafe -TargetRange $cell -Value $clean[$r, $c]
                 }
                 finally {
                     Release-ComObjectSafe $cell
@@ -417,7 +489,8 @@ function Set-ExcelColumnWidths {
     param([object]$Sheet, [double[]]$Widths)
     $colsObj = $Sheet.Columns
     try {
-        for ($c = 0; $c -lt $Widths.Length; $c++) {
+        $wCount = Get-ComSafeCount $Widths
+        for ($c = 0; $c -lt $wCount; $c++) {
             $colObj = $colsObj.Item($c + 1)
             $colObj.ColumnWidth = $Widths[$c]
             Release-ComObjectSafe $colObj
@@ -721,7 +794,7 @@ function Export-HeapAnalysisExcelCom {
         foreach ($kpi in $kpiDefs) {
             $lbl = $ws01.Range($ws01.Cells.Item(4, $kpi.C1), $ws01.Cells.Item(4, $kpi.C2))
             $lbl.Merge()
-            $lbl.Value2 = $kpi.Label
+            Set-ExcelCellValueSafe -TargetRange $lbl -Value $kpi.Label
             $lbl.Interior.Color = ConvertTo-ExcelBgrColor '#D9E1F2'
             $lbl.Font.Name = $FontName
             $lbl.Font.Size = 9.5
@@ -733,7 +806,7 @@ function Export-HeapAnalysisExcelCom {
 
             $val = $ws01.Range($ws01.Cells.Item(5, $kpi.C1), $ws01.Cells.Item(5, $kpi.C2))
             $val.Merge()
-            $val.Value2 = $kpi.Value
+            Set-ExcelCellValueSafe -TargetRange $val -Value $kpi.Value
             $val.Font.Name = $FontName
             $val.Font.Size = 11.5
             $val.Font.Bold = $true
@@ -767,7 +840,7 @@ function Export-HeapAnalysisExcelCom {
         if ((Get-ComSafeCount $Report.AnalysisNotes) -gt 0) {
             $noteRng = $ws01.Range('A6:J6')
             $noteRng.Merge()
-            $noteRng.Value2 = Protect-ExcelCellText ('【分析モード注記】 ' + [string]::Join(' / ', $Report.AnalysisNotes.ToArray()))
+            Set-ExcelCellValueSafe -TargetRange $noteRng -Value (Protect-ExcelCellText ('【分析モード注記】 ' + [string]::Join(' / ', [string[]]@($Report.AnalysisNotes))))
             $noteRng.Font.Name = $FontName
             $noteRng.Font.Size = 9.5
             $noteRng.WrapText = $true
@@ -790,7 +863,7 @@ function Export-HeapAnalysisExcelCom {
         if ((Get-ComSafeCount $Report.Findings) -eq 0) {
             $m = $ws01.Range("A${r01}:J${r01}")
             $m.Merge()
-            $m.Value2 = '顕著なメモリリーク所見は検出されませんでした。詳細は各シートを確認してください。'
+            Set-ExcelCellValueSafe -TargetRange $m -Value '顕著なメモリリーク所見は検出されませんでした。詳細は各シートを確認してください。'
             $m.Font.Name = $FontName
             $m.Font.Size = 9.5
             $m.Borders.LineStyle = $script:XL_CONTINUOUS
@@ -800,13 +873,13 @@ function Export-HeapAnalysisExcelCom {
         else {
             $fStart = $r01
             foreach ($f in $Report.Findings) {
-                $ws01.Cells.Item($r01, 1).Value2 = $f.Priority
-                $ws01.Cells.Item($r01, 2).Value2 = $f.Severity
-                $ws01.Cells.Item($r01, 3).Value2 = Protect-ExcelCellText $f.Category
-                $ws01.Cells.Item($r01, 4).Value2 = Protect-ExcelCellText $f.TargetProgram
-                $ws01.Cells.Item($r01, 5).Value2 = Protect-ExcelCellText $f.EvidenceSummary
-                $ws01.Cells.Item($r01, 7).Value2 = Protect-ExcelCellText $f.RootCausePath
-                $ws01.Cells.Item($r01, 9).Value2 = Protect-ExcelCellText $f.RecommendedAction
+                Set-ExcelSheetCellValueSafe -Sheet $ws01 -Row $r01 -Col 1 -Value $f.Priority
+                Set-ExcelSheetCellValueSafe -Sheet $ws01 -Row $r01 -Col 2 -Value $f.Severity
+                Set-ExcelSheetCellValueSafe -Sheet $ws01 -Row $r01 -Col 3 -Value (Protect-ExcelCellText $f.Category)
+                Set-ExcelSheetCellValueSafe -Sheet $ws01 -Row $r01 -Col 4 -Value (Protect-ExcelCellText $f.TargetProgram)
+                Set-ExcelSheetCellValueSafe -Sheet $ws01 -Row $r01 -Col 5 -Value (Protect-ExcelCellText $f.EvidenceSummary)
+                Set-ExcelSheetCellValueSafe -Sheet $ws01 -Row $r01 -Col 7 -Value (Protect-ExcelCellText $f.RootCausePath)
+                Set-ExcelSheetCellValueSafe -Sheet $ws01 -Row $r01 -Col 9 -Value (Protect-ExcelCellText $f.RecommendedAction)
                 $ws01.Range("E${r01}:F${r01}").Merge()
                 $ws01.Range("G${r01}:H${r01}").Merge()
                 $ws01.Range("I${r01}:J${r01}").Merge()
@@ -1121,7 +1194,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws04.Range('A5:M5').Merge()
-            $ws04.Cells.Item(5, 1).Value2 = 'HPROF Dominatorデータなし (HPROFファイル指定、またはStreamingモード以外で解析してください)'
+            Set-ExcelSheetCellValueSafe -Sheet $ws04 -Row 5 -Col 1 -Value 'HPROF Dominatorデータなし (HPROFファイル指定、またはStreamingモード以外で解析してください)'
         }
         Set-ExcelColumnWidths -Sheet $ws04 -Widths @(7, 16, 18, 38, 22, 12, 13, 12, 34, 14, 30, 18, 60)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws04 -TabColorHex '#3F51B5' -FreezeRow 4 -FilterHeaderRow 4 -FilterLastCol 13 -FilterLastRow $r04End
@@ -1171,7 +1244,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws05.Range("A${r05}:K${r05}").Merge()
-            $ws05.Cells.Item($r05, 1).Value2 = 'HPROFファイル未入力のためClassLoader一覧は空です。'
+            Set-ExcelSheetCellValueSafe -Sheet $ws05 -Row $r05 -Col 1 -Value 'HPROFファイル未入力のためClassLoader一覧は空です。'
             $r05 += 2
         }
 
@@ -1273,7 +1346,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws06.Range("A${r06}:K${r06}").Merge()
-            $ws06.Cells.Item($r06, 1).Value2 = '検出なし (またはHPROF未指定)'
+            Set-ExcelSheetCellValueSafe -Sheet $ws06 -Row $r06 -Col 1 -Value '検出なし (またはHPROF未指定)'
             $r06 += 2
         }
 
@@ -1310,7 +1383,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws06.Range("A${r06}:K${r06}").Merge()
-            $ws06.Cells.Item($r06, 1).Value2 = '閾値以上の肥大化コレクションは検出されませんでした。'
+            Set-ExcelSheetCellValueSafe -Sheet $ws06 -Row $r06 -Col 1 -Value '閾値以上の肥大化コレクションは検出されませんでした。'
         }
         Set-ExcelColumnWidths -Sheet $ws06 -Widths @(7, 16, 36, 22, 18, 30, 15, 12, 30, 26, 52)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws06 -TabColorHex '#EF6C00'
@@ -1354,7 +1427,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws07.Range("A${r07}:I${r07}").Merge()
-            $ws07.Cells.Item($r07, 1).Value2 = '危険なThreadLocal残存は検出されませんでした (またはHPROF未指定)。'
+            Set-ExcelSheetCellValueSafe -Sheet $ws07 -Row $r07 -Col 1 -Value '危険なThreadLocal残存は検出されませんでした (またはHPROF未指定)。'
             $r07 += 2
         }
 
@@ -1388,7 +1461,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws07.Range("A${r07}:I${r07}").Merge()
-            $ws07.Cells.Item($r07, 1).Value2 = 'JBoss EAP / オフヒープの閾値超過項目は検出されませんでした。'
+            Set-ExcelSheetCellValueSafe -Sheet $ws07 -Row $r07 -Col 1 -Value 'JBoss EAP / オフヒープの閾値超過項目は検出されませんでした。'
         }
         Set-ExcelColumnWidths -Sheet $ws07 -Widths @(11, 24, 34, 24, 30, 16, 15, 36, 46)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws07 -TabColorHex '#6A1B9A'
@@ -1431,8 +1504,8 @@ function Export-HeapAnalysisExcelCom {
 
             # 集計行 (英語Formula使用: 日本語Excelでも自動ローカライズされる)
             $sumRow = $r08End + 1
-            $ws08.Cells.Item($sumRow, 1).Value2 = '集計'
-            $ws08.Cells.Item($sumRow, 2).Value2 = '合計 / 最大'
+            Set-ExcelSheetCellValueSafe -Sheet $ws08 -Row $sumRow -Col 1 -Value '集計'
+            Set-ExcelSheetCellValueSafe -Sheet $ws08 -Row $sumRow -Col 2 -Value '合計 / 最大'
             $ws08.Cells.Item($sumRow, 6).Formula = "=SUM(F5:F${r08End})"
             $ws08.Cells.Item($sumRow, 9).Formula = "=MAX(I5:I${r08End})"
             $ws08.Cells.Item($sumRow, 10).Formula = "=MAX(J5:J${r08End})"
