@@ -1,6 +1,15 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
+function Get-LauncherSafeCount {
+    param($Value)
+    if ($null -eq $Value) { return 0 }
+    if ($Value -is [System.Collections.ICollection]) { return $Value.Count }
+    $p = $Value.PSObject.Properties['Count']
+    if ($null -ne $p -and $null -ne $p.Value) { return [int]$p.Value }
+    return @($Value).Count
+}
+
 <#
 .SYNOPSIS
     Analyze-HeapDumps.ps1 のコマンドライン機能を選択・設定して実行できる
@@ -128,15 +137,15 @@ function Format-AnalyzerCommandPreview {
             }
         }
         'PhaseFiles' {
-            if ($beforeFiles.Count -gt 0) {
+            if ((Get-LauncherSafeCount $beforeFiles) -gt 0) {
                 $tokens.Add('-BeforeFiles')
                 $tokens.Add((($beforeFiles | ForEach-Object { Format-PowerShellSingleQuoted (ConvertTo-TrimmedPath ([string]$_)) }) -join ','))
             }
-            if ($duringFiles.Count -gt 0) {
+            if ((Get-LauncherSafeCount $duringFiles) -gt 0) {
                 $tokens.Add('-DuringFiles')
                 $tokens.Add((($duringFiles | ForEach-Object { Format-PowerShellSingleQuoted (ConvertTo-TrimmedPath ([string]$_)) }) -join ','))
             }
-            if ($afterFiles.Count -gt 0) {
+            if ((Get-LauncherSafeCount $afterFiles) -gt 0) {
                 $tokens.Add('-AfterFiles')
                 $tokens.Add((($afterFiles | ForEach-Object { Format-PowerShellSingleQuoted (ConvertTo-TrimmedPath ([string]$_)) }) -join ','))
             }
@@ -150,7 +159,7 @@ function Format-AnalyzerCommandPreview {
     }
 
     $prefixes = @((Get-LauncherOptionValue -Options $Parameters -Name 'AppPackagePrefixes' -Default @()) | Where-Object { -not [string]::IsNullOrWhiteSpace([string]$_) })
-    if ($prefixes.Count -gt 0) {
+    if ((Get-LauncherSafeCount $prefixes) -gt 0) {
         $tokens.Add('-AppPackagePrefixes')
         $tokens.Add((($prefixes | ForEach-Object { Format-PowerShellSingleQuoted ([string]$_) }) -join ','))
     }
@@ -269,7 +278,7 @@ function Test-LauncherParameters {
             $aFiles = @((Get-LauncherOptionValue -Options $Parameters -Name 'AfterFiles' -Default @()) | ForEach-Object { ConvertTo-TrimmedPath ([string]$_) } | Where-Object { -not [string]::IsNullOrEmpty($_) })
 
             $allFiles = @($bFiles + $dFiles + $aFiles)
-            if ($allFiles.Count -eq 0) {
+            if ((Get-LauncherSafeCount $allFiles) -eq 0) {
                 return [PSCustomObject]@{ IsValid = $false; ErrorMessage = 'Before / During / After のいずれかに 1 件以上のファイルを追加してください。'; InfoMessage = '' }
             }
 
@@ -284,16 +293,16 @@ function Test-LauncherParameters {
                 }
             }
 
-            $modeLabel = if ($allFiles.Count -eq 1) {
+            $modeLabel = if ((Get-LauncherSafeCount $allFiles) -eq 1) {
                 '単一スナップショット解析'
             }
-            elseif ($dFiles.Count -gt 0) {
+            elseif ((Get-LauncherSafeCount $dFiles) -gt 0) {
                 '時系列比較'
             }
             else {
                 '2時点比較 (Before → After)'
             }
-            $infoMsg = ('準備完了: フェーズ別指定 (Before:{0} / During:{1} / After:{2} — {3})' -f $bFiles.Count, $dFiles.Count, $aFiles.Count, $modeLabel)
+            $infoMsg = ('準備完了: フェーズ別指定 (Before:{0} / During:{1} / After:{2} — {3})' -f (Get-LauncherSafeCount $bFiles), (Get-LauncherSafeCount $dFiles), (Get-LauncherSafeCount $aFiles), $modeLabel)
         }
         'Manifest' {
             $manifestPath = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $Parameters -Name 'ManifestPath' -Default ''))
@@ -362,11 +371,12 @@ function Invoke-LauncherOnStaThread {
             [void]$ps.AddArgument($arg)
         }
         $res = $ps.Invoke()
-        if ($ps.HadErrors -and $ps.Streams.Error.Count -gt 0) {
+        if ($ps.HadErrors -and (Get-LauncherSafeCount $ps.Streams.Error) -gt 0) {
             throw $ps.Streams.Error[0]
         }
-        if ($null -eq $res -or $res.Count -eq 0) { return $null }
-        if ($res.Count -eq 1) { return $res[0] }
+        $resCount = Get-LauncherSafeCount $res
+        if ($resCount -eq 0) { return $null }
+        if ($resCount -eq 1) { return $res[0] }
         return @($res)
     }
     finally {
@@ -386,8 +396,8 @@ function New-LauncherTable {
         [string[]]$Rows
     )
     $t = New-Object System.Windows.Forms.TableLayoutPanel
-    $t.ColumnCount = $Columns.Count
-    $t.RowCount = $Rows.Count
+    $t.ColumnCount = Get-LauncherSafeCount $Columns
+    $t.RowCount = Get-LauncherSafeCount $Rows
     $t.Margin = New-Object System.Windows.Forms.Padding(0)
     $makeStyle = {
         param([string]$Spec, [bool]$IsColumn)
@@ -1273,7 +1283,7 @@ function New-AnalyzerLauncherForm {
             }
             if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
                 $picked = @($dlg.FileNames)
-                if ($picked.Count -gt 0) {
+                if ((Get-LauncherSafeCount $picked) -gt 0) {
                     & $st.AddFilesToList $st $ctx.ListBox $picked
                     $st.LastBrowseDir = Split-Path -Parent $picked[0]
                     & $st.RefreshUi $st
@@ -1287,8 +1297,9 @@ function New-AnalyzerLauncherForm {
         param($sender, $e)
         $ctx = $sender.Tag
         $lb = $ctx.ListBox
-        if ($lb.SelectedIndices.Count -eq 0) { return }
-        for ($i = $lb.SelectedIndices.Count - 1; $i -ge 0; $i--) {
+        $selIdxCnt = Get-LauncherSafeCount $lb.SelectedIndices
+        if ($selIdxCnt -eq 0) { return }
+        for ($i = $selIdxCnt - 1; $i -ge 0; $i--) {
             $lb.Items.RemoveAt($lb.SelectedIndices[$i])
         }
         & $ctx.State.RefreshUi $ctx.State
@@ -1479,7 +1490,7 @@ function New-AnalyzerLauncherForm {
             & $addFilesToList $state $lstAfter  $initAfter
             $txtManifestPath.Text = $initManifest
 
-            if ($initPkgs.Count -gt 0) { $txtAppPackages.Text = ($initPkgs -join ', ') }
+            if ((Get-LauncherSafeCount $initPkgs) -gt 0) { $txtAppPackages.Text = ($initPkgs -join ', ') }
             $txtConfigPath.Text = $initConfig
             $txtOutputPath.Text = $initOutput
 
@@ -1511,7 +1522,7 @@ function New-AnalyzerLauncherForm {
             if (-not [string]::IsNullOrEmpty($initManifest)) {
                 $tabInput.SelectedIndex = 3
             }
-            elseif (($lstBefore.Items.Count + $lstDuring.Items.Count + $lstAfter.Items.Count) -gt 0) {
+            elseif (((Get-LauncherSafeCount $lstBefore.Items) + (Get-LauncherSafeCount $lstDuring.Items) + (Get-LauncherSafeCount $lstAfter.Items)) -gt 0) {
                 $tabInput.SelectedIndex = 2
             }
             elseif (-not [string]::IsNullOrEmpty($initInputDir)) {

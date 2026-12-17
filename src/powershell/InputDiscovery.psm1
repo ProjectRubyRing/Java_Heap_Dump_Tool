@@ -1,6 +1,15 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
+function Get-InputSafeCount {
+    param($Value)
+    if ($null -eq $Value) { return 0 }
+    if ($Value -is [System.Collections.ICollection]) { return $Value.Count }
+    $p = $Value.PSObject.Properties['Count']
+    if ($null -ne $p -and $null -ne $p.Value) { return [int]$p.Value }
+    return @($Value).Count
+}
+
 <#
 .SYNOPSIS
     HPROF (.hprof / .hprof.gz) および GC.class_histogram (.txt / .txt.gz) の
@@ -386,7 +395,8 @@ function Get-SnapshotInputs {
     #  - only one side labelled Before/After: keep that label, the other side becomes the opposite
     #  - no Before/After label (Unknown / During) or duplicated labels: earlier = Before, later = After
     #  - a warning is written whenever a phase is relabelled or the order is changed
-    if ($sorted.Count -eq 2) {
+    $sortedCount = Get-InputSafeCount $sorted
+    if ($sortedCount -eq 2) {
         $p0 = [string]$sorted[0].Phase
         $p1 = [string]$sorted[1].Phase
         $isBA0 = ($p0 -eq 'Before' -or $p0 -eq 'After')
@@ -428,15 +438,15 @@ function Get-SnapshotInputs {
     }
 
     # If all phases are Unknown and >= 2 snapshots exist, infer first=Before, middle=During, last=After
-    if ($sorted.Count -ge 2) {
+    if ($sortedCount -ge 2) {
         $anyKnown = $false
         foreach ($it in $sorted) {
             if ($it.Phase -ne 'Unknown') { $anyKnown = $true; break }
         }
         if (-not $anyKnown) {
             $sorted[0].Phase = 'Before'
-            $sorted[$sorted.Count - 1].Phase = 'After'
-            for ($i = 1; $i -lt ($sorted.Count - 1); $i++) {
+            $sorted[$sortedCount - 1].Phase = 'After'
+            for ($i = 1; $i -lt ($sortedCount - 1); $i++) {
                 $sorted[$i].Phase = 'During'
             }
         }

@@ -1,6 +1,15 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
+function Get-ZipSafeCount {
+    param($Value)
+    if ($null -eq $Value) { return 0 }
+    if ($Value -is [System.Collections.ICollection]) { return $Value.Count }
+    $p = $Value.PSObject.Properties['Count']
+    if ($null -ne $p -and $null -ne $p.Value) { return [int]$p.Value }
+    return @($Value).Count
+}
+
 <#
 .SYNOPSIS
     ZIP アーカイブ内のヒープダンプ (.hprof) / クラスヒストグラム (.txt) を自動認識し、
@@ -424,7 +433,7 @@ function Invoke-ZipArchiveScan {
 
         $fullDir = & $joinPrefix $localDir
         $fullNormPath = if ([string]::IsNullOrEmpty($PathPrefix)) { $norm } else { $PathPrefix + '/' + $norm }
-        $uniqueEntryKey = if ($NestedZipChain.Count -eq 0) { $entry.FullName } else { (($NestedZipChain -join '!') + '!' + $entry.FullName) }
+        $uniqueEntryKey = if ((Get-ZipSafeCount $NestedZipChain) -eq 0) { $entry.FullName } else { (($NestedZipChain -join '!') + '!' + $entry.FullName) }
 
         $mStrict = Resolve-ZipHeapDumpFileName -FileName $fileName
         if ($null -ne $mStrict) {
@@ -543,7 +552,7 @@ function Find-ZipHeapDumpTargets {
                 if ($IsPerfLayout) { $anc.IsPerfLayout = $true }
             }
 
-            if ($perfFolderDirs.Count -gt 0) {
+            if ((Get-ZipSafeCount $perfFolderDirs) -gt 0) {
                 # ルール 1: perf ディレクトリ配下 (階層深さを問わず) の全対象ファイルを最寄りの perf ディレクトリ単位で収集
                 foreach ($hDir in $HprofMap.Keys) {
                     $perfBase = Get-ZipPerfAncestorDir -NormalizedDirPath $hDir
@@ -565,9 +574,9 @@ function Find-ZipHeapDumpTargets {
                     & $ensureAnchor $hDir $hDir $false
                 }
                 # .hprof が一切ない ZIP で同一フォルダに 2 件以上のヒストグラムがあれば比較対象とする
-                if ($AllowHistogramOnlyFallback -and $anchors.Count -eq 0) {
+                if ($AllowHistogramOnlyFallback -and (Get-ZipSafeCount $anchors) -eq 0) {
                     foreach ($tDir in $HistoMap.Keys) {
-                        if ($HistoMap[$tDir].Count -ge 2) {
+                        if ((Get-ZipSafeCount $HistoMap[$tDir]) -ge 2) {
                             & $ensureAnchor $tDir $tDir $false
                         }
                     }
@@ -595,7 +604,7 @@ function Find-ZipHeapDumpTargets {
                     }
                 }
 
-                if ($collected.Count -eq 0) { continue }
+                if ((Get-ZipSafeCount $collected) -eq 0) { continue }
 
                 $displayFolder = if ([string]::IsNullOrEmpty($anc.BaseDir)) { '(ZIPルート)' } else { $anc.BaseDir }
                 $sortedItems = @($collected | Sort-Object `
@@ -657,7 +666,7 @@ function Find-ZipHeapDumpTargets {
         $groupList = @(& $buildGroups $strictHprofByDir $strictHistoByDir $false)
 
         # 標準命名規則で 0 件の場合、一般的な .hprof / .hprof.gz / ヒストグラムへフォールバック
-        if ($groupList.Count -eq 0) {
+        if ((Get-ZipSafeCount $groupList) -eq 0) {
             $mergedHprof = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
             $mergedHisto = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
             foreach ($srcMap in @($strictHprofByDir, $fallbackHprofByDir)) {
@@ -702,7 +711,7 @@ function Get-DefaultZipSelectedItems {
         [Parameter(Mandatory = $true)]
         $DiscoveryResult
     )
-    if ($null -eq $DiscoveryResult -or $null -eq $DiscoveryResult.Groups -or @($DiscoveryResult.Groups).Count -eq 0) {
+    if ($null -eq $DiscoveryResult -or (Get-ZipSafeCount $DiscoveryResult.Groups) -eq 0) {
         return @()
     }
     return @($DiscoveryResult.Groups[0].Items)
@@ -731,11 +740,12 @@ function Invoke-OnStaThread {
             [void]$ps.AddArgument($arg)
         }
         $res = $ps.Invoke()
-        if ($ps.HadErrors -and $ps.Streams.Error.Count -gt 0) {
+        if ($ps.HadErrors -and (Get-ZipSafeCount $ps.Streams.Error) -gt 0) {
             throw $ps.Streams.Error[0]
         }
-        if ($null -eq $res -or $res.Count -eq 0) { return $null }
-        if ($res.Count -eq 1) { return $res[0] }
+        $resCount = Get-ZipSafeCount $res
+        if ($resCount -eq 0) { return $null }
+        if ($resCount -eq 1) { return $res[0] }
         return @($res)
     }
     finally {
@@ -806,8 +816,8 @@ function New-ZipTargetSelectionForm {
     Add-Type -AssemblyName System.Drawing
     [System.Windows.Forms.Application]::EnableVisualStyles()
 
-    $groups = @($DiscoveryResult.Groups)
-    $allItems = @($DiscoveryResult.AllItems)
+    $groups = if ($null -ne $DiscoveryResult.Groups) { @($DiscoveryResult.Groups) } else { @() }
+    $allItems = if ($null -ne $DiscoveryResult.AllItems) { @($DiscoveryResult.AllItems) } else { @() }
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'ZIP 解析対象の選択 - Java Heap Dump Analyzer'
@@ -834,7 +844,7 @@ function New-ZipTargetSelectionForm {
     $toolTip.SetToolTip($lblZip, $DiscoveryResult.ZipPath)
 
     $lblInfo = New-Object System.Windows.Forms.Label
-    $lblInfo.Text = ('検出結果: {0} フォルダ / {1} ファイル  (解析したいファイルにチェックを入れて「解析開始」をクリックしてください)' -f $groups.Count, $allItems.Count)
+    $lblInfo.Text = ('検出結果: {0} フォルダ / {1} ファイル  (解析したいファイルにチェックを入れて「解析開始」をクリックしてください)' -f (Get-ZipSafeCount $groups), (Get-ZipSafeCount $allItems))
     $lblInfo.ForeColor = [System.Drawing.Color]::DimGray
     $lblInfo.AutoSize = $true
     $lblInfo.Location = New-Object System.Drawing.Point(12, 32)
@@ -860,8 +870,8 @@ function New-ZipTargetSelectionForm {
     $cmbFolder.Anchor = ([System.Windows.Forms.AnchorStyles]::Top -bor [System.Windows.Forms.AnchorStyles]::Left)
 
     $folderFilterKeys = New-Object 'System.Collections.Generic.List[string]'
-    if ($groups.Count -gt 1) {
-        [void]$cmbFolder.Items.Add(('すべてのフォルダ ({0} 件)' -f $groups.Count))
+    if ((Get-ZipSafeCount $groups) -gt 1) {
+        [void]$cmbFolder.Items.Add(('すべてのフォルダ ({0} 件)' -f (Get-ZipSafeCount $groups)))
         $folderFilterKeys.Add('__ALL__')
     }
     foreach ($g in $groups) {
@@ -1002,7 +1012,7 @@ function New-ZipTargetSelectionForm {
             if ($null -eq $lvi -or $null -eq $lvi.Tag) { continue }
             if ($lvi.Checked) { $checked.Add($lvi) }
         }
-        $cnt = $checked.Count
+        $cnt = Get-ZipSafeCount $checked
         if ($cnt -eq 0) {
             $st.SummaryLabel.Text = '解析対象を 1 件以上選択してください'
             $st.SummaryLabel.ForeColor = [System.Drawing.Color]::Firebrick
@@ -1027,7 +1037,7 @@ function New-ZipTargetSelectionForm {
 
         $sizeText = Format-ZipByteSize -Bytes $totalBytes
         $msg = '選択中: {0} 件 (Before: {1} / After: {2} | HPROF: {3}, Histogram: {4} | 展開サイズ: {5})' -f $cnt, $bCnt, $aCnt, $hCnt, $tCnt, $sizeText
-        if ($folderSet.Count -gt 1) {
+        if ((Get-ZipSafeCount $folderSet) -gt 1) {
             $msg += '  ※ 複数フォルダが選択されています'
             $st.SummaryLabel.ForeColor = [System.Drawing.Color]::DarkOrange
         }
@@ -1102,9 +1112,9 @@ function New-ZipTargetSelectionForm {
         $st = $sender.Tag
         if ($st.IsUpdating) { return }
         $idx = $sender.SelectedIndex
-        if ($idx -lt 0 -or $idx -ge $st.FolderFilterKeys.Length) { return }
-        $key = $st.FolderFilterKeys[$idx]
-        $defBase = if ($st.Groups.Count -gt 0) { $st.Groups[0].BaseDir } else { '' }
+        if ($idx -lt 0 -or $idx -ge (Get-ZipSafeCount $st.FolderFilterKeys)) { return }
+        $key = @($st.FolderFilterKeys)[$idx]
+        $defBase = if ((Get-ZipSafeCount $st.Groups) -gt 0) { @($st.Groups)[0].BaseDir } else { '' }
         & $st.PopulateList $st $key $defBase
     })
 
@@ -1143,7 +1153,7 @@ function New-ZipTargetSelectionForm {
             if ($lvi.Checked) { [void]$checkedDirs.Add($lvi.Tag.BaseDir) }
         }
         $scopeDir = $null
-        if ($checkedDirs.Count -eq 1) {
+        if ((Get-ZipSafeCount $checkedDirs) -eq 1) {
             foreach ($d in $checkedDirs) { $scopeDir = $d }
             $hasTargetInScope = $false
             foreach ($lvi in $st.ListView.Items) {
@@ -1188,11 +1198,11 @@ function New-ZipTargetSelectionForm {
 
     # 初期表示: すべてのフォルダを表示しつつ、先頭フォルダのファイル群を既定選択
     $state.IsUpdating = $true
-    if ($cmbFolder.Items.Count -gt 0) { $cmbFolder.SelectedIndex = 0 }
+    if ((Get-ZipSafeCount $cmbFolder.Items) -gt 0) { $cmbFolder.SelectedIndex = 0 }
     $state.IsUpdating = $false
 
-    $initialFilter = if ($state.FolderFilterKeys.Length -gt 0) { $state.FolderFilterKeys[0] } else { '__ALL__' }
-    $firstBase = if ($groups.Count -gt 0) { $groups[0].BaseDir } else { $null }
+    $initialFilter = if ((Get-ZipSafeCount $state.FolderFilterKeys) -gt 0) { @($state.FolderFilterKeys)[0] } else { '__ALL__' }
+    $firstBase = if ((Get-ZipSafeCount $groups) -gt 0) { $groups[0].BaseDir } else { $null }
     & $populateList $state $initialFilter $firstBase
 
     $form.Add_Shown({
@@ -1200,7 +1210,7 @@ function New-ZipTargetSelectionForm {
         $st = $sender.Tag
         $st.IsShown = $true
         # 最終列 (ZIP 内パス) は残り幅いっぱいに広げ、長いパスが切れないようにする
-        try { $st.ListView.Columns[$st.ListView.Columns.Count - 1].Width = -2 } catch {}
+        try { $colCnt = Get-ZipSafeCount $st.ListView.Columns; if ($colCnt -gt 0) { $st.ListView.Columns[$colCnt - 1].Width = -2 } } catch {}
         & $st.UpdateSummary $st
         $sender.Activate()
         $sender.TopMost = $false
@@ -1210,7 +1220,7 @@ function New-ZipTargetSelectionForm {
         param($sender, $e)
         if ($sender.DialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
             $st = $sender.Tag
-            if ($st.ListView.CheckedItems.Count -eq 0) {
+            if ((Get-ZipSafeCount $st.ListView.CheckedItems) -eq 0) {
                 # 未選択のまま「解析開始」が押された場合は閉じず、サマリー欄の注意表示で知らせる
                 & $st.UpdateSummary $st
                 $e.Cancel = $true
@@ -1291,7 +1301,7 @@ function Expand-ZipSelectedTargets {
     )
 
     $targets = @($SelectedTargets)
-    if ($targets.Count -eq 0) {
+    if ((Get-ZipSafeCount $targets) -eq 0) {
         throw '展開する解析対象が選択されていません。'
     }
 
@@ -1364,7 +1374,7 @@ function Expand-ZipSelectedTargets {
             $openedNested = New-Object 'System.Collections.Generic.List[object]'
             try {
                 $entry = $null
-                if ($nestedChain.Count -eq 0) {
+                if ((Get-ZipSafeCount $nestedChain) -eq 0) {
                     if (-not $entryMap.ContainsKey($t.EntryFullName)) {
                         throw ("ZIP 内にエントリが見つかりません: {0}" -f $t.EntryFullName)
                     }
@@ -1410,7 +1420,7 @@ function Expand-ZipSelectedTargets {
                 }
             }
             finally {
-                for ($oi = $openedNested.Count - 1; $oi -ge 0; $oi--) {
+                for ($oi = (Get-ZipSafeCount $openedNested) - 1; $oi -ge 0; $oi--) {
                     $o = $openedNested[$oi]
                     if ($null -ne $o.Zip) { try { $o.Zip.Dispose() } catch {} }
                     if (-not [string]::IsNullOrEmpty($o.TempPath) -and (Test-Path -LiteralPath $o.TempPath)) {

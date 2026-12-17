@@ -1,6 +1,15 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 
+function Get-ComSafeCount {
+    param($Value)
+    if ($null -eq $Value) { return 0 }
+    if ($Value -is [System.Collections.ICollection]) { return $Value.Count }
+    $p = $Value.PSObject.Properties['Count']
+    if ($null -ne $p -and $null -ne $p.Value) { return [int]$p.Value }
+    return @($Value).Count
+}
+
 <#
 .SYNOPSIS
     Windows 11 / PowerShell 5.1 向け Microsoft Excel COM オートメーションによる
@@ -439,12 +448,12 @@ function Set-ExcelSheetPrintAndView {
 # ---------------------------------------------------------------------------
 function New-ComTopSuspectMatrix {
     param([Parameter(Mandatory = $true)]$Report)
-    $topN = [Math]::Min(10, $Report.LeakSuspects.Count)
+    $topN = [Math]::Min(10, (Get-ComSafeCount $Report.LeakSuspects))
     if ($topN -le 0) { return $null }
     $mat2 = New-Object 'object[,]' $topN, 10
     for ($i = 0; $i -lt $topN; $i++) {
         $x = $Report.LeakSuspects[$i]
-        $sn = if ($x.ClassName.Length -gt 42) { '...' + $x.ClassName.Substring($x.ClassName.Length - 39) } else { $x.ClassName }
+        $clsName = if ($null -ne $x.ClassName) { [string]$x.ClassName } else { '' }; $sn = if ($clsName.Length -gt 42) { '...' + $clsName.Substring($clsName.Length - 39) } else { $clsName }
         $mat2[$i, 0] = Protect-ExcelCellText $sn
         $mat2[$i, 1] = $x.Layer
         $mat2[$i, 2] = $x.LeakScore
@@ -461,7 +470,7 @@ function New-ComTopSuspectMatrix {
 
 function New-ComSuspectRankingMatrix {
     param([Parameter(Mandatory = $true)]$Report)
-    $susCnt = $Report.LeakSuspects.Count
+    $susCnt = Get-ComSafeCount $Report.LeakSuspects
     if ($susCnt -le 0) { return $null }
     $mat = New-Object 'object[,]' $susCnt, 18
     for ($i = 0; $i -lt $susCnt; $i++) {
@@ -491,8 +500,8 @@ function New-ComSuspectRankingMatrix {
 
 function New-ComTimeSeriesMatrix {
     param([Parameter(Mandatory = $true)]$Report)
-    $sCount = $Report.Snapshots.Count
-    $tsCnt = $Report.TimeSeriesRows.Count
+    $sCount = Get-ComSafeCount $Report.Snapshots
+    $tsCnt = Get-ComSafeCount $Report.TimeSeriesRows
     if ($tsCnt -le 0) { return $null }
     $tsTotalCols = 6 + ($sCount * 2) + 5
     $mat3 = New-Object 'object[,]' $tsCnt, $tsTotalCols
@@ -580,15 +589,15 @@ function Export-HeapAnalysisExcelCom {
         [void]$sheetsToRelease.Add($ws01)
 
         # デフォルトの余分なシートがあれば削除
-        while ($wb.Worksheets.Count -gt 1) {
-            $extra = $wb.Worksheets.Item($wb.Worksheets.Count)
+        while ((Get-ComSafeCount $wb.Worksheets) -gt 1) {
+            $extra = $wb.Worksheets.Item((Get-ComSafeCount $wb.Worksheets))
             $extra.Delete()
             Release-ComObjectSafe $extra
         }
 
         $addSheet = {
             param([string]$Name)
-            $last = $wb.Worksheets.Item($wb.Worksheets.Count)
+            $last = $wb.Worksheets.Item((Get-ComSafeCount $wb.Worksheets))
             $s = $wb.Worksheets.Add([System.Reflection.Missing]::Value, $last)
             $s.Name = $Name
             [void]$sheetsToRelease.Add($s)
@@ -608,7 +617,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 01: エグゼクティブサマリー
         # =====================================================================
-        $warListStr = if ($Report.DetectedWars.Count -gt 0) { [string]::Join(', ', $Report.DetectedWars.ToArray()) } else { '(自動検出なし / パッケージ指定判定)' }
+        $warListStr = if ((Get-ComSafeCount $Report.DetectedWars) -gt 0) { [string]::Join(', ', @($Report.DetectedWars)) } else { '(自動検出なし / パッケージ指定判定)' }
         Set-ExcelBanner -Sheet $ws01 `
             -Title 'Java ヒープダンプ / メモリリーク分析レポート (エグゼクティブサマリー)' `
             -Subtitle ("対象環境: {0} | 出力日時: {1} | 検出WAR: {2}" -f $Report.EnvironmentName, $Report.GeneratedAtLocal.ToString('yyyy-MM-dd HH:mm:ss'), $warListStr) `
@@ -620,7 +629,7 @@ function Export-HeapAnalysisExcelCom {
             @{ C1 = 3; C2 = 4; Label = '総ヒープ純増 (Before→After)'; Value = $(if ($Report.HasComparableShallow) { ("{0:+0.00;-0.00;0.00} MB ({1:0.0}→{2:0.0} MB)" -f (ConvertTo-MbValue $Report.NetTotalHeapGrowthBytes), (ConvertTo-MbValue $Report.BaselineTotalBytes), (ConvertTo-MbValue $Report.FinalTotalBytes)) } else { 'N/A' }); Verdict = '' },
             @{ C1 = 5; C2 = 6; Label = '試験後 残存率 (Unreclaimed)'; Value = $(if ($Report.HasTotalUnreclaimedRatio) { "{0:0.0}%" -f ($Report.TotalUnreclaimedRatio * 100.0) } else { 'N/A (2時点/単一)' }); Verdict = $(if ($Report.HasTotalUnreclaimedRatio -and $Report.TotalUnreclaimedRatio -ge 0.70) { 'CRITICAL' } else { '' }) },
             @{ C1 = 7; C2 = 8; Label = 'WAR/APP領域 純増'; Value = $(if ($Report.HasComparableShallow) { ("{0:+0.00;-0.00;0.00} MB (最終 {1:0.00} MB)" -f (ConvertTo-MbValue $Report.NetWarGrowthBytes), (ConvertTo-MbValue $Report.FinalWarBytes)) } else { 'N/A' }); Verdict = '' },
-            @{ C1 = 9; C2 = 10; Label = '検出された主要リスク件数'; Value = ("{0} 件 (分析スナップショット: {1})" -f $Report.Findings.Count, $Report.Snapshots.Count); Verdict = '' }
+            @{ C1 = 9; C2 = 10; Label = '検出された主要リスク件数'; Value = ("{0} 件 (分析スナップショット: {1})" -f (Get-ComSafeCount $Report.Findings), (Get-ComSafeCount $Report.Snapshots)); Verdict = '' }
         )
         $ws01.Rows.Item(4).RowHeight = 20
         $ws01.Rows.Item(5).RowHeight = 36
@@ -671,7 +680,7 @@ function Export-HeapAnalysisExcelCom {
         }
 
         # Row 6: 分析モード注記 (2時点 Before/After 比較など)。通常の時系列入力では出力しない。
-        if ($null -ne $Report.AnalysisNotes -and $Report.AnalysisNotes.Count -gt 0) {
+        if ((Get-ComSafeCount $Report.AnalysisNotes) -gt 0) {
             $noteRng = $ws01.Range('A6:J6')
             $noteRng.Merge()
             $noteRng.Value2 = Protect-ExcelCellText ('【分析モード注記】 ' + [string]::Join(' / ', $Report.AnalysisNotes.ToArray()))
@@ -694,7 +703,7 @@ function Export-HeapAnalysisExcelCom {
         $ws01.Range('I8:J8').Merge()
 
         $r01 = 9
-        if ($Report.Findings.Count -eq 0) {
+        if ((Get-ComSafeCount $Report.Findings) -eq 0) {
             $m = $ws01.Range("A${r01}:J${r01}")
             $m.Merge()
             $m.Value2 = '顕著なメモリリーク所見は検出されませんでした。詳細は各シートを確認してください。'
@@ -739,7 +748,7 @@ function Export-HeapAnalysisExcelCom {
         Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('スナップショット', 'フェーズ', '種別', '総ヒープ(MB)', 'WAR/APP(MB)', 'JBoss EAP(MB)', '3rdParty(MB)', 'JDK(MB)', 'インスタンス数', '取得日時(UTC)') -FontName $FontName -RowHeight 24
         $r01++
         $trendStart = $r01
-        $sCount = $Report.Snapshots.Count
+        $sCount = Get-ComSafeCount $Report.Snapshots
         if ($sCount -gt 0) {
             $mat = New-Object 'object[,]' $sCount, 10
             for ($i = 0; $i -lt $sCount; $i++) {
@@ -772,7 +781,7 @@ function Export-HeapAnalysisExcelCom {
         Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('クラス名(短縮)', 'レイヤー', 'スコア', 'リスク', '純増(MB)', 'Retained(MB)', 'Before(MB)', 'During Peak(MB)', 'After(MB)', '残存率') -FontName $FontName -RowHeight 24
         $r01++
         $topStart = $r01
-        $topN = [Math]::Min(10, $Report.LeakSuspects.Count)
+        $topN = [Math]::Min(10, (Get-ComSafeCount $Report.LeakSuspects))
         if ($topN -gt 0) {
             $mat2 = New-ComTopSuspectMatrix -Report $Report
             $tr2 = Write-ExcelBulkMatrix -Sheet $ws01 -StartRow $topStart -StartCol 1 -Matrix $mat2 -FontName $FontName
@@ -853,7 +862,7 @@ function Export-HeapAnalysisExcelCom {
                     $ch2.ChartType = $script:XL_BAR_CLUSTERED
                     $ch2.HasTitle = $true
                     $ct2 = $ch2.ChartTitle
-                    $hasRetainedSeries = @($Report.LeakSuspects | Select-Object -First 10 | Where-Object { $_.HasLatestRetained }).Count -gt 0
+                    $hasRetainedSeries = (Get-ComSafeCount ($Report.LeakSuspects | Select-Object -First 10 | Where-Object { $_.HasLatestRetained })) -gt 0
                     $ct2.Text = if ($hasRetainedSeries) { 'リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)' } else { 'リーク容疑クラス TOP10: 純増(MB)' }
                     $ch2.HasLegend = $true
                     $lg2 = $ch2.Legend
@@ -905,7 +914,7 @@ function Export-HeapAnalysisExcelCom {
             '推定保持元 (Holder)', 'GC Root 最短経路 / 診断コメント'
         ) -FontName $FontName -RowHeight 28
 
-        $susCnt = $Report.LeakSuspects.Count
+        $susCnt = Get-ComSafeCount $Report.LeakSuspects
         if ($susCnt -gt 0) {
             $mat = New-ComSuspectRankingMatrix -Report $Report
             $r02End = 4 + $susCnt
@@ -952,7 +961,7 @@ function Export-HeapAnalysisExcelCom {
         foreach ($h in @("Before→During`n差分(MB)", "During→After`n差分(MB)", "Before→After`n純増(MB)", '試験後残存率', '単調増加率')) { $tsHeaders.Add($h) }
         Set-ExcelTableHeader -Sheet $ws03 -Row 4 -Headers $tsHeaders.ToArray() -FontName $FontName -RowHeight 30
 
-        $tsCnt = $Report.TimeSeriesRows.Count
+        $tsCnt = Get-ComSafeCount $Report.TimeSeriesRows
         if ($tsCnt -gt 0) {
             $mat3 = New-ComTimeSeriesMatrix -Report $Report
             $r03End = 4 + $tsCnt
@@ -997,8 +1006,8 @@ function Export-HeapAnalysisExcelCom {
         ) -FontName $FontName -RowHeight 26
 
         $r04End = 4
-        if ($null -ne $hp -and $hp.TopDominators.Count -gt 0) {
-            $n04 = $hp.TopDominators.Count
+        $n04 = if ($null -ne $hp) { Get-ComSafeCount $hp.TopDominators } else { 0 }
+        if ($n04 -gt 0) {
             $mat4 = New-Object 'object[,]' $n04, 13
             for ($i = 0; $i -lt $n04; $i++) {
                 $d = $hp.TopDominators[$i]
@@ -1047,8 +1056,9 @@ function Export-HeapAnalysisExcelCom {
         Set-ExcelTableHeader -Sheet $ws05 -Row $r05 -Headers @('Module / WAR名', 'WAR判定', '重複インスタンス数', 'ClassLoaderクラス', 'Object ID', 'ロード済クラス数', 'インスタンス数', 'Shallow (MB)', 'Retained (MB)', '占有(%)', '診断 / GC Root経路') -FontName $FontName -RowHeight 24
         $r05++
 
-        if ($null -ne $hp -and $hp.ClassLoaders.Count -gt 0) {
-            $nCl = [Math]::Min($hp.ClassLoaders.Count, 150)
+        $nClRaw = if ($null -ne $hp) { Get-ComSafeCount $hp.ClassLoaders } else { 0 }
+        if ($nClRaw -gt 0) {
+            $nCl = [Math]::Min($nClRaw, 150)
             $matCl = New-Object 'object[,]' $nCl, 11
             for ($i = 0; $i -lt $nCl; $i++) {
                 $cl = $hp.ClassLoaders[$i]
@@ -1085,8 +1095,8 @@ function Export-HeapAnalysisExcelCom {
         $r05++
         Set-ExcelTableHeader -Sheet $ws05 -Row $r05 -Headers @('レイヤー', 'クラス数', 'インスタンス数', 'Shallow (MB)', 'Shallow占有(%)', 'Retained (MB)') -FontName $FontName -RowHeight 24
         $r05++
-        if ($null -ne $hp -and $hp.LayerSummaries.Count -gt 0) {
-            $nL = $hp.LayerSummaries.Count
+        $nL = if ($null -ne $hp) { Get-ComSafeCount $hp.LayerSummaries } else { 0 }
+        if ($nL -gt 0) {
             $matL = New-Object 'object[,]' $nL, 6
             for ($i = 0; $i -lt $nL; $i++) {
                 $ls = $hp.LayerSummaries[$i]
@@ -1112,8 +1122,8 @@ function Export-HeapAnalysisExcelCom {
         $r05++
         Set-ExcelTableHeader -Sheet $ws05 -Row $r05 -Headers @('パッケージプレフィックス', 'レイヤー', 'クラス数', 'インスタンス数', 'Shallow (MB)', 'Shallow占有(%)', 'Retained (MB)') -FontName $FontName -RowHeight 24
         $r05++
-        if ($null -ne $hp -and $hp.PackageSummaries.Count -gt 0) {
-            $nP = $hp.PackageSummaries.Count
+        $nP = if ($null -ne $hp) { Get-ComSafeCount $hp.PackageSummaries } else { 0 }
+        if ($nP -gt 0) {
             $matP = New-Object 'object[,]' $nP, 7
             for ($i = 0; $i -lt $nP; $i++) {
                 $ps = $hp.PackageSummaries[$i]
@@ -1150,8 +1160,8 @@ function Export-HeapAnalysisExcelCom {
         $r06++
         Set-ExcelTableHeader -Sheet $ws06 -Row $r06 -Headers @('順位', 'レイヤー', '保持元クラス', 'Staticフィールド名', 'ClassLoader', '保持対象クラス', 'Object ID', 'Shallow (MB)', 'Retained (MB)', '占有(%)', '診断コメント') -FontName $FontName -RowHeight 24
         $r06++
-        if ($null -ne $hp -and $hp.StaticHolders.Count -gt 0) {
-            $nS = $hp.StaticHolders.Count
+        $nS = if ($null -ne $hp) { Get-ComSafeCount $hp.StaticHolders } else { 0 }
+        if ($nS -gt 0) {
             $matS = New-Object 'object[,]' $nS, 11
             for ($i = 0; $i -lt $nS; $i++) {
                 $sh = $hp.StaticHolders[$i]
@@ -1187,8 +1197,8 @@ function Export-HeapAnalysisExcelCom {
         $r06++
         Set-ExcelTableHeader -Sheet $ws06 -Row $r06 -Headers @('順位', 'Object ID', 'コレクション型', '要素数(size)', '配列容量', '空きスロット率', 'Retained (MB)', '占有(%)', '保持元クラス・フィールド', '格納要素サンプル型', 'GC Root 経路') -FontName $FontName -RowHeight 24
         $r06++
-        if ($null -ne $hp -and $hp.OversizedCollections.Count -gt 0) {
-            $nC = $hp.OversizedCollections.Count
+        $nC = if ($null -ne $hp) { Get-ComSafeCount $hp.OversizedCollections } else { 0 }
+        if ($nC -gt 0) {
             $matC = New-Object 'object[,]' $nC, 11
             for ($i = 0; $i -lt $nC; $i++) {
                 $cd = $hp.OversizedCollections[$i]
@@ -1234,8 +1244,8 @@ function Export-HeapAnalysisExcelCom {
         $r07++
         Set-ExcelTableHeader -Sheet $ws07 -Row $r07 -Headers @('リスク', 'スレッド名', 'Workerスレッド', 'ThreadLocal Key クラス', '保持値(Value) クラス', 'Valueレイヤー', 'Retained (MB)', 'スレッド実行スタック先頭', '診断・対策') -FontName $FontName -RowHeight 24
         $r07++
-        if ($null -ne $hp -and $hp.ThreadLocals.Count -gt 0) {
-            $nTl = $hp.ThreadLocals.Count
+        $nTl = if ($null -ne $hp) { Get-ComSafeCount $hp.ThreadLocals } else { 0 }
+        if ($nTl -gt 0) {
             $matTl = New-Object 'object[,]' $nTl, 9
             for ($i = 0; $i -lt $nTl; $i++) {
                 $tl = $hp.ThreadLocals[$i]
@@ -1268,8 +1278,8 @@ function Export-HeapAnalysisExcelCom {
         $r07++
         Set-ExcelTableHeader -Sheet $ws07 -Row $r07 -Headers @('リスク', 'カテゴリ', '対象クラス / モジュール', 'インスタンス数', 'Shallow (MB)', 'Retained (MB)', 'ネイティブ/Direct (MB)', '検出詳細', '推奨対策') -FontName $FontName -RowHeight 24
         $r07++
-        if ($null -ne $hp -and $hp.JBossDiagnostics.Count -gt 0) {
-            $nJ = $hp.JBossDiagnostics.Count
+        $nJ = if ($null -ne $hp) { Get-ComSafeCount $hp.JBossDiagnostics } else { 0 }
+        if ($nJ -gt 0) {
             $matJ = New-Object 'object[,]' $nJ, 9
             for ($i = 0; $i -lt $nJ; $i++) {
                 $jd = $hp.JBossDiagnostics[$i]
@@ -1324,7 +1334,7 @@ function Export-HeapAnalysisExcelCom {
                 $mat8[$i, 9]  = ConvertTo-MbValue $s.WarAppBytes
                 $mat8[$i, 10] = $s.ClassCount
                 $mat8[$i, 11] = "{0} ({1:0.00}s)" -f $s.AnalysisMode, $s.ParseSeconds
-                $mat8[$i, 12] = if ($s.Warnings.Count -gt 0) { Protect-ExcelCellText ([string]::Join(' / ', $s.Warnings.ToArray())) } else { '-' }
+                $mat8[$i, 12] = if ((Get-ComSafeCount $s.Warnings) -gt 0) { Protect-ExcelCellText ([string]::Join(' / ', @($s.Warnings))) } else { '-' }
             }
             $r08End = 4 + $sCount
             $rng8 = Write-ExcelBulkMatrix -Sheet $ws08 -StartRow 5 -StartCol 1 -Matrix $mat8 -FontName $FontName
@@ -1374,11 +1384,12 @@ function Export-HeapAnalysisExcelCom {
             @('Static / Collection リーク', 'WARクラスの static Map / List / Cache や @ApplicationScoped Bean に上限・TTLなしで要素が蓄積するパターン。', '06_Static保持_コレクション分析で要素数・空きスロット率・保持元フィールドを確認。', 'Caffeine / Infinispan 等のサイズ上限・有効期限付きキャッシュへ置換する。'),
             @('ECS コンテナ OOMKill 対策', 'ヒープ以外(DirectByteBuffer / Metaspace / Native / Thread Stack)の増大でコンテナメモリ上限を超過しSIGKILL(Exit 137)される。', '07_JBoss_WAR特化診断の DirectByteBuffer容量、Zip/Inflater/Stream残存数を確認。', '-XX:MaxRAMPercentage=60〜75% かつ -XX:MaxDirectMemorySize を明示設定し、Stream/Zipのclose漏れを排除する。')
         )
-        $mat9 = New-Object 'object[,]' $guideRows.Count, 4
-        for ($i = 0; $i -lt $guideRows.Count; $i++) {
+        $guideRowCount = Get-ComSafeCount $guideRows
+        $mat9 = New-Object 'object[,]' $guideRowCount, 4
+        for ($i = 0; $i -lt $guideRowCount; $i++) {
             for ($c = 0; $c -lt 4; $c++) { $mat9[$i, $c] = $guideRows[$i][$c] }
         }
-        $r09End = 4 + $guideRows.Count
+        $r09End = 4 + $guideRowCount
         $rng9 = Write-ExcelBulkMatrix -Sheet $ws09 -StartRow 5 -StartCol 1 -Matrix $mat9 -FontName $FontName
         $rng9.WrapText = $true
         Release-ComObjectSafe $rng9
