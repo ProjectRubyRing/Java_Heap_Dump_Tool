@@ -27,6 +27,10 @@ namespace JavaHeapDumpTool
             BuildSheet07JBossWarDiagnostics(wb, report);
             BuildSheet08SnapshotAudit(wb, report);
             BuildSheet09Guide(wb, report);
+            if (report.EclipseMatResult != null && report.EclipseMatResult.HasData)
+            {
+                BuildSheet10EclipseMatAnalysis(wb, report);
+            }
 
             wb.Save(outputPath);
         }
@@ -933,6 +937,172 @@ namespace JavaHeapDumpTool
             ws.SetColumnWidth(2, 44);
             ws.SetColumnWidth(3, 38);
             ws.SetColumnWidth(4, 52);
+        }
+
+        // =====================================================================
+        // Sheet 10: Eclipse MAT 詳細比較分析結果 (Before vs. After)
+        // =====================================================================
+        private static void BuildSheet10EclipseMatAnalysis(OpenXmlWorkbookWriter wb, CombinedAnalysisReport r)
+        {
+            EclipseMatComparisonResult mat = r.EclipseMatResult;
+            XlsxSheet ws = wb.AddSheet("10_Eclipse_MAT分析結果", "D4D4D4");
+
+            string sub = string.Format(
+                "実行エンジン: Eclipse MAT ({0}) | Before: {1} | After: {2} | 所要時間: {3:0.0}秒 | suspects2差分比較: {4}",
+                string.IsNullOrEmpty(mat.LauncherUsed) ? "Batch" : mat.LauncherUsed,
+                string.IsNullOrEmpty(mat.BeforeHprofFile) ? "(なし)" : mat.BeforeHprofFile,
+                string.IsNullOrEmpty(mat.AfterHprofFile) ? "(なし)" : mat.AfterHprofFile,
+                mat.ExecutionSeconds,
+                mat.HasSuspects2Comparison ? "実施済" : "未実施");
+
+            WriteBanner(ws,
+                "Eclipse MAT (Memory Analyzer Tool) 詳細解析・試験前後比較レポート",
+                sub,
+                8);
+
+            int row = 4;
+            // Execution metadata / notice bar
+            string matNote = string.Format("Eclipse MAT 配置パス: {0} | ステータス: {1}",
+                mat.MatInstallPath, mat.Status);
+            if (mat.Notes != null && mat.Notes.Count > 0)
+            {
+                matNote += " | " + string.Join(" / ", mat.Notes.ToArray());
+            }
+            ws.SetCell(row, 1, matNote, XlsxCellStyle.BadgeLow);
+            for (int c = 2; c <= 8; c++) ws.SetCell(row, c, "", XlsxCellStyle.BadgeLow);
+            ws.MergeCells(row, 1, row, 8);
+            ws.SetRowHeight(row, 26);
+            row += 2;
+
+            // Section 1: System Overview Before vs. After Comparison
+            WriteSectionBar(ws, row, "1. Eclipse MAT システム概要 試験前後比較 (System Overview: Before vs. After)", 8);
+            row++;
+            string[] h1 = new string[] { "指標名 (Eclipse MAT)", "単位", "試験前 (Before)", "試験後 (After)", "差分 (After - Before)", "増減率", "評価・所見", "" };
+            for (int c = 0; c < 8; c++) ws.SetCell(row, c + 1, h1[c], XlsxCellStyle.TableHeader);
+            ws.MergeCells(row, 7, row, 8);
+            ws.SetRowHeight(row, 24);
+            row++;
+
+            if (mat.OverviewDeltas == null || mat.OverviewDeltas.Count == 0)
+            {
+                ws.SetCell(row, 1, "System Overview の比較指標は取得されませんでした。", XlsxCellStyle.DataText);
+                for (int c = 2; c <= 8; c++) ws.SetCell(row, c, "", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 8);
+                ws.SetRowHeight(row, 22);
+                row++;
+            }
+            else
+            {
+                for (int i = 0; i < mat.OverviewDeltas.Count; i++)
+                {
+                    EclipseMatMetricDelta d = mat.OverviewDeltas[i];
+                    bool z = (i % 2 == 1);
+                    ws.SetCell(row, 1, d.MetricName, XlsxCellStyle.BoldLabel);
+                    ws.SetCell(row, 2, d.Unit, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 3, d.BeforeDisplay, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 4, d.AfterDisplay, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 5, d.DeltaDisplay, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 6, d.ChangePercentDisplay, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 7, d.Assessment, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetCell(row, 8, "", z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.MergeCells(row, 7, row, 8);
+                    ws.SetRowHeight(row, 22);
+                    row++;
+                }
+            }
+
+            row++;
+            // Section 2: Leak Suspects (suspects2 + After + Before)
+            WriteSectionBar(ws, row, "2. Eclipse MAT リーク容疑者 (Leak Suspects / suspects2 試験前後比較)", 8);
+            row++;
+            string[] h2 = new string[] { "解析元レポート", "重要度", "容疑タイトル", "占有率(%)", "占有サイズ(MB)", "詳細説明 (Eclipse MAT 原文抜粋)", "", "キーワード / 関連クラス" };
+            for (int c = 0; c < 8; c++) ws.SetCell(row, c + 1, h2[c], XlsxCellStyle.TableHeader);
+            ws.MergeCells(row, 6, row, 7);
+            ws.SetRowHeight(row, 24);
+            row++;
+
+            if (mat.Suspects == null || mat.Suspects.Count == 0)
+            {
+                ws.SetCell(row, 1, "Eclipse MAT により顕著な Problem Suspect は検出されませんでした。", XlsxCellStyle.DataText);
+                for (int c = 2; c <= 8; c++) ws.SetCell(row, c, "", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 8);
+                ws.SetRowHeight(row, 22);
+                row++;
+            }
+            else
+            {
+                for (int i = 0; i < mat.Suspects.Count; i++)
+                {
+                    EclipseMatSuspectItem s = mat.Suspects[i];
+                    bool z = (i % 2 == 1);
+                    ws.SetCell(row, 1, s.SourceReport, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 2, s.Severity, RiskStyle(s.Severity));
+                    ws.SetCell(row, 3, s.Title, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    if (s.HasOccupiedPercent)
+                        ws.SetCell(row, 4, s.OccupiedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    else
+                        ws.SetCell(row, 4, NotApplicable, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    if (s.HasOccupiedBytes)
+                        ws.SetCell(row, 5, ToMb(s.OccupiedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    else
+                        ws.SetCell(row, 5, NotApplicable, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 6, s.Description, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.SetCell(row, 7, "", z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.MergeCells(row, 6, row, 7);
+                    ws.SetCell(row, 8, string.IsNullOrEmpty(s.Keywords) ? "-" : s.Keywords, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    ws.SetRowHeight(row, 66);
+                    row++;
+                }
+            }
+
+            row++;
+            // Section 3: Top Components / Top Consumers Before vs. After
+            WriteSectionBar(ws, row, "3. Eclipse MAT 上位コンポーネント / Top Consumers 試験前後比較 (純増順)", 8);
+            row++;
+            string[] h3 = new string[] { "順位", "分類", "コンポーネント / クラス名", "試験前 (MB)", "試験後 (MB)", "純増 (MB)", "試験後占有率", "変化判定 / 備考" };
+            for (int c = 0; c < 8; c++) ws.SetCell(row, c + 1, h3[c], XlsxCellStyle.TableHeader);
+            ws.SetRowHeight(row, 24);
+            row++;
+
+            if (mat.Components == null || mat.Components.Count == 0)
+            {
+                ws.SetCell(row, 1, "Top Components / Top Consumers の比較データは取得されませんでした。", XlsxCellStyle.DataText);
+                for (int c = 2; c <= 8; c++) ws.SetCell(row, c, "", XlsxCellStyle.DataText);
+                ws.MergeCells(row, 1, row, 8);
+                ws.SetRowHeight(row, 22);
+                row++;
+            }
+            else
+            {
+                for (int i = 0; i < mat.Components.Count; i++)
+                {
+                    EclipseMatComponentItem ci = mat.Components[i];
+                    bool z = (i % 2 == 1);
+                    ws.SetCell(row, 1, (double)ci.Rank, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    ws.SetCell(row, 2, ci.Category, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 3, ci.ComponentName, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                    if (ci.HasBefore)
+                        ws.SetCell(row, 4, ToMb(ci.BeforeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    else
+                        ws.SetCell(row, 4, NotApplicable, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    if (ci.HasAfter)
+                        ws.SetCell(row, 5, ToMb(ci.AfterBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                    else
+                        ws.SetCell(row, 5, NotApplicable, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    ws.SetCell(row, 6, ToMb(ci.DeltaBytes), z ? XlsxCellStyle.ZebraDeltaDecimal : XlsxCellStyle.DataDeltaDecimal);
+                    if (ci.HasAfterShare)
+                        ws.SetCell(row, 7, ci.AfterSharePercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    else
+                        ws.SetCell(row, 7, NotApplicable, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                    string noteText = string.IsNullOrEmpty(ci.DetailNote) ? ci.Status : (ci.Status + " (" + ci.DetailNote + ")");
+                    ws.SetCell(row, 8, noteText, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                    ws.SetRowHeight(row, 24);
+                    row++;
+                }
+            }
+
+            double[] widths = new double[] { 30, 14, 36, 15, 16, 24, 22, 34 };
+            for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
         }
     }
 }

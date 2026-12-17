@@ -63,6 +63,12 @@
 .PARAMETER MaxGraphObjects
     Dominator Tree をフル構築する最大オブジェクト数 (既定: 22,000,000)。
 
+.PARAMETER EclipseMatPath
+    Windows 11 環境に展開した Eclipse MAT (Memory Analyzer Tool 1.17.0) のフルパス (任意)。
+    展開先フォルダまたは ParseHeapDump.bat / MemoryAnalyzer.exe のフルパスを指定すると、
+    Eclipse MAT による詳細解析を実行して「10_Eclipse_MAT分析結果」シートを追加します。
+    指定パスに Eclipse MAT が配置されていない場合は警告を出力し、通常分析のみへフォールバックします。
+
 .PARAMETER ExcelEngine
     Excel 出力エンジン: Com (既定・Microsoft Excel COM), Auto (COM試行→OpenXml自動切替), OpenXml (Excel不要)。
 
@@ -101,6 +107,7 @@ param(
     [ValidateSet('Auto', 'Full', 'Pruned', 'Streaming')]
     [string]$AnalysisMode = '',
     [int]$MaxGraphObjects = 0,
+    [string]$EclipseMatPath = '',
     [ValidateSet('Com', 'Auto', 'OpenXml')]
     [string]$ExcelEngine = '',
     [switch]$NoCharts,
@@ -145,6 +152,7 @@ Import-Module (Join-Path $psModDir 'ZipInputDiscovery.psm1') -Force
 Import-Module (Join-Path $psModDir 'LauncherDialog.psm1')    -Force
 Import-Module (Join-Path $psModDir 'ExcelComReport.psm1')    -Force
 Import-Module (Join-Path $psModDir 'OpenXmlReport.psm1')     -Force
+Import-Module (Join-Path $psModDir 'EclipseMatRunner.psm1')  -Force
 
 Write-Host '========================================================================' -ForegroundColor Cyan
 Write-Host ' Java Heap Dump & Leak Analyzer (OpenJDK 21 / JBoss EAP 8.1.9 / ECS)' -ForegroundColor Cyan
@@ -163,6 +171,7 @@ $effectiveConfigPath         = $ConfigPath
 $effectiveAppPackagePrefixes = @($AppPackagePrefixes)
 $effectiveAnalysisMode       = $AnalysisMode
 $effectiveMaxGraphObjects    = $MaxGraphObjects
+$effectiveEclipseMatPath     = $EclipseMatPath
 $effectiveExcelEngine        = $ExcelEngine
 $effectiveNoCharts           = [bool]$NoCharts.IsPresent
 $effectiveExportJsonSummary  = [bool]$ExportJsonSummary.IsPresent
@@ -203,6 +212,7 @@ try {
                 AppPackagePrefixes = $effectiveAppPackagePrefixes
                 AnalysisMode       = $effectiveAnalysisMode
                 MaxGraphObjects    = $effectiveMaxGraphObjects
+                EclipseMatPath     = $effectiveEclipseMatPath
                 ExcelEngine        = $effectiveExcelEngine
                 NoCharts           = $effectiveNoCharts
                 ExportJsonSummary  = $effectiveExportJsonSummary
@@ -228,6 +238,7 @@ try {
             $effectiveAppPackagePrefixes = if ($null -ne $launcherParams.AppPackagePrefixes) { @($launcherParams.AppPackagePrefixes) } else { @() }
             $effectiveAnalysisMode       = [string]$launcherParams.AnalysisMode
             $effectiveMaxGraphObjects    = [int]$launcherParams.MaxGraphObjects
+            $effectiveEclipseMatPath     = [string](Get-OptionalProp -Object $launcherParams -Name 'EclipseMatPath' -Default '')
             $effectiveExcelEngine        = [string]$launcherParams.ExcelEngine
             $effectiveNoCharts           = [bool]$launcherParams.NoCharts
             $effectiveExportJsonSummary  = [bool]$launcherParams.ExportJsonSummary
@@ -262,7 +273,7 @@ try {
         $cfgSchema = [ordered]@{
             target         = @('environmentName', 'appPackagePrefixes', 'warNames', 'jbossPackagePrefixes', 'thirdPartyPackagePrefixes')
             phaseDetection = @('beforePatterns', 'duringPatterns', 'afterPatterns')
-            analysis       = @('mode', 'maxGraphObjects', 'topSuspects', 'topHistogramClasses', 'topDominators', 'topStaticHolders', 'topCollections', 'minCollectionElements', 'minGrowthBytesForAlert', 'highUnreclaimedRatioThreshold', 'criticalLeakScoreThreshold', 'highLeakScoreThreshold', 'mediumLeakScoreThreshold')
+            analysis       = @('mode', 'maxGraphObjects', 'topSuspects', 'topHistogramClasses', 'topDominators', 'topStaticHolders', 'topCollections', 'minCollectionElements', 'minGrowthBytesForAlert', 'highUnreclaimedRatioThreshold', 'criticalLeakScoreThreshold', 'highLeakScoreThreshold', 'mediumLeakScoreThreshold', 'eclipseMatPath')
             report         = @('excelEngine', 'includeCharts', 'fontName', 'maxGcRootPathDepth')
         }
         if ($null -eq $cfg -or $cfg -isnot [System.Management.Automation.PSCustomObject]) {
@@ -499,6 +510,26 @@ if ((Get-SafeCount $report.Snapshots) -ge 2) {
     }
 }
 
+# Eclipse MAT オプション詳細解析 (指定時のみ実行・未配置時は警告のうえ通常分析へフォールバック)
+if ([string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
+    $vMat = Get-OptionalProp -Object $cfgAnalysis -Name 'eclipseMatPath'
+    if (-not [string]::IsNullOrWhiteSpace([string]$vMat)) {
+        $effectiveEclipseMatPath = [string]$vMat
+    }
+}
+if (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
+    Write-Host ("`n[3.5/4] Eclipse MAT 詳細解析を実行しています: {0}" -f $effectiveEclipseMatPath) -ForegroundColor Yellow
+    $matResult = Invoke-EclipseMatAnalysis -EclipseMatPath $effectiveEclipseMatPath -Report $report
+    $report.EclipseMatResult = $matResult
+    if ($null -ne $matResult -and $matResult.HasData) {
+        $report.AnalysisNotes.Add(("Eclipse MAT 詳細比較分析を実行し、10_Eclipse_MAT分析結果 シートを追加しました (所要: {0:0.0}秒)。" -f $matResult.ExecutionSeconds))
+        Write-Host ("     Eclipse MAT 解析完了: 容疑者={0}件 / 上位コンポーネント比較={1}件 ({2:0.0}s)" -f $matResult.Suspects.Count, $matResult.Components.Count, $matResult.ExecutionSeconds) -ForegroundColor Green
+    }
+    elseif ($null -ne $matResult -and -not [string]::IsNullOrWhiteSpace($matResult.WarningMessage)) {
+        $report.AnalysisNotes.Add(('【Eclipse MAT フォールバック】 ' + $matResult.WarningMessage))
+    }
+}
+
 # 出力パス決定
 if ([string]::IsNullOrEmpty($effectiveOutputPath)) {
     $outDir = Join-Path $scriptRoot 'output'
@@ -571,6 +602,17 @@ if ($effectiveExportJsonSummary) {
         beforeSnapshot     = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $bs = $report.Snapshots[$report.BeforeSnapshotIndex]; [PSCustomObject]@{ fileName = $bs.FileName; phase = $bs.Phase; sourceType = $bs.SourceType } } else { $null })
         afterSnapshot      = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $as = $report.Snapshots[$report.AfterSnapshotIndex]; [PSCustomObject]@{ fileName = $as.FileName; phase = $as.Phase; sourceType = $as.SourceType } } else { $null })
         analysisNotes      = @($report.AnalysisNotes)
+        eclipseMat         = $(if ($null -ne $report.EclipseMatResult) {
+            [PSCustomObject]@{
+                status             = $report.EclipseMatResult.Status
+                hasData            = $report.EclipseMatResult.HasData
+                matInstallPath     = $report.EclipseMatResult.MatInstallPath
+                hasSuspects2       = $report.EclipseMatResult.HasSuspects2Comparison
+                suspectsCount      = (Get-SafeCount $report.EclipseMatResult.Suspects)
+                componentsCount    = (Get-SafeCount $report.EclipseMatResult.Components)
+                warningMessage     = $report.EclipseMatResult.WarningMessage
+            }
+        } else { $null })
     }
     $summaryObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonOut -Encoding UTF8
     Write-Host ("JSON サマリー出力: {0}" -f $jsonOut) -ForegroundColor Gray

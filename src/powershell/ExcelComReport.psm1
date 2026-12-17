@@ -779,6 +779,11 @@ function Export-HeapAnalysisExcelCom {
         $ws07 = & $addSheet '07_JBoss_WAR特化診断' $ws06
         $ws08 = & $addSheet '08_スナップショット比較一覧' $ws07
         $ws09 = & $addSheet '09_分析ガイド・凡例' $ws08
+        $hasMatSheet = ($null -ne $Report.EclipseMatResult -and $Report.EclipseMatResult.HasData)
+        $ws10 = $null
+        if ($hasMatSheet) {
+            $ws10 = & $addSheet '10_Eclipse_MAT分析結果' $ws09
+        }
 
         # =====================================================================
         # Sheet 01: エグゼクティブサマリー
@@ -1587,6 +1592,172 @@ function Export-HeapAnalysisExcelCom {
         for ($r = 5; $r -le $r09End; $r++) { $ws09.Rows.Item($r).RowHeight = 42 }
         Set-ExcelColumnWidths -Sheet $ws09 -Widths @(28, 44, 38, 52)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws09 -TabColorHex '#BFBFBF'
+
+        # =====================================================================
+        # Sheet 10: Eclipse MAT 詳細比較分析結果 (Before vs. After)
+        # =====================================================================
+        if ($hasMatSheet -and $null -ne $ws10) {
+            Write-Host '  -> [Excel 10/10] 10_Eclipse_MAT分析結果 作成中...' -ForegroundColor Gray
+            $matRes = $Report.EclipseMatResult
+            $matSub = ("実行エンジン: Eclipse MAT ({0}) | Before: {1} | After: {2} | 所要時間: {3:0.0}秒 | suspects2差分比較: {4}" -f `
+                $(if ([string]::IsNullOrEmpty($matRes.LauncherUsed)) { 'Batch' } else { $matRes.LauncherUsed }),
+                $(if ([string]::IsNullOrEmpty($matRes.BeforeHprofFile)) { '(なし)' } else { $matRes.BeforeHprofFile }),
+                $(if ([string]::IsNullOrEmpty($matRes.AfterHprofFile)) { '(なし)' } else { $matRes.AfterHprofFile }),
+                $matRes.ExecutionSeconds,
+                $(if ($matRes.HasSuspects2Comparison) { '実施済' } else { '未実施' }))
+
+            Set-ExcelBanner -Sheet $ws10 `
+                -Title 'Eclipse MAT (Memory Analyzer Tool) 詳細解析・試験前後比較レポート' `
+                -Subtitle $matSub `
+                -SpanCols 8 -FontName $FontName
+
+            $r10 = 4
+            $matNoteText = ("Eclipse MAT 配置パス: {0} | ステータス: {1}" -f $matRes.MatInstallPath, $matRes.Status)
+            if ((Get-ComSafeCount $matRes.Notes) -gt 0) {
+                $matNoteText += ' | ' + [string]::Join(' / ', [string[]]@($matRes.Notes))
+            }
+            $mNoteRng = $ws10.Range("A${r10}:H${r10}")
+            $mNoteRng.Merge()
+            Set-ExcelCellValueSafe -TargetRange $mNoteRng -Value (Protect-ExcelCellText $matNoteText)
+            $mNoteFnt = $mNoteRng.Font; $mNoteFnt.Name = $FontName; $mNoteFnt.Size = 9.5; $mNoteFnt.Color = ConvertTo-ExcelBgrColor '#1F1F1F'
+            $mNoteRng.WrapText = $true
+            $mNoteRng.VerticalAlignment = $script:XL_VALIGN_CENTER
+            $mNoteInt = $mNoteRng.Interior; $mNoteInt.Color = ConvertTo-ExcelBgrColor '#EDEDED'
+            $mNoteBdr = $mNoteRng.Borders; $mNoteBdr.LineStyle = $script:XL_CONTINUOUS; $mNoteBdr.Color = ConvertTo-ExcelBgrColor '#BDBDBD'
+            $mRow4 = $ws10.Rows.Item($r10); $mRow4.RowHeight = 26
+            Release-ComObjectSafe $mRow4; Release-ComObjectSafe $mNoteBdr; Release-ComObjectSafe $mNoteInt; Release-ComObjectSafe $mNoteFnt; Release-ComObjectSafe $mNoteRng
+            $r10 += 2
+
+            # Section 1: System Overview Before vs. After
+            Set-ExcelSectionBar -Sheet $ws10 -Row $r10 -Title '1. Eclipse MAT システム概要 試験前後比較 (System Overview: Before vs. After)' -SpanCols 8 -FontName $FontName
+            $r10++
+            Set-ExcelTableHeader -Sheet $ws10 -Row $r10 -Headers @('指標名 (Eclipse MAT)', '単位', '試験前 (Before)', '試験後 (After)', '差分 (After - Before)', '増減率', '評価・所見', '') -FontName $FontName -RowHeight 24
+            $mH1 = $ws10.Range("G${r10}:H${r10}"); $mH1.Merge(); Release-ComObjectSafe $mH1
+            $r10++
+
+            $ovCount = Get-ComSafeCount $matRes.OverviewDeltas
+            if ($ovCount -eq 0) {
+                $mEmpty1 = $ws10.Range("A${r10}:H${r10}"); $mEmpty1.Merge()
+                Set-ExcelCellValueSafe -TargetRange $mEmpty1 -Value 'System Overview の比較指標は取得されませんでした。'
+                $mEmpty1.Font.Name = $FontName; $mEmpty1.Font.Size = 9.5; $mEmpty1.Borders.LineStyle = $script:XL_CONTINUOUS
+                Release-ComObjectSafe $mEmpty1
+                $r10++
+            }
+            else {
+                $ovStart = $r10
+                for ($i = 0; $i -lt $ovCount; $i++) {
+                    $d = $matRes.OverviewDeltas[$i]
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 1 -Value (Protect-ExcelCellText $d.MetricName)
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 2 -Value (Protect-ExcelCellText $d.Unit)
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 3 -Value (Protect-ExcelCellText $d.BeforeDisplay)
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 4 -Value (Protect-ExcelCellText $d.AfterDisplay)
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 5 -Value (Protect-ExcelCellText $d.DeltaDisplay)
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 6 -Value (Protect-ExcelCellText $d.ChangePercentDisplay)
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 7 -Value (Protect-ExcelCellText $d.Assessment)
+                    $mOvM = $ws10.Range("G${r10}:H${r10}"); $mOvM.Merge(); Release-ComObjectSafe $mOvM
+                    $ws10.Rows.Item($r10).RowHeight = 22
+                    $r10++
+                }
+                $ovEnd = $r10 - 1
+                $ovRng = $ws10.Range("A${ovStart}:H${ovEnd}")
+                $ovFnt = $ovRng.Font; $ovFnt.Name = $FontName; $ovFnt.Size = 9.5
+                $ovRng.VerticalAlignment = $script:XL_VALIGN_CENTER
+                $ovBdr = $ovRng.Borders; $ovBdr.LineStyle = $script:XL_CONTINUOUS; $ovBdr.Weight = $script:XL_THIN; $ovBdr.Color = ConvertTo-ExcelBgrColor '#D4D4D4'
+                $ovColA = $ws10.Range("A${ovStart}:A${ovEnd}"); $ovColAFnt = $ovColA.Font; $ovColAFnt.Bold = $true
+                $ovCenter = $ws10.Range("B${ovStart}:F${ovEnd}"); $ovCenter.HorizontalAlignment = $script:XL_HALIGN_CENTER
+                Set-ExcelZebraShading -Sheet $ws10 -StartRow $ovStart -EndRow $ovEnd -LastCol 8
+                Release-ComObjectSafe $ovCenter; Release-ComObjectSafe $ovColAFnt; Release-ComObjectSafe $ovColA
+                Release-ComObjectSafe $ovBdr; Release-ComObjectSafe $ovFnt; Release-ComObjectSafe $ovRng
+            }
+
+            $r10++
+            # Section 2: Leak Suspects (suspects2 + After + Before)
+            Set-ExcelSectionBar -Sheet $ws10 -Row $r10 -Title '2. Eclipse MAT リーク容疑者 (Leak Suspects / suspects2 試験前後比較)' -SpanCols 8 -FontName $FontName
+            $r10++
+            Set-ExcelTableHeader -Sheet $ws10 -Row $r10 -Headers @('解析元レポート', '重要度', '容疑タイトル', '占有率(%)', '占有サイズ(MB)', '詳細説明 (Eclipse MAT 原文抜粋)', '', 'キーワード / 関連クラス') -FontName $FontName -RowHeight 24
+            $mH2 = $ws10.Range("F${r10}:G${r10}"); $mH2.Merge(); Release-ComObjectSafe $mH2
+            $r10++
+
+            $susCount = Get-ComSafeCount $matRes.Suspects
+            if ($susCount -eq 0) {
+                $mEmpty2 = $ws10.Range("A${r10}:H${r10}"); $mEmpty2.Merge()
+                Set-ExcelCellValueSafe -TargetRange $mEmpty2 -Value 'Eclipse MAT により顕著な Problem Suspect は検出されませんでした。'
+                $mEmpty2.Font.Name = $FontName; $mEmpty2.Font.Size = 9.5; $mEmpty2.Borders.LineStyle = $script:XL_CONTINUOUS
+                Release-ComObjectSafe $mEmpty2
+                $r10++
+            }
+            else {
+                $susStart = $r10
+                for ($i = 0; $i -lt $susCount; $i++) {
+                    $s = $matRes.Suspects[$i]
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 1 -Value (Protect-ExcelCellText $s.SourceReport)
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 2 -Value $s.Severity
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 3 -Value (Protect-ExcelCellText $s.Title)
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 4 -Value $(if ($s.HasOccupiedPercent) { $s.OccupiedPercent / 100.0 } else { 'N/A' })
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 5 -Value $(if ($s.HasOccupiedBytes) { ConvertTo-MbValue $s.OccupiedBytes } else { 'N/A' })
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 6 -Value (Protect-ExcelCellText $s.Description)
+                    Set-ExcelSheetCellValueSafe -Sheet $ws10 -Row $r10 -Col 8 -Value (Protect-ExcelCellText $(if ([string]::IsNullOrEmpty($s.Keywords)) { '-' } else { $s.Keywords }))
+                    $mSusM = $ws10.Range("F${r10}:G${r10}"); $mSusM.Merge(); Release-ComObjectSafe $mSusM
+                    $ws10.Rows.Item($r10).RowHeight = 66
+                    $r10++
+                }
+                $susEnd = $r10 - 1
+                $susRng = $ws10.Range("A${susStart}:H${susEnd}")
+                $susFnt = $susRng.Font; $susFnt.Name = $FontName; $susFnt.Size = 9.5
+                $susRng.WrapText = $true
+                $susRng.VerticalAlignment = $script:XL_VALIGN_CENTER
+                $susBdr = $susRng.Borders; $susBdr.LineStyle = $script:XL_CONTINUOUS; $susBdr.Weight = $script:XL_THIN; $susBdr.Color = ConvertTo-ExcelBgrColor '#D4D4D4'
+                $susD = $ws10.Range("D${susStart}:D${susEnd}"); $susD.NumberFormat = '0.0%'
+                $susE = $ws10.Range("E${susStart}:E${susEnd}"); $susE.NumberFormat = '#,##0.00'
+                Set-ExcelZebraShading -Sheet $ws10 -StartRow $susStart -EndRow $susEnd -LastCol 8
+                Add-ExcelRiskConditionalFormatting -Sheet $ws10 -Col 2 -StartRow $susStart -EndRow $susEnd
+                Release-ComObjectSafe $susE; Release-ComObjectSafe $susD
+                Release-ComObjectSafe $susBdr; Release-ComObjectSafe $susFnt; Release-ComObjectSafe $susRng
+            }
+
+            $r10++
+            # Section 3: Top Components / Top Consumers Before vs. After
+            Set-ExcelSectionBar -Sheet $ws10 -Row $r10 -Title '3. Eclipse MAT 上位コンポーネント / Top Consumers 試験前後比較 (純増順)' -SpanCols 8 -FontName $FontName
+            $r10++
+            Set-ExcelTableHeader -Sheet $ws10 -Row $r10 -Headers @('順位', '分類', 'コンポーネント / クラス名', '試験前 (MB)', '試験後 (MB)', '純増 (MB)', '試験後占有率', '変化判定 / 備考') -FontName $FontName -RowHeight 24
+            $r10++
+
+            $cmpCount = Get-ComSafeCount $matRes.Components
+            if ($cmpCount -eq 0) {
+                $mEmpty3 = $ws10.Range("A${r10}:H${r10}"); $mEmpty3.Merge()
+                Set-ExcelCellValueSafe -TargetRange $mEmpty3 -Value 'Top Components / Top Consumers の比較データは取得されませんでした。'
+                $mEmpty3.Font.Name = $FontName; $mEmpty3.Font.Size = 9.5; $mEmpty3.Borders.LineStyle = $script:XL_CONTINUOUS
+                Release-ComObjectSafe $mEmpty3
+                $r10++
+            }
+            else {
+                $cmpStart = $r10
+                $mat10 = New-Object 'object[,]' $cmpCount, 8
+                for ($i = 0; $i -lt $cmpCount; $i++) {
+                    $ci = $matRes.Components[$i]
+                    $mat10[$i, 0] = [double]$ci.Rank
+                    $mat10[$i, 1] = Protect-ExcelCellText $ci.Category
+                    $mat10[$i, 2] = Protect-ExcelCellText $ci.ComponentName
+                    $mat10[$i, 3] = $(if ($ci.HasBefore) { ConvertTo-MbValue $ci.BeforeBytes } else { 'N/A' })
+                    $mat10[$i, 4] = $(if ($ci.HasAfter) { ConvertTo-MbValue $ci.AfterBytes } else { 'N/A' })
+                    $mat10[$i, 5] = ConvertTo-MbValue $ci.DeltaBytes
+                    $mat10[$i, 6] = $(if ($ci.HasAfterShare) { $ci.AfterSharePercent / 100.0 } else { 'N/A' })
+                    $noteStr = if ([string]::IsNullOrEmpty($ci.DetailNote)) { $ci.Status } else { ("{0} ({1})" -f $ci.Status, $ci.DetailNote) }
+                    $mat10[$i, 7] = Protect-ExcelCellText $noteStr
+                }
+                $cmpRng = Write-ExcelBulkMatrix -Sheet $ws10 -StartRow $cmpStart -StartCol 1 -Matrix $mat10 -FontName $FontName
+                $cmpEnd = $cmpStart + $cmpCount - 1
+                $cmpA = $ws10.Range("A${cmpStart}:A${cmpEnd}"); $cmpA.NumberFormat = '#,##0'
+                $cmpDE = $ws10.Range("D${cmpStart}:E${cmpEnd}"); $cmpDE.NumberFormat = '#,##0.00'
+                $cmpF = $ws10.Range("F${cmpStart}:F${cmpEnd}"); $cmpF.NumberFormat = '+#,##0.00;-#,##0.00;0.00'
+                $cmpG = $ws10.Range("G${cmpStart}:G${cmpEnd}"); $cmpG.NumberFormat = '0.0%'
+                Set-ExcelZebraShading -Sheet $ws10 -StartRow $cmpStart -EndRow $cmpEnd -LastCol 8
+                Release-ComObjectSafe $cmpG; Release-ComObjectSafe $cmpF; Release-ComObjectSafe $cmpDE; Release-ComObjectSafe $cmpA; Release-ComObjectSafe $cmpRng
+            }
+
+            Set-ExcelColumnWidths -Sheet $ws10 -Widths @(30, 14, 36, 15, 16, 24, 22, 34)
+            Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws10 -TabColorHex '#D4D4D4'
+        }
 
         # 先頭シートをアクティブ化して保存
         Write-Host '  -> Excel ファイルを保存しています...' -ForegroundColor Gray

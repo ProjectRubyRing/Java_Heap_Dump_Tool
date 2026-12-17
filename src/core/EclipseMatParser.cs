@@ -1,0 +1,1055 @@
+using System;
+using System.Collections.Generic;
+using System.Globalization;
+using System.IO;
+using System.IO.Compression;
+using System.Text;
+using System.Text.RegularExpressions;
+
+namespace JavaHeapDumpTool
+{
+    // =========================================================================
+    // Eclipse MAT (Memory Analyzer Tool) Report Models & HTML/ZIP Parser
+    // C# 5.0 / .NET Framework 4.x compatible (zero external dependencies).
+    // =========================================================================
+
+    public class EclipseMatSnapshotOverview
+    {
+        public string Phase { get; set; }
+        public string HprofFileName { get; set; }
+        public long UsedHeapBytes { get; set; }
+        public bool HasUsedHeapBytes { get; set; }
+        public long NumberOfObjects { get; set; }
+        public bool HasNumberOfObjects { get; set; }
+        public long NumberOfClasses { get; set; }
+        public bool HasNumberOfClasses { get; set; }
+        public long NumberOfClassLoaders { get; set; }
+        public bool HasNumberOfClassLoaders { get; set; }
+        public long NumberOfGcRoots { get; set; }
+        public bool HasNumberOfGcRoots { get; set; }
+        public long UnreachableObjectsCount { get; set; }
+        public long UnreachableObjectsBytes { get; set; }
+        public bool HasUnreachableObjects { get; set; }
+        public string JvmFormat { get; set; }
+        public string TimestampText { get; set; }
+        public List<string> ParsedReports { get; set; }
+
+        public EclipseMatSnapshotOverview()
+        {
+            Phase = "";
+            HprofFileName = "";
+            JvmFormat = "";
+            TimestampText = "";
+            ParsedReports = new List<string>();
+        }
+    }
+
+    public class EclipseMatMetricDelta
+    {
+        public string MetricName { get; set; }
+        public string Unit { get; set; }
+        public string BeforeDisplay { get; set; }
+        public string AfterDisplay { get; set; }
+        public string DeltaDisplay { get; set; }
+        public string ChangePercentDisplay { get; set; }
+        public string Assessment { get; set; }
+    }
+
+    public class EclipseMatSuspectItem
+    {
+        public string SourceReport { get; set; } // "前後差分 (suspects2)", "試験後 (After)", "試験前 (Before)"
+        public int SuspectIndex { get; set; }
+        public string Severity { get; set; }     // "CRITICAL", "HIGH", "MEDIUM", "LOW", "INFO"
+        public string Title { get; set; }
+        public double OccupiedPercent { get; set; }
+        public bool HasOccupiedPercent { get; set; }
+        public long OccupiedBytes { get; set; }
+        public bool HasOccupiedBytes { get; set; }
+        public string Description { get; set; }
+        public string Keywords { get; set; }
+    }
+
+    public class EclipseMatComponentItem
+    {
+        public int Rank { get; set; }
+        public string Category { get; set; }      // "Top Component", "Top Consumer", "Compare Table"
+        public string ComponentName { get; set; }
+        public long BeforeBytes { get; set; }
+        public bool HasBefore { get; set; }
+        public long AfterBytes { get; set; }
+        public bool HasAfter { get; set; }
+        public long DeltaBytes { get; set; }
+        public double AfterSharePercent { get; set; }
+        public bool HasAfterShare { get; set; }
+        public string Status { get; set; }        // "新規出現", "大幅増加", "増加", "変化小", "減少", "解消", "単一時点"
+        public string DetailNote { get; set; }
+    }
+
+    public class EclipseMatComparisonResult
+    {
+        public string Status { get; set; } // "Success", "PartialSuccess", "FallbackUnavailable", "FallbackError", "NotConfigured"
+        public bool HasData { get; set; }
+        public string MatInstallPath { get; set; }
+        public string LauncherUsed { get; set; }
+        public string BeforeHprofFile { get; set; }
+        public string AfterHprofFile { get; set; }
+        public double ExecutionSeconds { get; set; }
+        public bool HasSuspects2Comparison { get; set; }
+        public bool HasCompareReport { get; set; }
+        public string WarningMessage { get; set; }
+        public List<string> Notes { get; set; }
+        public EclipseMatSnapshotOverview BeforeOverview { get; set; }
+        public EclipseMatSnapshotOverview AfterOverview { get; set; }
+        public List<EclipseMatMetricDelta> OverviewDeltas { get; set; }
+        public List<EclipseMatSuspectItem> Suspects { get; set; }
+        public List<EclipseMatComponentItem> Components { get; set; }
+
+        public EclipseMatComparisonResult()
+        {
+            Status = "NotConfigured";
+            MatInstallPath = "";
+            LauncherUsed = "";
+            BeforeHprofFile = "";
+            AfterHprofFile = "";
+            WarningMessage = "";
+            Notes = new List<string>();
+            OverviewDeltas = new List<EclipseMatMetricDelta>();
+            Suspects = new List<EclipseMatSuspectItem>();
+            Components = new List<EclipseMatComponentItem>();
+        }
+    }
+
+    internal class ParsedComponentEntry
+    {
+        public string Category;
+        public string Name;
+        public long Bytes;
+        public double SharePercent;
+        public bool HasShare;
+        public string Note;
+    }
+
+    public static class EclipseMatReportParser
+    {
+        private const double MB = 1024.0 * 1024.0;
+
+        private static readonly Regex TagRegex = new Regex(@"<[^>]+>", RegexOptions.Compiled | RegexOptions.Singleline);
+        private static readonly Regex ScriptStyleRegex = new Regex(@"<(script|style)\b[^>]*>.*?</\1>", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        private static readonly Regex WhitespaceRegex = new Regex(@"\s+", RegexOptions.Compiled);
+        private static readonly Regex TrRegex = new Regex(@"<tr\b[^>]*>(.*?)</tr>", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        private static readonly Regex TdThRegex = new Regex(@"<(td|th)\b[^>]*>(.*?)</\1>", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        private static readonly Regex SuspectHeadingRegex = new Regex(
+            @"<h[1-5]\b[^>]*>([^<]*Problem\s+Suspect\s+(\d+)[^<]*)</h[1-5]>",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline);
+        private static readonly Regex SuspectTextBlockRegex = new Regex(
+            @"Problem\s+Suspect\s+(\d+)\b",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex PercentRegex = new Regex(
+            @"(\d{1,3}(?:\.\d+)?)\s*%",
+            RegexOptions.Compiled);
+        private static readonly Regex ByteWithUnitRegex = new Regex(
+            @"([\d,]+(?:\.\d+)?)\s*(bytes?|B|KB|KiB|MB|MiB|GB|GiB)\b",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex KeywordsRegex = new Regex(
+            @"Keywords\s*[:\r\n]+([^\r\n]+)",
+            RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex NumericEntityRegex = new Regex(@"&#(\d+);", RegexOptions.Compiled);
+        private static readonly Regex HexEntityRegex = new Regex(@"&#x([0-9a-fA-F]+);", RegexOptions.Compiled);
+
+        public static EclipseMatComparisonResult BuildComparison(
+            string matInstallPath,
+            string launcherUsed,
+            string beforeHprofFile,
+            string afterHprofFile,
+            string beforeOverviewZip,
+            string beforeSuspectsZip,
+            string beforeTopComponentsZip,
+            string afterOverviewZip,
+            string afterSuspectsZip,
+            string afterTopComponentsZip,
+            string suspects2Zip,
+            string compareZip,
+            double executionSeconds)
+        {
+            EclipseMatComparisonResult res = new EclipseMatComparisonResult();
+            res.MatInstallPath = matInstallPath ?? "";
+            res.LauncherUsed = launcherUsed ?? "";
+            res.BeforeHprofFile = beforeHprofFile ?? "";
+            res.AfterHprofFile = afterHprofFile ?? "";
+            res.ExecutionSeconds = executionSeconds;
+
+            List<ParsedComponentEntry> beforeComps = new List<ParsedComponentEntry>();
+            List<ParsedComponentEntry> afterComps = new List<ParsedComponentEntry>();
+            List<EclipseMatSuspectItem> diffSuspects = new List<EclipseMatSuspectItem>();
+            List<EclipseMatSuspectItem> afterSuspects = new List<EclipseMatSuspectItem>();
+            List<EclipseMatSuspectItem> beforeSuspects = new List<EclipseMatSuspectItem>();
+
+            // 1. Parse Before snapshot reports
+            if (!string.IsNullOrEmpty(beforeOverviewZip) && File.Exists(beforeOverviewZip))
+            {
+                res.BeforeOverview = ParseSystemOverviewZip(beforeOverviewZip, "Before", beforeHprofFile, beforeComps);
+            }
+            if (!string.IsNullOrEmpty(beforeSuspectsZip) && File.Exists(beforeSuspectsZip))
+            {
+                beforeSuspects.AddRange(ParseLeakSuspectsZip(beforeSuspectsZip, "試験前 (Before)"));
+                EnsureOverview(ref res, true, beforeHprofFile).ParsedReports.Add("Leak_Suspects");
+            }
+            if (!string.IsNullOrEmpty(beforeTopComponentsZip) && File.Exists(beforeTopComponentsZip))
+            {
+                beforeComps.AddRange(ParseTopComponentsZip(beforeTopComponentsZip, "Top Component"));
+                EnsureOverview(ref res, true, beforeHprofFile).ParsedReports.Add("Top_Components");
+            }
+
+            // 2. Parse After snapshot reports
+            if (!string.IsNullOrEmpty(afterOverviewZip) && File.Exists(afterOverviewZip))
+            {
+                res.AfterOverview = ParseSystemOverviewZip(afterOverviewZip, "After", afterHprofFile, afterComps);
+            }
+            if (!string.IsNullOrEmpty(afterSuspectsZip) && File.Exists(afterSuspectsZip))
+            {
+                afterSuspects.AddRange(ParseLeakSuspectsZip(afterSuspectsZip, "試験後 (After)"));
+                EnsureOverview(ref res, false, afterHprofFile).ParsedReports.Add("Leak_Suspects");
+            }
+            if (!string.IsNullOrEmpty(afterTopComponentsZip) && File.Exists(afterTopComponentsZip))
+            {
+                afterComps.AddRange(ParseTopComponentsZip(afterTopComponentsZip, "Top Component"));
+                EnsureOverview(ref res, false, afterHprofFile).ParsedReports.Add("Top_Components");
+            }
+
+            // 3. Parse two-snapshot comparison reports (suspects2 / compare)
+            if (!string.IsNullOrEmpty(suspects2Zip) && File.Exists(suspects2Zip))
+            {
+                List<EclipseMatSuspectItem> s2 = ParseLeakSuspectsZip(suspects2Zip, "前後差分 (suspects2)");
+                if (s2.Count > 0)
+                {
+                    res.HasSuspects2Comparison = true;
+                    diffSuspects.AddRange(s2);
+                }
+                else
+                {
+                    res.HasSuspects2Comparison = true;
+                    res.Notes.Add("Eclipse MAT suspects2 (2スナップショット差分リーク解析) で顕著な新規リーク容疑は検出されませんでした。");
+                }
+            }
+
+            List<EclipseMatComponentItem> compareTableItems = new List<EclipseMatComponentItem>();
+            if (!string.IsNullOrEmpty(compareZip) && File.Exists(compareZip))
+            {
+                compareTableItems = ParseCompareZip(compareZip);
+                res.HasCompareReport = compareTableItems.Count > 0;
+            }
+
+            // 4. Build Overview Before vs. After Deltas
+            BuildOverviewDeltas(res);
+
+            // 5. Merge Suspects in priority order: suspects2 -> After -> Before
+            HashSet<string> beforeTitles = new HashSet<string>(StringComparer.OrdinalIgnoreCase);
+            for (int i = 0; i < beforeSuspects.Count; i++)
+            {
+                if (!string.IsNullOrEmpty(beforeSuspects[i].Keywords))
+                    beforeTitles.Add(beforeSuspects[i].Keywords.Trim());
+            }
+            for (int i = 0; i < diffSuspects.Count; i++) res.Suspects.Add(diffSuspects[i]);
+            for (int i = 0; i < afterSuspects.Count; i++)
+            {
+                EclipseMatSuspectItem item = afterSuspects[i];
+                if (beforeSuspects.Count > 0 && !string.IsNullOrEmpty(item.Keywords) && !beforeTitles.Contains(item.Keywords.Trim()))
+                {
+                    item.Title = "[新規] " + item.Title;
+                }
+                res.Suspects.Add(item);
+            }
+            for (int i = 0; i < beforeSuspects.Count; i++) res.Suspects.Add(beforeSuspects[i]);
+
+            // 6. Merge Components (Before vs. After) + Compare table items
+            MergeComponents(res, beforeComps, afterComps, compareTableItems);
+
+            res.HasData = (res.OverviewDeltas.Count > 0) || (res.Suspects.Count > 0) || (res.Components.Count > 0) || res.HasSuspects2Comparison;
+            if (res.HasData)
+            {
+                res.Status = (res.BeforeOverview != null && res.AfterOverview != null) ? "Success" : "PartialSuccess";
+            }
+            else
+            {
+                res.Status = "FallbackError";
+                res.WarningMessage = "Eclipse MAT の出力 ZIP から解析結果を抽出できませんでした。通常の解析結果のみを出力します。";
+            }
+
+            return res;
+        }
+
+        private static EclipseMatSnapshotOverview EnsureOverview(ref EclipseMatComparisonResult res, bool isBefore, string hprofFile)
+        {
+            if (isBefore)
+            {
+                if (res.BeforeOverview == null)
+                {
+                    res.BeforeOverview = new EclipseMatSnapshotOverview { Phase = "Before", HprofFileName = hprofFile ?? "" };
+                }
+                return res.BeforeOverview;
+            }
+            if (res.AfterOverview == null)
+            {
+                res.AfterOverview = new EclipseMatSnapshotOverview { Phase = "After", HprofFileName = hprofFile ?? "" };
+            }
+            return res.AfterOverview;
+        }
+
+        private static EclipseMatSnapshotOverview ParseSystemOverviewZip(string zipPath, string phase, string hprofFile, List<ParsedComponentEntry> outConsumers)
+        {
+            EclipseMatSnapshotOverview ov = new EclipseMatSnapshotOverview();
+            ov.Phase = phase;
+            ov.HprofFileName = hprofFile ?? "";
+            ov.ParsedReports.Add("System_Overview");
+
+            Dictionary<string, string> htmlPages = ReadHtmlPagesFromZip(zipPath);
+            foreach (KeyValuePair<string, string> kv in htmlPages)
+            {
+                string pageName = kv.Key;
+                string html = kv.Value;
+
+                // Parse key-value tables for overview stats
+                MatchCollection trs = TrRegex.Matches(html);
+                for (int i = 0; i < trs.Count; i++)
+                {
+                    List<string> cells = ExtractCells(trs[i].Groups[1].Value);
+                    if (cells.Count < 2) continue;
+
+                    string k = cells[0].Trim();
+                    string v = cells[1].Trim();
+                    string kLower = k.ToLowerInvariant();
+
+                    if (!ov.HasUsedHeapBytes && (kLower == "size" || kLower.Contains("used heap") || kLower == "heap size"))
+                    {
+                        long b;
+                        if (TryParseByteSize(v, out b))
+                        {
+                            ov.UsedHeapBytes = b;
+                            ov.HasUsedHeapBytes = true;
+                        }
+                    }
+                    else if (!ov.HasNumberOfObjects && (kLower == "objects" || kLower == "number of objects"))
+                    {
+                        long n;
+                        if (TryParseLongCount(v, out n))
+                        {
+                            ov.NumberOfObjects = n;
+                            ov.HasNumberOfObjects = true;
+                        }
+                    }
+                    else if (!ov.HasNumberOfClasses && (kLower == "classes" || kLower == "number of classes"))
+                    {
+                        long n;
+                        if (TryParseLongCount(v, out n))
+                        {
+                            ov.NumberOfClasses = n;
+                            ov.HasNumberOfClasses = true;
+                        }
+                    }
+                    else if (!ov.HasNumberOfClassLoaders && (kLower == "class loader" || kLower == "class loaders" || kLower == "number of class loaders"))
+                    {
+                        long n;
+                        if (TryParseLongCount(v, out n))
+                        {
+                            ov.NumberOfClassLoaders = n;
+                            ov.HasNumberOfClassLoaders = true;
+                        }
+                    }
+                    else if (!ov.HasNumberOfGcRoots && (kLower == "gc roots" || kLower == "number of gc roots"))
+                    {
+                        long n;
+                        if (TryParseLongCount(v, out n))
+                        {
+                            ov.NumberOfGcRoots = n;
+                            ov.HasNumberOfGcRoots = true;
+                        }
+                    }
+                    else if (kLower == "format" && string.IsNullOrEmpty(ov.JvmFormat))
+                    {
+                        ov.JvmFormat = v;
+                    }
+                    else if ((kLower == "time" || kLower == "date") && !string.IsNullOrEmpty(v))
+                    {
+                        ov.TimestampText = string.IsNullOrEmpty(ov.TimestampText) ? v : (ov.TimestampText + " " + v);
+                    }
+                    else if (kLower.Contains("unreachable"))
+                    {
+                        long b;
+                        if (TryParseByteSize(v, out b))
+                        {
+                            ov.UnreachableObjectsBytes = b;
+                            ov.HasUnreachableObjects = true;
+                        }
+                        if (cells.Count >= 3)
+                        {
+                            long cnt;
+                            if (TryParseLongCount(cells[2], out cnt))
+                            {
+                                ov.UnreachableObjectsCount = cnt;
+                                ov.HasUnreachableObjects = true;
+                            }
+                        }
+                    }
+                }
+
+                // Also extract Top Consumers from System_Overview if present
+                if (pageName.IndexOf("Top_Consumers", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    pageName.IndexOf("Biggest", StringComparison.OrdinalIgnoreCase) >= 0 ||
+                    html.IndexOf("Biggest Top-Level Dominator", StringComparison.OrdinalIgnoreCase) >= 0)
+                {
+                    ExtractComponentRowsFromHtml(html, "Top Consumer", outConsumers);
+                }
+            }
+
+            return ov;
+        }
+
+        private static List<EclipseMatSuspectItem> ParseLeakSuspectsZip(string zipPath, string sourceLabel)
+        {
+            List<EclipseMatSuspectItem> items = new List<EclipseMatSuspectItem>();
+            Dictionary<string, string> htmlPages = ReadHtmlPagesFromZip(zipPath);
+
+            // Prefer index.html first, then pages containing Leak_Suspects / Problem_Suspect
+            List<string> orderedKeys = new List<string>(htmlPages.Keys);
+            orderedKeys.Sort(delegate(string a, string b)
+            {
+                bool aIdx = a.EndsWith("index.html", StringComparison.OrdinalIgnoreCase);
+                bool bIdx = b.EndsWith("index.html", StringComparison.OrdinalIgnoreCase);
+                if (aIdx != bIdx) return aIdx ? -1 : 1;
+                return string.Compare(a, b, StringComparison.OrdinalIgnoreCase);
+            });
+
+            HashSet<int> seenIndices = new HashSet<int>();
+            for (int k = 0; k < orderedKeys.Count; k++)
+            {
+                string key = orderedKeys[k];
+                string html = htmlPages[key];
+                if (html.IndexOf("Problem Suspect", StringComparison.OrdinalIgnoreCase) < 0) continue;
+
+                MatchCollection headingMatches = SuspectHeadingRegex.Matches(html);
+                if (headingMatches.Count > 0)
+                {
+                    for (int i = 0; i < headingMatches.Count; i++)
+                    {
+                        Match m = headingMatches[i];
+                        int idx;
+                        if (!int.TryParse(m.Groups[2].Value, out idx)) idx = items.Count + 1;
+                        if (seenIndices.Contains(idx)) continue;
+                        seenIndices.Add(idx);
+
+                        int startPos = m.Index + m.Length;
+                        int endPos = (i + 1 < headingMatches.Count) ? headingMatches[i + 1].Index : Math.Min(html.Length, startPos + 4000);
+                        string sectionHtml = html.Substring(startPos, Math.Max(0, endPos - startPos));
+
+                        EclipseMatSuspectItem item = BuildSuspectItemFromSection(sourceLabel, idx, StripHtml(m.Groups[1].Value), sectionHtml);
+                        items.Add(item);
+                    }
+                }
+                else
+                {
+                    // Fallback: split plain text by "Problem Suspect N"
+                    string plain = StripHtmlPreserveNewlines(html);
+                    MatchCollection textMatches = SuspectTextBlockRegex.Matches(plain);
+                    for (int i = 0; i < textMatches.Count; i++)
+                    {
+                        Match m = textMatches[i];
+                        int idx;
+                        if (!int.TryParse(m.Groups[1].Value, out idx)) idx = items.Count + 1;
+                        if (seenIndices.Contains(idx)) continue;
+                        seenIndices.Add(idx);
+
+                        int startPos = m.Index + m.Length;
+                        int endPos = (i + 1 < textMatches.Count) ? textMatches[i + 1].Index : Math.Min(plain.Length, startPos + 1500);
+                        string body = plain.Substring(startPos, Math.Max(0, endPos - startPos)).Trim();
+                        if (body.Length < 10) continue;
+
+                        EclipseMatSuspectItem item = BuildSuspectItemFromPlain(sourceLabel, idx, "Problem Suspect " + idx, body);
+                        items.Add(item);
+                    }
+                }
+            }
+
+            return items;
+        }
+
+        private static EclipseMatSuspectItem BuildSuspectItemFromSection(string sourceLabel, int idx, string title, string sectionHtml)
+        {
+            string plain = StripHtmlPreserveNewlines(sectionHtml);
+            return BuildSuspectItemFromPlain(sourceLabel, idx, title, plain);
+        }
+
+        private static EclipseMatSuspectItem BuildSuspectItemFromPlain(string sourceLabel, int idx, string title, string plain)
+        {
+            EclipseMatSuspectItem item = new EclipseMatSuspectItem();
+            item.SourceReport = sourceLabel;
+            item.SuspectIndex = idx;
+            item.Title = string.IsNullOrEmpty(title) ? ("Problem Suspect " + idx) : title.Trim();
+
+            string keywords = "";
+            Match kwm = KeywordsRegex.Match(plain);
+            if (kwm.Success)
+            {
+                keywords = NormalizeSpace(kwm.Groups[1].Value);
+                if (keywords.Length > 240) keywords = keywords.Substring(0, 240) + "...";
+            }
+            item.Keywords = keywords;
+
+            string desc = NormalizeSpace(plain);
+            // Trim trailing "Keywords" or "Details »" from description
+            int kwPos = desc.IndexOf("Keywords", StringComparison.OrdinalIgnoreCase);
+            if (kwPos > 30) desc = desc.Substring(0, kwPos).Trim();
+            int detIdx = desc.IndexOf("Details", StringComparison.OrdinalIgnoreCase);
+            if (detIdx > 30) desc = desc.Substring(0, detIdx).Trim();
+            if (desc.Length > 420) desc = desc.Substring(0, 420) + "...";
+            item.Description = desc;
+
+            Match pm = PercentRegex.Match(desc);
+            if (pm.Success)
+            {
+                double pct;
+                if (double.TryParse(pm.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out pct))
+                {
+                    item.OccupiedPercent = pct;
+                    item.HasOccupiedPercent = true;
+                }
+            }
+
+            Match bm = ByteWithUnitRegex.Match(desc);
+            if (bm.Success)
+            {
+                long b;
+                if (TryParseByteSize(bm.Value, out b))
+                {
+                    item.OccupiedBytes = b;
+                    item.HasOccupiedBytes = true;
+                }
+            }
+            if (!item.HasOccupiedBytes)
+            {
+                // Eclipse MAT classic format: "occupies 300,312,166 (59.03%) bytes"
+                Match matBytes = Regex.Match(desc, @"([\d,]+)\s*\(\d{1,3}(?:\.\d+)?%\)\s*bytes?", RegexOptions.IgnoreCase);
+                if (matBytes.Success)
+                {
+                    long b;
+                    if (TryParseLongCount(matBytes.Groups[1].Value, out b) && b > 0)
+                    {
+                        item.OccupiedBytes = b;
+                        item.HasOccupiedBytes = true;
+                    }
+                }
+            }
+
+            // Severity classification
+            bool isDiff = sourceLabel.IndexOf("suspects2", StringComparison.OrdinalIgnoreCase) >= 0;
+            if (item.HasOccupiedPercent)
+            {
+                if (item.OccupiedPercent >= 30.0 || (isDiff && item.OccupiedPercent >= 20.0))
+                    item.Severity = "CRITICAL";
+                else if (item.OccupiedPercent >= 15.0 || (isDiff && item.OccupiedPercent >= 10.0))
+                    item.Severity = "HIGH";
+                else if (item.OccupiedPercent >= 5.0)
+                    item.Severity = "MEDIUM";
+                else
+                    item.Severity = "LOW";
+            }
+            else if (item.HasOccupiedBytes)
+            {
+                if (item.OccupiedBytes >= 200L * 1024 * 1024) item.Severity = "CRITICAL";
+                else if (item.OccupiedBytes >= 50L * 1024 * 1024) item.Severity = "HIGH";
+                else if (item.OccupiedBytes >= 10L * 1024 * 1024) item.Severity = "MEDIUM";
+                else item.Severity = "LOW";
+            }
+            else
+            {
+                item.Severity = isDiff ? "HIGH" : "MEDIUM";
+            }
+
+            return item;
+        }
+
+        private static List<ParsedComponentEntry> ParseTopComponentsZip(string zipPath, string category)
+        {
+            List<ParsedComponentEntry> list = new List<ParsedComponentEntry>();
+            Dictionary<string, string> htmlPages = ReadHtmlPagesFromZip(zipPath);
+            foreach (KeyValuePair<string, string> kv in htmlPages)
+            {
+                ExtractComponentRowsFromHtml(kv.Value, category, list);
+            }
+            return list;
+        }
+
+        private static void ExtractComponentRowsFromHtml(string html, string category, List<ParsedComponentEntry> target)
+        {
+            MatchCollection trs = TrRegex.Matches(html);
+            int nameCol = -1;
+            int retainedCol = -1;
+            int shallowCol = -1;
+            int percentCol = -1;
+
+            for (int i = 0; i < trs.Count; i++)
+            {
+                string trHtml = trs[i].Groups[1].Value;
+                List<string> cells = ExtractCells(trHtml);
+                if (cells.Count < 2) continue;
+
+                // Detect table header row
+                bool isHeader = trHtml.IndexOf("<th", StringComparison.OrdinalIgnoreCase) >= 0;
+                if (isHeader)
+                {
+                    nameCol = -1; retainedCol = -1; shallowCol = -1; percentCol = -1;
+                    for (int c = 0; c < cells.Count; c++)
+                    {
+                        string h = cells[c].ToLowerInvariant();
+                        if (nameCol < 0 && (h.Contains("class") || h.Contains("component") || h.Contains("package") || h.Contains("object") || h.Contains("label")))
+                            nameCol = c;
+                        else if (h.Contains("retained"))
+                            retainedCol = c;
+                        else if (h.Contains("shallow"))
+                            shallowCol = c;
+                        else if (h.Contains("percent") || h == "%" || h.Contains("percentage"))
+                            percentCol = c;
+                    }
+                    continue;
+                }
+
+                if (nameCol < 0 || (retainedCol < 0 && shallowCol < 0)) continue;
+                int sizeCol = (retainedCol >= 0) ? retainedCol : shallowCol;
+                if (nameCol >= cells.Count || sizeCol >= cells.Count) continue;
+
+                string name = cells[nameCol].Trim();
+                if (string.IsNullOrEmpty(name)) continue;
+                string nameLower = name.ToLowerInvariant();
+                if (nameLower == "total" || nameLower.StartsWith("total:") || nameLower == "totals" || nameLower.StartsWith("...")) continue;
+
+                long bytes;
+                if (!TryParseByteSize(cells[sizeCol], out bytes))
+                {
+                    if (!TryParseLongCount(cells[sizeCol], out bytes)) continue;
+                }
+                if (bytes <= 0) continue;
+
+                double pct = 0.0;
+                bool hasPct = false;
+                if (percentCol >= 0 && percentCol < cells.Count)
+                {
+                    Match pm = PercentRegex.Match(cells[percentCol]);
+                    if (pm.Success && double.TryParse(pm.Groups[1].Value, NumberStyles.Any, CultureInfo.InvariantCulture, out pct))
+                    {
+                        hasPct = true;
+                    }
+                }
+
+                ParsedComponentEntry entry = new ParsedComponentEntry();
+                entry.Category = category;
+                entry.Name = CleanMatObjectName(name);
+                entry.Bytes = bytes;
+                entry.SharePercent = pct;
+                entry.HasShare = hasPct;
+                entry.Note = (retainedCol >= 0) ? "Retained Heap (MAT)" : "Shallow Heap (MAT)";
+                target.Add(entry);
+            }
+        }
+
+        private static List<EclipseMatComponentItem> ParseCompareZip(string zipPath)
+        {
+            List<EclipseMatComponentItem> items = new List<EclipseMatComponentItem>();
+            Dictionary<string, string> htmlPages = ReadHtmlPagesFromZip(zipPath);
+            foreach (KeyValuePair<string, string> kv in htmlPages)
+            {
+                MatchCollection trs = TrRegex.Matches(kv.Value);
+                int nameCol = -1;
+                int deltaCol = -1;
+                for (int i = 0; i < trs.Count; i++)
+                {
+                    string trHtml = trs[i].Groups[1].Value;
+                    List<string> cells = ExtractCells(trHtml);
+                    if (cells.Count < 2) continue;
+                    if (trHtml.IndexOf("<th", StringComparison.OrdinalIgnoreCase) >= 0)
+                    {
+                        nameCol = -1; deltaCol = -1;
+                        for (int c = 0; c < cells.Count; c++)
+                        {
+                            string h = cells[c].ToLowerInvariant();
+                            if (nameCol < 0 && (h.Contains("class") || h.Contains("label") || h.Contains("object"))) nameCol = c;
+                            else if (h.Contains("shallow") || h.Contains("retained") || h.Contains("delta") || h.Contains("diff")) deltaCol = c;
+                        }
+                        continue;
+                    }
+                    if (nameCol < 0 || deltaCol < 0 || nameCol >= cells.Count || deltaCol >= cells.Count) continue;
+                    string name = CleanMatObjectName(cells[nameCol].Trim());
+                    if (string.IsNullOrEmpty(name) || name.StartsWith("Total", StringComparison.OrdinalIgnoreCase)) continue;
+                    long deltaBytes;
+                    if (!TryParseSignedByteSize(cells[deltaCol], out deltaBytes)) continue;
+                    if (deltaBytes == 0) continue;
+
+                    EclipseMatComponentItem ci = new EclipseMatComponentItem();
+                    ci.Category = "Compare Table";
+                    ci.ComponentName = name;
+                    ci.DeltaBytes = deltaBytes;
+                    ci.Status = deltaBytes > 0 ? "増加" : "減少";
+                    ci.DetailNote = "MAT Compare レポート差分";
+                    items.Add(ci);
+                }
+            }
+            return items;
+        }
+
+        private static void BuildOverviewDeltas(EclipseMatComparisonResult res)
+        {
+            EclipseMatSnapshotOverview b = res.BeforeOverview;
+            EclipseMatSnapshotOverview a = res.AfterOverview;
+            if (b == null && a == null) return;
+
+            AddByteMetricDelta(res.OverviewDeltas, "使用ヒープ総量 (MAT Used Heap)",
+                b != null && b.HasUsedHeapBytes, b != null ? b.UsedHeapBytes : 0,
+                a != null && a.HasUsedHeapBytes, a != null ? a.UsedHeapBytes : 0);
+
+            AddCountMetricDelta(res.OverviewDeltas, "総オブジェクト数 (Objects)",
+                b != null && b.HasNumberOfObjects, b != null ? b.NumberOfObjects : 0,
+                a != null && a.HasNumberOfObjects, a != null ? a.NumberOfObjects : 0);
+
+            AddCountMetricDelta(res.OverviewDeltas, "ロード済みクラス数 (Classes)",
+                b != null && b.HasNumberOfClasses, b != null ? b.NumberOfClasses : 0,
+                a != null && a.HasNumberOfClasses, a != null ? a.NumberOfClasses : 0);
+
+            AddCountMetricDelta(res.OverviewDeltas, "ClassLoader 数 (Class Loaders)",
+                b != null && b.HasNumberOfClassLoaders, b != null ? b.NumberOfClassLoaders : 0,
+                a != null && a.HasNumberOfClassLoaders, a != null ? a.NumberOfClassLoaders : 0);
+
+            AddCountMetricDelta(res.OverviewDeltas, "GC Root 数 (GC Roots)",
+                b != null && b.HasNumberOfGcRoots, b != null ? b.NumberOfGcRoots : 0,
+                a != null && a.HasNumberOfGcRoots, a != null ? a.NumberOfGcRoots : 0);
+
+            if ((b != null && b.HasUnreachableObjects) || (a != null && a.HasUnreachableObjects))
+            {
+                AddByteMetricDelta(res.OverviewDeltas, "Unreachable オブジェクト容量",
+                    b != null && b.HasUnreachableObjects, b != null ? b.UnreachableObjectsBytes : 0,
+                    a != null && a.HasUnreachableObjects, a != null ? a.UnreachableObjectsBytes : 0);
+            }
+        }
+
+        private static void AddByteMetricDelta(List<EclipseMatMetricDelta> list, string name, bool hasB, long valB, bool hasA, long valA)
+        {
+            if (!hasB && !hasA) return;
+            EclipseMatMetricDelta d = new EclipseMatMetricDelta();
+            d.MetricName = name;
+            d.Unit = "MB";
+            d.BeforeDisplay = hasB ? string.Format(CultureInfo.InvariantCulture, "{0:N2} MB", valB / MB) : "N/A";
+            d.AfterDisplay = hasA ? string.Format(CultureInfo.InvariantCulture, "{0:N2} MB", valA / MB) : "N/A";
+            if (hasB && hasA)
+            {
+                long diff = valA - valB;
+                d.DeltaDisplay = string.Format(CultureInfo.InvariantCulture, "{0:+0.00;-0.00;0.00} MB", diff / MB);
+                if (valB > 0)
+                {
+                    double pct = (100.0 * diff) / valB;
+                    d.ChangePercentDisplay = string.Format(CultureInfo.InvariantCulture, "{0:+0.0;-0.0;0.0}%", pct);
+                    if (pct >= 25.0) d.Assessment = "大幅増加 (要精査)";
+                    else if (pct >= 10.0) d.Assessment = "増加傾向";
+                    else if (pct <= -10.0) d.Assessment = "減少 (解放傾向)";
+                    else d.Assessment = "横ばい";
+                }
+                else
+                {
+                    d.ChangePercentDisplay = "N/A";
+                    d.Assessment = diff > 0 ? "増加" : "変化なし";
+                }
+            }
+            else
+            {
+                d.DeltaDisplay = "N/A";
+                d.ChangePercentDisplay = "N/A";
+                d.Assessment = "単一時点のみ";
+            }
+            list.Add(d);
+        }
+
+        private static void AddCountMetricDelta(List<EclipseMatMetricDelta> list, string name, bool hasB, long valB, bool hasA, long valA)
+        {
+            if (!hasB && !hasA) return;
+            EclipseMatMetricDelta d = new EclipseMatMetricDelta();
+            d.MetricName = name;
+            d.Unit = "件";
+            d.BeforeDisplay = hasB ? valB.ToString("N0", CultureInfo.InvariantCulture) : "N/A";
+            d.AfterDisplay = hasA ? valA.ToString("N0", CultureInfo.InvariantCulture) : "N/A";
+            if (hasB && hasA)
+            {
+                long diff = valA - valB;
+                d.DeltaDisplay = string.Format(CultureInfo.InvariantCulture, "{0:+#,##0;-#,##0;0}", diff);
+                if (valB > 0)
+                {
+                    double pct = (100.0 * diff) / valB;
+                    d.ChangePercentDisplay = string.Format(CultureInfo.InvariantCulture, "{0:+0.0;-0.0;0.0}%", pct);
+                    if (pct >= 25.0) d.Assessment = "大幅増加 (要精査)";
+                    else if (pct >= 10.0) d.Assessment = "増加傾向";
+                    else if (pct <= -10.0) d.Assessment = "減少";
+                    else d.Assessment = "横ばい";
+                }
+                else
+                {
+                    d.ChangePercentDisplay = "N/A";
+                    d.Assessment = diff > 0 ? "増加" : "変化なし";
+                }
+            }
+            else
+            {
+                d.DeltaDisplay = "N/A";
+                d.ChangePercentDisplay = "N/A";
+                d.Assessment = "単一時点のみ";
+            }
+            list.Add(d);
+        }
+
+        private static void MergeComponents(
+            EclipseMatComparisonResult res,
+            List<ParsedComponentEntry> beforeComps,
+            List<ParsedComponentEntry> afterComps,
+            List<EclipseMatComponentItem> compareTableItems)
+        {
+            Dictionary<string, EclipseMatComponentItem> merged = new Dictionary<string, EclipseMatComponentItem>(StringComparer.OrdinalIgnoreCase);
+
+            for (int i = 0; i < beforeComps.Count; i++)
+            {
+                ParsedComponentEntry e = beforeComps[i];
+                EclipseMatComponentItem item;
+                if (!merged.TryGetValue(e.Name, out item))
+                {
+                    item = new EclipseMatComponentItem
+                    {
+                        Category = e.Category,
+                        ComponentName = e.Name,
+                        DetailNote = e.Note
+                    };
+                    merged[e.Name] = item;
+                }
+                if (!item.HasBefore || e.Bytes > item.BeforeBytes)
+                {
+                    item.BeforeBytes = e.Bytes;
+                    item.HasBefore = true;
+                }
+            }
+
+            for (int i = 0; i < afterComps.Count; i++)
+            {
+                ParsedComponentEntry e = afterComps[i];
+                EclipseMatComponentItem item;
+                if (!merged.TryGetValue(e.Name, out item))
+                {
+                    item = new EclipseMatComponentItem
+                    {
+                        Category = e.Category,
+                        ComponentName = e.Name,
+                        DetailNote = e.Note
+                    };
+                    merged[e.Name] = item;
+                }
+                if (!item.HasAfter || e.Bytes > item.AfterBytes)
+                {
+                    item.AfterBytes = e.Bytes;
+                    item.HasAfter = true;
+                    if (e.HasShare)
+                    {
+                        item.AfterSharePercent = e.SharePercent;
+                        item.HasAfterShare = true;
+                    }
+                }
+            }
+
+            List<EclipseMatComponentItem> list = new List<EclipseMatComponentItem>(merged.Values);
+            bool hasBothSides = (beforeComps.Count > 0 && afterComps.Count > 0);
+            for (int i = 0; i < list.Count; i++)
+            {
+                EclipseMatComponentItem it = list[i];
+                it.DeltaBytes = (it.HasAfter ? it.AfterBytes : 0L) - (it.HasBefore ? it.BeforeBytes : 0L);
+                if (!hasBothSides)
+                {
+                    it.Status = "単一時点";
+                }
+                else if (it.HasAfter && !it.HasBefore)
+                {
+                    it.Status = "新規出現";
+                }
+                else if (!it.HasAfter && it.HasBefore)
+                {
+                    it.Status = "解消";
+                }
+                else if (it.DeltaBytes > 0)
+                {
+                    double ratio = (it.BeforeBytes > 0) ? ((double)it.DeltaBytes / it.BeforeBytes) : 1.0;
+                    it.Status = (ratio >= 0.30 || it.DeltaBytes >= 10L * 1024 * 1024) ? "大幅増加" : "増加";
+                }
+                else if (it.DeltaBytes < 0)
+                {
+                    it.Status = "減少";
+                }
+                else
+                {
+                    it.Status = "変化小";
+                }
+            }
+
+            // Append Compare Table items if not already merged
+            for (int i = 0; i < compareTableItems.Count; i++)
+            {
+                EclipseMatComponentItem ci = compareTableItems[i];
+                if (!merged.ContainsKey(ci.ComponentName))
+                {
+                    list.Add(ci);
+                }
+            }
+
+            list.Sort(delegate(EclipseMatComponentItem x, EclipseMatComponentItem y)
+            {
+                int cmp = y.DeltaBytes.CompareTo(x.DeltaBytes);
+                if (cmp != 0) return cmp;
+                return y.AfterBytes.CompareTo(x.AfterBytes);
+            });
+
+            int limit = Math.Min(list.Count, 40);
+            for (int i = 0; i < limit; i++)
+            {
+                list[i].Rank = i + 1;
+                res.Components.Add(list[i]);
+            }
+        }
+
+        private static Dictionary<string, string> ReadHtmlPagesFromZip(string zipPath)
+        {
+            Dictionary<string, string> pages = new Dictionary<string, string>(StringComparer.OrdinalIgnoreCase);
+            using (FileStream fs = new FileStream(zipPath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite))
+            using (ZipArchive za = new ZipArchive(fs, ZipArchiveMode.Read))
+            {
+                for (int i = 0; i < za.Entries.Count; i++)
+                {
+                    ZipArchiveEntry entry = za.Entries[i];
+                    if (entry.FullName.EndsWith(".html", StringComparison.OrdinalIgnoreCase) ||
+                        entry.FullName.EndsWith(".htm", StringComparison.OrdinalIgnoreCase))
+                    {
+                        using (Stream s = entry.Open())
+                        using (StreamReader sr = new StreamReader(s, Encoding.UTF8, true))
+                        {
+                            pages[entry.FullName] = sr.ReadToEnd();
+                        }
+                    }
+                }
+            }
+            return pages;
+        }
+
+        private static List<string> ExtractCells(string trInnerHtml)
+        {
+            List<string> list = new List<string>();
+            MatchCollection ms = TdThRegex.Matches(trInnerHtml);
+            for (int i = 0; i < ms.Count; i++)
+            {
+                list.Add(StripHtml(ms[i].Groups[2].Value));
+            }
+            return list;
+        }
+
+        private static string StripHtml(string html)
+        {
+            if (string.IsNullOrEmpty(html)) return "";
+            string noScript = ScriptStyleRegex.Replace(html, " ");
+            string noTags = TagRegex.Replace(noScript, " ");
+            string decoded = DecodeHtmlEntities(noTags);
+            return NormalizeSpace(decoded);
+        }
+
+        private static string StripHtmlPreserveNewlines(string html)
+        {
+            if (string.IsNullOrEmpty(html)) return "";
+            string noScript = ScriptStyleRegex.Replace(html, " ");
+            string withBreaks = Regex.Replace(noScript, @"</?(p|div|br|li|tr|h[1-6])\b[^>]*>", "\n", RegexOptions.IgnoreCase);
+            string noTags = TagRegex.Replace(withBreaks, " ");
+            return DecodeHtmlEntities(noTags);
+        }
+
+        private static string NormalizeSpace(string text)
+        {
+            if (string.IsNullOrEmpty(text)) return "";
+            return WhitespaceRegex.Replace(text, " ").Trim();
+        }
+
+        private static string DecodeHtmlEntities(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            s = s.Replace("&nbsp;", " ")
+                 .Replace("&amp;", "&")
+                 .Replace("&lt;", "<")
+                 .Replace("&gt;", ">")
+                 .Replace("&quot;", "\"")
+                 .Replace("&#39;", "'")
+                 .Replace("&apos;", "'")
+                 .Replace("&raquo;", "»")
+                 .Replace("&laquo;", "«");
+            s = NumericEntityRegex.Replace(s, delegate(Match m)
+            {
+                int code;
+                if (int.TryParse(m.Groups[1].Value, out code) && code >= 32 && code <= 0xFFFF)
+                    return ((char)code).ToString();
+                return " ";
+            });
+            s = HexEntityRegex.Replace(s, delegate(Match m)
+            {
+                int code;
+                if (int.TryParse(m.Groups[1].Value, NumberStyles.HexNumber, CultureInfo.InvariantCulture, out code) && code >= 32 && code <= 0xFFFF)
+                    return ((char)code).ToString();
+                return " ";
+            });
+            return s;
+        }
+
+        private static string CleanMatObjectName(string name)
+        {
+            if (string.IsNullOrEmpty(name)) return "";
+            // Remove trailing "@ 0x7f123456" hex address suffix if present for clean Before/After matching
+            string cleaned = Regex.Replace(name, @"\s*@\s*0x[0-9a-fA-F]+\b", "").Trim();
+            return cleaned;
+        }
+
+        private static bool TryParseLongCount(string text, out long value)
+        {
+            value = 0;
+            if (string.IsNullOrEmpty(text)) return false;
+            string s = text.Trim();
+            Match m = Regex.Match(s, @"^[\+\-]?[\d,]+");
+            if (!m.Success) return false;
+            string digits = m.Value.Replace(",", "");
+            return long.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);
+        }
+
+        private static bool TryParseByteSize(string text, out long bytes)
+        {
+            bytes = 0;
+            if (string.IsNullOrEmpty(text)) return false;
+            Match m = ByteWithUnitRegex.Match(text);
+            if (m.Success)
+            {
+                double val;
+                if (!double.TryParse(m.Groups[1].Value.Replace(",", ""), NumberStyles.Float, CultureInfo.InvariantCulture, out val))
+                    return false;
+                string unit = m.Groups[2].Value.ToUpperInvariant();
+                if (unit == "GB" || unit == "GIB") bytes = (long)Math.Round(val * 1024.0 * 1024.0 * 1024.0);
+                else if (unit == "MB" || unit == "MIB") bytes = (long)Math.Round(val * 1024.0 * 1024.0);
+                else if (unit == "KB" || unit == "KIB") bytes = (long)Math.Round(val * 1024.0);
+                else bytes = (long)Math.Round(val);
+                return true;
+            }
+            return TryParseLongCount(text, out bytes);
+        }
+
+        private static bool TryParseSignedByteSize(string text, out long bytes)
+        {
+            bytes = 0;
+            if (string.IsNullOrEmpty(text)) return false;
+            string trimmed = text.Trim();
+            bool neg = trimmed.StartsWith("-", StringComparison.Ordinal);
+            string unsignedText = trimmed.TrimStart('+', '-', ' ');
+            long absVal;
+            if (!TryParseByteSize(unsignedText, out absVal)) return false;
+            bytes = neg ? -absVal : absVal;
+            return true;
+        }
+    }
+}
