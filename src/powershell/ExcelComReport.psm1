@@ -179,6 +179,77 @@ function Set-ExcelSectionBar {
     }
 }
 
+function Set-ExcelRangeMatrixSafe {
+    param(
+        [object]$Sheet,
+        [object]$Range,
+        [int]$StartRow,
+        [int]$StartCol,
+        [object[,]]$Matrix
+    )
+    $rows = $Matrix.GetLength(0)
+    $cols = $Matrix.GetLength(1)
+    if ($rows -le 0 -or $cols -le 0) { return }
+
+    # PSObject ラッパーや Int64 (32bit Excel COM で失敗し得る) を正規化した純粋な object[,] を構築
+    $clean = New-Object 'object[,]' $rows, $cols
+    for ($r = 0; $r -lt $rows; $r++) {
+        for ($c = 0; $c -lt $cols; $c++) {
+            $v = $Matrix[$r, $c]
+            if ($null -ne $v -and $v -is [psobject]) {
+                $v = $v.BaseObject
+            }
+            if ($v -is [long] -or $v -is [uint64]) {
+                $v = [double]$v
+            }
+            $clean[$r, $c] = $v
+        }
+    }
+
+    if ($rows -eq 1 -and $cols -eq 1) {
+        $Range.Value2 = $clean[0, 0]
+        return
+    }
+
+    # PowerShell 5.1 の COM プロパティバインダが object[,] を string に誤キャストする不具合を回避するため、
+    # Reflection.InvokeMember (IDispatch SetProperty) で直接 Value2 を設定し、失敗時はセル単位へフォールバックする
+    try {
+        $invokeArgs = New-Object 'object[]' 1
+        $invokeArgs[0] = $clean
+        [void]$Range.GetType().InvokeMember(
+            'Value2',
+            [System.Reflection.BindingFlags]::SetProperty,
+            $null,
+            $Range,
+            $invokeArgs
+        )
+        return
+    }
+    catch {
+        # 環境依存 (Office PIA 構成等) で配列一括設定が失敗した場合はセル単位書き込みにフォールバック
+    }
+
+    $cells = $null
+    try {
+        $cells = $Sheet.Cells
+        for ($r = 0; $r -lt $rows; $r++) {
+            for ($c = 0; $c -lt $cols; $c++) {
+                $cell = $null
+                try {
+                    $cell = $cells.Item($StartRow + $r, $StartCol + $c)
+                    $cell.Value2 = $clean[$r, $c]
+                }
+                finally {
+                    Release-ComObjectSafe $cell
+                }
+            }
+        }
+    }
+    finally {
+        Release-ComObjectSafe $cells
+    }
+}
+
 function Set-ExcelTableHeader {
     param(
         [object]$Sheet,
@@ -187,7 +258,8 @@ function Set-ExcelTableHeader {
         [string]$FontName,
         [double]$RowHeight = 26
     )
-    $cols = $Headers.Length
+    $cols = Get-ComSafeCount $Headers
+    if ($cols -le 0) { return }
     $matrix = New-Object 'object[,]' 1, $cols
     for ($c = 0; $c -lt $cols; $c++) {
         $matrix[0, $c] = $Headers[$c]
@@ -198,7 +270,7 @@ function Set-ExcelTableHeader {
         $cells = $Sheet.Cells
         $ca = $cells.Item($Row, 1); $cb = $cells.Item($Row, $cols)
         $rng = $Sheet.Range($ca, $cb)
-        $rng.Value2 = $matrix
+        Set-ExcelRangeMatrixSafe -Sheet $Sheet -Range $rng -StartRow $Row -StartCol 1 -Matrix $matrix
         $interior = $rng.Interior; $interior.Color = ConvertTo-ExcelBgrColor '#1F4E79'
         $font = $rng.Font; $font.Name = $FontName; $font.Size = 9.5; $font.Bold = $true; $font.Color = ConvertTo-ExcelBgrColor '#FFFFFF'
         $rng.HorizontalAlignment = $script:XL_HALIGN_CENTER
@@ -233,7 +305,7 @@ function Write-ExcelBulkMatrix {
         $ca = $cells.Item($StartRow, $StartCol)
         $cb = $cells.Item($StartRow + $rows - 1, $StartCol + $cols - 1)
         $rng = $Sheet.Range($ca, $cb)
-        $rng.Value2 = $Matrix
+        Set-ExcelRangeMatrixSafe -Sheet $Sheet -Range $rng -StartRow $StartRow -StartCol $StartCol -Matrix $Matrix
         $font = $rng.Font
         $font.Name = $FontName
         $font.Size = 9.5
