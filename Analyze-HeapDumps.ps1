@@ -121,6 +121,18 @@ function Get-SafeCount {
     return @($Value).Count
 }
 
+function Get-OptionalProp {
+    param($Object, [string]$Name, $Default = $null)
+    if ($null -eq $Object) { return $Default }
+    if ($Object -is [System.Collections.IDictionary]) {
+        if ($Object.Contains($Name)) { return $Object[$Name] }
+        return $Default
+    }
+    $p = $Object.PSObject.Properties[$Name]
+    if ($null -ne $p) { return $p.Value }
+    return $Default
+}
+
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $coreDir    = Join-Path $scriptRoot 'src\core'
 $psModDir   = Join-Path $scriptRoot 'src\powershell'
@@ -323,7 +335,7 @@ try {
     }
 
     # 入力ファイル探索
-    $phaseCfg = if ($null -ne $cfg) { $cfg.phaseDetection } else { $null }
+    $phaseCfg = Get-OptionalProp -Object $cfg -Name 'phaseDetection'
     $inputs = @(Get-SnapshotInputs `
         -InputDir $effectiveInputDir `
         -BeforeFiles $effectiveBeforeFiles `
@@ -367,21 +379,34 @@ Initialize-HeapDumpEngine -CoreSourceDir $coreDir -CacheDir $cacheDir -ForceReco
 
 # AnalysisOptions 構築
 $aOpts = New-Object JavaHeapDumpTool.AnalysisOptions
-if ($null -ne $cfg -and $null -ne $cfg.analysis) {
-    if (-not [string]::IsNullOrEmpty([string]$cfg.analysis.mode)) { $aOpts.Mode = [string]$cfg.analysis.mode }
-    if ($cfg.analysis.maxGraphObjects -gt 0) { $aOpts.MaxGraphObjects = [int]$cfg.analysis.maxGraphObjects }
-    if ($cfg.analysis.topDominators -gt 0) { $aOpts.TopDominators = [int]$cfg.analysis.topDominators }
-    if ($cfg.analysis.topStaticHolders -gt 0) { $aOpts.TopStaticHolders = [int]$cfg.analysis.topStaticHolders }
-    if ($cfg.analysis.topCollections -gt 0) { $aOpts.TopCollections = [int]$cfg.analysis.topCollections }
-    if ($cfg.analysis.minCollectionElements -gt 0) { $aOpts.MinCollectionElements = [int]$cfg.analysis.minCollectionElements }
+$cfgAnalysis = Get-OptionalProp -Object $cfg -Name 'analysis'
+if ($null -ne $cfgAnalysis) {
+    $vMode = Get-OptionalProp -Object $cfgAnalysis -Name 'mode'
+    if (-not [string]::IsNullOrEmpty([string]$vMode)) { $aOpts.Mode = [string]$vMode }
+    $vMaxG = Get-OptionalProp -Object $cfgAnalysis -Name 'maxGraphObjects' -Default 0
+    if ($vMaxG -gt 0) { $aOpts.MaxGraphObjects = [int]$vMaxG }
+    $vTopD = Get-OptionalProp -Object $cfgAnalysis -Name 'topDominators' -Default 0
+    if ($vTopD -gt 0) { $aOpts.TopDominators = [int]$vTopD }
+    $vTopS = Get-OptionalProp -Object $cfgAnalysis -Name 'topStaticHolders' -Default 0
+    if ($vTopS -gt 0) { $aOpts.TopStaticHolders = [int]$vTopS }
+    $vTopC = Get-OptionalProp -Object $cfgAnalysis -Name 'topCollections' -Default 0
+    if ($vTopC -gt 0) { $aOpts.TopCollections = [int]$vTopC }
+    $vMinC = Get-OptionalProp -Object $cfgAnalysis -Name 'minCollectionElements' -Default 0
+    if ($vMinC -gt 0) { $aOpts.MinCollectionElements = [int]$vMinC }
 }
-if ($null -ne $cfg -and $null -ne $cfg.report -and $cfg.report.maxGcRootPathDepth -gt 0) {
-    $aOpts.MaxGcRootPathDepth = [int]$cfg.report.maxGcRootPathDepth
+$cfgReport = Get-OptionalProp -Object $cfg -Name 'report'
+$vMaxDepth = Get-OptionalProp -Object $cfgReport -Name 'maxGcRootPathDepth' -Default 0
+if ($vMaxDepth -gt 0) {
+    $aOpts.MaxGcRootPathDepth = [int]$vMaxDepth
 }
-if ($null -ne $cfg -and $null -ne $cfg.target) {
-    if ($null -ne $cfg.target.appPackagePrefixes) { $aOpts.AppPackagePrefixes = [string[]]$cfg.target.appPackagePrefixes }
-    if ($null -ne $cfg.target.jbossPackagePrefixes) { $aOpts.JBossPackagePrefixes = [string[]]$cfg.target.jbossPackagePrefixes }
-    if ($null -ne $cfg.target.thirdPartyPackagePrefixes) { $aOpts.ThirdPartyPackagePrefixes = [string[]]$cfg.target.thirdPartyPackagePrefixes }
+$cfgTarget = Get-OptionalProp -Object $cfg -Name 'target'
+if ($null -ne $cfgTarget) {
+    $vAppP = Get-OptionalProp -Object $cfgTarget -Name 'appPackagePrefixes'
+    if ($null -ne $vAppP) { $aOpts.AppPackagePrefixes = [string[]]@($vAppP) }
+    $vJbossP = Get-OptionalProp -Object $cfgTarget -Name 'jbossPackagePrefixes'
+    if ($null -ne $vJbossP) { $aOpts.JBossPackagePrefixes = [string[]]@($vJbossP) }
+    $vThirdP = Get-OptionalProp -Object $cfgTarget -Name 'thirdPartyPackagePrefixes'
+    if ($null -ne $vThirdP) { $aOpts.ThirdPartyPackagePrefixes = [string[]]@($vThirdP) }
 }
 if ((Get-SafeCount $effectiveAppPackagePrefixes) -gt 0) { $aOpts.AppPackagePrefixes = $effectiveAppPackagePrefixes }
 if (-not [string]::IsNullOrEmpty($effectiveAnalysisMode)) { $aOpts.Mode = $effectiveAnalysisMode }
@@ -418,7 +443,7 @@ for ($i = 0; $i -lt $inputCount; $i++) {
         $snap.SequenceOrder = $i + 1
         $snapshotList.Add($snap)
         Write-Host ("     完了: {0:0.00}s | Objects={1:N0} | Heap={2:0.00} MB | Mode={3} | WARs=[{4}]" -f `
-            $hRes.ParseSeconds, $hRes.TotalObjects, ($hRes.TotalShallowBytes / 1MB), $hRes.AnalysisModeUsed, ([string]::Join(', ', $hRes.DetectedWars.ToArray()))) -ForegroundColor Gray
+            $hRes.ParseSeconds, $hRes.TotalObjects, ($hRes.TotalShallowBytes / 1MB), $hRes.AnalysisModeUsed, ([string]::Join(', ', [string[]]@($hRes.DetectedWars)))) -ForegroundColor Gray
     }
     else {
         Write-Host ("  -> Histogram解析開始: {0} (Phase={1})..." -f $it.FileName, $it.Phase)
@@ -441,17 +466,25 @@ Write-Progress -Activity 'Java ヒープダンプ解析中' -Completed
 # 時系列比較＆リークスコアリング
 Write-Host "`n[3/4] 時系列比較・WAR帰属統合・リークスコアリングを実行しています..." -ForegroundColor Yellow
 $sOpts = New-Object JavaHeapDumpTool.ScoringOptions
-if ($null -ne $cfg -and $null -ne $cfg.target -and -not [string]::IsNullOrEmpty([string]$cfg.target.environmentName)) {
-    $sOpts.EnvironmentName = [string]$cfg.target.environmentName
+$vEnvName = Get-OptionalProp -Object $cfgTarget -Name 'environmentName'
+if (-not [string]::IsNullOrEmpty([string]$vEnvName)) {
+    $sOpts.EnvironmentName = [string]$vEnvName
 }
-if ($null -ne $cfg -and $null -ne $cfg.analysis) {
-    if ($cfg.analysis.topSuspects -gt 0) { $sOpts.TopSuspects = [int]$cfg.analysis.topSuspects }
-    if ($cfg.analysis.topHistogramClasses -gt 0) { $sOpts.TopHistogramClasses = [int]$cfg.analysis.topHistogramClasses }
-    if ($cfg.analysis.minGrowthBytesForAlert -gt 0) { $sOpts.MinGrowthBytesForAlert = [long]$cfg.analysis.minGrowthBytesForAlert }
-    if ($cfg.analysis.highUnreclaimedRatioThreshold -gt 0) { $sOpts.HighUnreclaimedRatioThreshold = [double]$cfg.analysis.highUnreclaimedRatioThreshold }
-    if ($cfg.analysis.criticalLeakScoreThreshold -gt 0) { $sOpts.CriticalThreshold = [int]$cfg.analysis.criticalLeakScoreThreshold }
-    if ($cfg.analysis.highLeakScoreThreshold -gt 0) { $sOpts.HighThreshold = [int]$cfg.analysis.highLeakScoreThreshold }
-    if ($cfg.analysis.mediumLeakScoreThreshold -gt 0) { $sOpts.MediumThreshold = [int]$cfg.analysis.mediumLeakScoreThreshold }
+if ($null -ne $cfgAnalysis) {
+    $vTopSus = Get-OptionalProp -Object $cfgAnalysis -Name 'topSuspects' -Default 0
+    if ($vTopSus -gt 0) { $sOpts.TopSuspects = [int]$vTopSus }
+    $vTopHist = Get-OptionalProp -Object $cfgAnalysis -Name 'topHistogramClasses' -Default 0
+    if ($vTopHist -gt 0) { $sOpts.TopHistogramClasses = [int]$vTopHist }
+    $vMinG = Get-OptionalProp -Object $cfgAnalysis -Name 'minGrowthBytesForAlert' -Default 0
+    if ($vMinG -gt 0) { $sOpts.MinGrowthBytesForAlert = [long]$vMinG }
+    $vUnr = Get-OptionalProp -Object $cfgAnalysis -Name 'highUnreclaimedRatioThreshold' -Default 0
+    if ($vUnr -gt 0) { $sOpts.HighUnreclaimedRatioThreshold = [double]$vUnr }
+    $vCrit = Get-OptionalProp -Object $cfgAnalysis -Name 'criticalLeakScoreThreshold' -Default 0
+    if ($vCrit -gt 0) { $sOpts.CriticalThreshold = [int]$vCrit }
+    $vHigh = Get-OptionalProp -Object $cfgAnalysis -Name 'highLeakScoreThreshold' -Default 0
+    if ($vHigh -gt 0) { $sOpts.HighThreshold = [int]$vHigh }
+    $vMed = Get-OptionalProp -Object $cfgAnalysis -Name 'mediumLeakScoreThreshold' -Default 0
+    if ($vMed -gt 0) { $sOpts.MediumThreshold = [int]$vMed }
 }
 
 $report = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshotList, $sOpts)
@@ -475,17 +508,20 @@ if ([string]::IsNullOrEmpty($effectiveOutputPath)) {
 
 $effectiveEngine = $effectiveExcelEngine
 if ([string]::IsNullOrEmpty($effectiveEngine)) {
-    if ($null -ne $cfg -and $null -ne $cfg.report -and -not [string]::IsNullOrEmpty([string]$cfg.report.excelEngine)) {
-        $effectiveEngine = [string]$cfg.report.excelEngine
+    $vEng = Get-OptionalProp -Object $cfgReport -Name 'excelEngine'
+    if (-not [string]::IsNullOrEmpty([string]$vEng)) {
+        $effectiveEngine = [string]$vEng
     }
     else {
         $effectiveEngine = 'Com'
     }
 }
-$fontName = if ($null -ne $cfg -and $null -ne $cfg.report -and -not [string]::IsNullOrEmpty([string]$cfg.report.fontName)) { [string]$cfg.report.fontName } else { 'Meiryo UI' }
+$vFont = Get-OptionalProp -Object $cfgReport -Name 'fontName'
+$fontName = if (-not [string]::IsNullOrEmpty([string]$vFont)) { [string]$vFont } else { 'Meiryo UI' }
 $includeCharts = -not $effectiveNoCharts
-if (-not $effectiveNoCharts -and $null -ne $cfg -and $null -ne $cfg.report -and $null -ne $cfg.report.includeCharts) {
-    $includeCharts = [bool]$cfg.report.includeCharts
+$vIncCharts = Get-OptionalProp -Object $cfgReport -Name 'includeCharts'
+if (-not $effectiveNoCharts -and $null -ne $vIncCharts) {
+    $includeCharts = [bool]$vIncCharts
 }
 
 # Excel レポート生成
@@ -503,7 +539,9 @@ else {
         $finalExcelPath = Export-HeapAnalysisExcelCom -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
     }
     catch {
-        Write-Warning ("Excel COM が利用できないため OpenXML エンジンへフォールバックします: {0}" -f $_.Exception.Message)
+        $posInfo = if ($null -ne $_.InvocationInfo -and -not [string]::IsNullOrEmpty($_.InvocationInfo.PositionMessage)) { ' | ' + ($_.InvocationInfo.PositionMessage.Trim() -replace '?
+', ' ') } else { '' }
+        Write-Warning ("Excel COM が利用できないため OpenXML エンジンへフォールバックします: {0}{1}" -f $_.Exception.Message, $posInfo)
         $finalExcelPath = Export-HeapAnalysisExcelOpenXml -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
     }
 }
