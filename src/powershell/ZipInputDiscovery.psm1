@@ -718,7 +718,10 @@ function Assert-ZipSingleCaptureGroup {
     $folders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($item in $SelectedTargets) { [void]$folders.Add([string]$item.BaseDir) }
     if ($folders.Count -gt 1) {
-        throw 'ZIP 内の複数フォルダをまたいで比較できません。採取元のフォルダを1つだけ選択してください。'
+        # 2 件だけの選択はペア比較 (例: 別日の after 同士の比較) として、フォルダをまたぐことを許可する。
+        # 3 件以上の時系列解析は採取元が混ざると比較の前提が崩れるため、従来どおり単一フォルダのみとする。
+        if ((Get-ZipSafeCount $SelectedTargets) -eq 2) { return }
+        throw 'ZIP 内の複数フォルダをまたいで比較できません。採取元のフォルダを1つだけ選択してください (2 件だけの選択時はペア比較としてフォルダをまたげます)。'
     }
 }
 
@@ -1071,8 +1074,14 @@ function New-ZipTargetSelectionForm {
         if ($uCnt -gt 0) { $phaseParts.Add(('Unknown: {0}' -f $uCnt)) }
         $msg = '選択中: {0} 件 ({1} | HPROF: {2}, Histogram: {3} | 展開サイズ: {4})' -f $cnt, ($phaseParts -join ' / '), $hCnt, $tCnt, $sizeText
         if ((Get-ZipSafeCount $folderSet) -gt 1) {
-            $msg += '  ※ 複数フォルダをまたいだ解析はできません。1フォルダを選択してください。'
-            $st.SummaryLabel.ForeColor = [System.Drawing.Color]::DarkOrange
+            if ($cnt -eq 2) {
+                $msg += '  ※ 2 件のペア比較としてフォルダをまたいで解析します (古い方が Before、新しい方が After として扱われます)。'
+                $st.SummaryLabel.ForeColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
+            }
+            else {
+                $msg += '  ※ 複数フォルダをまたいだ解析はできません。1フォルダを選択してください (2 件だけの選択時はペア比較としてフォルダをまたげます)。'
+                $st.SummaryLabel.ForeColor = [System.Drawing.Color]::DarkOrange
+            }
         }
         else {
             $st.SummaryLabel.ForeColor = [System.Drawing.Color]::FromArgb(31, 78, 121)

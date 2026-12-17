@@ -649,6 +649,25 @@ Test-Case 'RJ3-03 Find-DuplicateSnapshotPath: マニフェスト内の重複、�
 Test-Case 'RJ3-03 Get-SnapshotCandidatePaths: -InputDir 由来の重複は大文字小文字を区別せず除去 (1 件)' { $cpCase.Count -eq 1 }
 Test-Case 'RJ3-03 Get-SnapshotCandidatePaths: マニフェスト・明示指定どうしの重複は除去しない (重複チェックで止めるため)' { $cpMf.Count -eq 2 }
 
+Write-Section '=== 12. after 同士のペア比較 (同一日・別時刻 / 別日) ==='
+$dPairDay = Join-Path $tmpRoot 'pair_same_day'
+New-Item -ItemType Directory -Path $dPairDay -Force | Out-Null
+New-HistogramFile -Path (Join-Path $dPairDay 'heap_histogram_after_20261214_103000.txt') -Rows $beforeRows
+New-HistogramFile -Path (Join-Path $dPairDay 'heap_histogram_after_20261214_153000.txt') -Rows $afterRows
+$inPairDay = @(Get-SnapshotInputs -InputDir $dPairDay)
+$repPairDay = Invoke-Core -Inputs $inPairDay
+Test-Case 'after 同士 (同一日・別時刻): 古い方が Before、新しい方が After として比較される' { $inPairDay.Count -eq 2 -and $inPairDay[0].Phase -eq 'Before' -and $inPairDay[0].FileName -eq 'heap_histogram_after_20261214_103000.txt' -and $inPairDay[1].Phase -eq 'After' -and $inPairDay[1].FileName -eq 'heap_histogram_after_20261214_153000.txt' }
+Test-Case 'after 同士 (同一日・別時刻): 純増 = After - Before (正の値)' { $repPairDay.NetTotalHeapGrowthBytes -eq 8985000 }
+
+$dPairDays = Join-Path $tmpRoot 'pair_diff_days'
+New-Item -ItemType Directory -Path $dPairDays -Force | Out-Null
+New-HistogramFile -Path (Join-Path $dPairDays 'heap_histogram_after_20261214_103000.txt') -Rows $beforeRows
+New-HistogramFile -Path (Join-Path $dPairDays 'heap_histogram_after_20261215_103000.txt') -Rows $afterRows
+$inPairDays = @(Get-SnapshotInputs -InputDir $dPairDays)
+$repPairDays = Invoke-Core -Inputs $inPairDays
+Test-Case 'after 同士 (別日): 日付の古い方が Before、新しい方が After として比較される' { $inPairDays.Count -eq 2 -and $inPairDays[0].Phase -eq 'Before' -and $inPairDays[0].FileName -eq 'heap_histogram_after_20261214_103000.txt' -and $inPairDays[1].Phase -eq 'After' -and $inPairDays[1].FileName -eq 'heap_histogram_after_20261215_103000.txt' }
+Test-Case 'after 同士 (別日): 純増 = After - Before (正の値)' { $repPairDays.NetTotalHeapGrowthBytes -eq 8985000 }
+
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" 2ファイル比較テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
