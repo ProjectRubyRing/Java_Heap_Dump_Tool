@@ -162,6 +162,8 @@ function Invoke-Core {
     for ($i = 0; $i -lt $Inputs.Count; $i++) {
         $it = $Inputs[$i]
         $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $it.Phase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
+        $snap.HasReliableTimestamp = [bool]$it.HasManifestTimestamp
+        $snap.CaptureGroup = [string]$it.CaptureGroup
         $snap.SequenceOrder = $i + 1
         $list.Add($snap)
     }

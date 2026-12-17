@@ -99,11 +99,12 @@ function Initialize-HeapDumpEngine {
     }
 
     if ($isCoreRuntime) {
-        # PowerShell 7+ (.NET): -CompilerParameters は非対応のため -ReferencedAssemblies を使用
+        # PowerShell 7+ (.NET): -ReferencedAssemblies replaces the default framework reference set.
+        # Keep the defaults so generic collections and other framework types remain available.
         if (-not [string]::IsNullOrEmpty($dllPath)) {
             $tmpDll = "{0}.{1}.tmp.dll" -f $dllPath, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
             try {
-                Add-Type -LiteralPath $sourceFiles -ReferencedAssemblies $refAssemblies -OutputAssembly $tmpDll -OutputType Library -ErrorAction Stop
+                Add-Type -LiteralPath $sourceFiles -CompilerOptions '/langversion:5' -OutputAssembly $tmpDll -OutputType Library -ErrorAction Stop
                 if (Test-Path -LiteralPath $dllPath) {
                     if ($ForceRecompile) {
                         Move-Item -LiteralPath $tmpDll -Destination $dllPath -Force
@@ -131,7 +132,7 @@ function Initialize-HeapDumpEngine {
             }
         }
 
-        Add-Type -LiteralPath $sourceFiles -ReferencedAssemblies $refAssemblies -ErrorAction Stop
+        Add-Type -LiteralPath $sourceFiles -CompilerOptions '/langversion:5' -ErrorAction Stop
         return
     }
 

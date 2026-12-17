@@ -169,7 +169,9 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 - `heap_histogram_before_<YYYYMMDD_HHMMSS>.txt`（`.txt.gz` 可）
 - `heap_histogram_after_<YYYYMMDD_HHMMSS>.txt`（`.txt.gz` 可）
 
-**対応する ZIP 内フォルダ構成（両方自動対応）**
+**対応する ZIP 内フォルダ構成**
+
+- perf/ がある ZIP では、入れ子 ZIP も含め、最寄りの perf/ 単位で配下の対象をグループ化します。以下は perf/ がない場合のフォールバックです。
 
 - `.hprof` ファイルが見つかったフォルダを起点に、同じフォルダ内の `heap_histogram_*.txt` を検出（例: `run01/heap_before_*.hprof` と `run01/heap_histogram_before_*.txt`）
 - `hprof` サブフォルダが見つかった親フォルダを起点に、同じ親フォルダ内（および `hprof/` 内）の `heap_histogram_*.txt` を検出（例: `run01/hprof/heap_before_*.hprof` と `run01/heap_histogram_before_*.txt`）
@@ -373,4 +375,6 @@ Windows 11 環境に展開した **Eclipse MAT (Memory Analyzer Tool 1.17.0)** �
 - **ダウンロードリンク**: https://www.eclipse.org/downloads/download.php?file=/mat/1.17.0/rcp/MemoryAnalyzer-1.17.0.20260601-win32.win32.x86_64.zip
 - **指定方法**: 展開先フォルダ（例: `C:\tools\mat`）または `ParseHeapDump.bat` / `MemoryAnalyzer.exe` のフルパスを指定してください。
 - **実行内容**: Before / After の `.hprof` に対して `overview`・`suspects`・`top_components` をバッチ実行し、Before / After の両方が揃っている場合は `-baseline` による2スナップショット差分比較 (`suspects2`) も併せて実行します。
+- **差分の扱い**: MAT の一覧に片側しか出ていない項目は、ゼロ・新規・解消とはせず、差分を N/A と表示します。MAT の前後差分と標準分析は別の根拠であり、同じ JVM・同じ採取条件だったことを確認してください。
+- **作業領域**: MAT のインデックスなどは一時領域に出力します。元の HPROF と一時領域が別ドライブの場合はコピーを作るため、一時領域の空き容量を確認してください。
 - **フォールバック動作**: 指定パスに Eclipse MAT が配置されていない場合や実行に失敗した場合は、GUI ステータス・コンソール警告・Excel シート 01 の分析モード注記に利用不可である旨を明示したうえで、通常の 9 シート分析のみへ自動フォールバックして完了します。

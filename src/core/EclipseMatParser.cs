@@ -79,6 +79,7 @@ namespace JavaHeapDumpTool
         public long AfterBytes { get; set; }
         public bool HasAfter { get; set; }
         public long DeltaBytes { get; set; }
+        public bool HasDelta { get; set; }
         public double AfterSharePercent { get; set; }
         public bool HasAfterShare { get; set; }
         public string Status { get; set; }        // "新規出現", "大幅増加", "増加", "変化小", "減少", "解消", "単一時点"
@@ -227,8 +228,7 @@ namespace JavaHeapDumpTool
                 }
                 else
                 {
-                    res.HasSuspects2Comparison = true;
-                    res.Notes.Add("Eclipse MAT suspects2 (2スナップショット差分リーク解析) で顕著な新規リーク容疑は検出されませんでした。");
+                    res.Notes.Add("Eclipse MAT suspects2 の ZIP から容疑一覧を抽出できませんでした。容疑なしとは判断しません。");
                 }
             }
 
@@ -255,7 +255,7 @@ namespace JavaHeapDumpTool
                 EclipseMatSuspectItem item = afterSuspects[i];
                 if (beforeSuspects.Count > 0 && !string.IsNullOrEmpty(item.Keywords) && !beforeTitles.Contains(item.Keywords.Trim()))
                 {
-                    item.Title = "[新規] " + item.Title;
+                    item.Title = "[Beforeの出力に記載なし] " + item.Title;
                 }
                 res.Suspects.Add(item);
             }
@@ -686,6 +686,7 @@ namespace JavaHeapDumpTool
                     ci.Category = "Compare Table";
                     ci.ComponentName = name;
                     ci.DeltaBytes = deltaBytes;
+                    ci.HasDelta = true;
                     ci.Status = deltaBytes > 0 ? "増加" : "減少";
                     ci.DetailNote = "MAT Compare レポート差分";
                     items.Add(ci);
@@ -806,13 +807,14 @@ namespace JavaHeapDumpTool
             List<ParsedComponentEntry> afterComps,
             List<EclipseMatComponentItem> compareTableItems)
         {
-            Dictionary<string, EclipseMatComponentItem> merged = new Dictionary<string, EclipseMatComponentItem>(StringComparer.OrdinalIgnoreCase);
+            Dictionary<string, EclipseMatComponentItem> merged = new Dictionary<string, EclipseMatComponentItem>(StringComparer.Ordinal);
 
             for (int i = 0; i < beforeComps.Count; i++)
             {
                 ParsedComponentEntry e = beforeComps[i];
                 EclipseMatComponentItem item;
-                if (!merged.TryGetValue(e.Name, out item))
+                string key = e.Category + "\u001f" + e.Note + "\u001f" + e.Name;
+                if (!merged.TryGetValue(key, out item))
                 {
                     item = new EclipseMatComponentItem
                     {
@@ -820,7 +822,7 @@ namespace JavaHeapDumpTool
                         ComponentName = e.Name,
                         DetailNote = e.Note
                     };
-                    merged[e.Name] = item;
+                    merged[key] = item;
                 }
                 if (!item.HasBefore || e.Bytes > item.BeforeBytes)
                 {
@@ -833,7 +835,8 @@ namespace JavaHeapDumpTool
             {
                 ParsedComponentEntry e = afterComps[i];
                 EclipseMatComponentItem item;
-                if (!merged.TryGetValue(e.Name, out item))
+                string key = e.Category + "\u001f" + e.Note + "\u001f" + e.Name;
+                if (!merged.TryGetValue(key, out item))
                 {
                     item = new EclipseMatComponentItem
                     {
@@ -841,7 +844,7 @@ namespace JavaHeapDumpTool
                         ComponentName = e.Name,
                         DetailNote = e.Note
                     };
-                    merged[e.Name] = item;
+                    merged[key] = item;
                 }
                 if (!item.HasAfter || e.Bytes > item.AfterBytes)
                 {
@@ -856,24 +859,17 @@ namespace JavaHeapDumpTool
             }
 
             List<EclipseMatComponentItem> list = new List<EclipseMatComponentItem>(merged.Values);
-            bool hasBothSides = (beforeComps.Count > 0 && afterComps.Count > 0);
             for (int i = 0; i < list.Count; i++)
             {
                 EclipseMatComponentItem it = list[i];
-                it.DeltaBytes = (it.HasAfter ? it.AfterBytes : 0L) - (it.HasBefore ? it.BeforeBytes : 0L);
-                if (!hasBothSides)
+                it.HasDelta = it.HasBefore && it.HasAfter;
+                if (!it.HasDelta)
                 {
-                    it.Status = "単一時点";
+                    it.Status = it.HasAfter ? "Before未掲載" : "After未掲載";
+                    continue;
                 }
-                else if (it.HasAfter && !it.HasBefore)
-                {
-                    it.Status = "新規出現";
-                }
-                else if (!it.HasAfter && it.HasBefore)
-                {
-                    it.Status = "解消";
-                }
-                else if (it.DeltaBytes > 0)
+                it.DeltaBytes = it.AfterBytes - it.BeforeBytes;
+                if (it.DeltaBytes > 0)
                 {
                     double ratio = (it.BeforeBytes > 0) ? ((double)it.DeltaBytes / it.BeforeBytes) : 1.0;
                     it.Status = (ratio >= 0.30 || it.DeltaBytes >= 10L * 1024 * 1024) ? "大幅増加" : "増加";
@@ -892,15 +888,14 @@ namespace JavaHeapDumpTool
             for (int i = 0; i < compareTableItems.Count; i++)
             {
                 EclipseMatComponentItem ci = compareTableItems[i];
-                if (!merged.ContainsKey(ci.ComponentName))
-                {
-                    list.Add(ci);
-                }
+                list.Add(ci);
             }
 
             list.Sort(delegate(EclipseMatComponentItem x, EclipseMatComponentItem y)
             {
-                int cmp = y.DeltaBytes.CompareTo(x.DeltaBytes);
+                int cmp = y.HasDelta.CompareTo(x.HasDelta);
+                if (cmp != 0) return cmp;
+                cmp = y.DeltaBytes.CompareTo(x.DeltaBytes);
                 if (cmp != 0) return cmp;
                 return y.AfterBytes.CompareTo(x.AfterBytes);
             });

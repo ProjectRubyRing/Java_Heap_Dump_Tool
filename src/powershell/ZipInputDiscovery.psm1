@@ -535,13 +535,14 @@ function Find-ZipHeapDumpTargets {
             $anchors = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
 
             $ensureAnchor = {
-                param([string]$BaseDir, [string]$SearchDir, [bool]$IsPerfLayout)
+                param([string]$BaseDir, [string]$SearchDir, [bool]$IsPerfLayout, [bool]$IsHprofSubfolder = $false)
                 if (-not $anchors.ContainsKey($BaseDir)) {
                     $canonicalBase = if ($dirDisplayMap.ContainsKey($BaseDir)) { $dirDisplayMap[$BaseDir] } else { $BaseDir }
                     $anchors[$BaseDir] = [PSCustomObject]@{
                         BaseDir      = $canonicalBase
                         SearchDirs   = (New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase))
                         IsPerfLayout = $IsPerfLayout
+                        IsHprofSubfolder = $IsHprofSubfolder
                     }
                 }
                 $anc = $anchors[$BaseDir]
@@ -550,6 +551,7 @@ function Find-ZipHeapDumpTargets {
                     [void]$anc.SearchDirs.Add($SearchDir)
                 }
                 if ($IsPerfLayout) { $anc.IsPerfLayout = $true }
+                if ($IsHprofSubfolder) { $anc.IsHprofSubfolder = $true }
             }
 
             if ((Get-ZipSafeCount $perfFolderDirs) -gt 0) {
@@ -569,9 +571,19 @@ function Find-ZipHeapDumpTargets {
             }
             else {
                 # ルール 2 (perf ディレクトリが存在しない ZIP 向けフォールバック):
-                # .hprof が見つかったフォルダを起点とする (hprof フォルダ条件なし)
+                # Restore the documented legacy hprof/ layout. Only that immediate
+                # child shares its parent group; never merge arbitrary sibling folders.
                 foreach ($hDir in $HprofMap.Keys) {
-                    & $ensureAnchor $hDir $hDir $false
+                    $lp = Get-ZipDirLeafAndParent -NormalizedDirPath $hDir
+                    if ($lp.Leaf -ieq 'hprof') { & $ensureAnchor $lp.Parent $hDir $false $true }
+                    else { & $ensureAnchor $hDir $hDir $false }
+                }
+                foreach ($dir in $dirDisplayMap.Keys) {
+                    $lp = Get-ZipDirLeafAndParent -NormalizedDirPath $dir
+                    if ($lp.Leaf -ieq 'hprof' -and
+                        ($HistoMap.ContainsKey($lp.Parent) -or $HistoMap.ContainsKey($dir))) {
+                        & $ensureAnchor $lp.Parent $dir $false $true
+                    }
                 }
                 # .hprof が一切ない ZIP で同一フォルダに 2 件以上のヒストグラムがあれば比較対象とする
                 if ($AllowHistogramOnlyFallback -and (Get-ZipSafeCount $anchors) -eq 0) {
@@ -644,7 +656,7 @@ function Find-ZipHeapDumpTargets {
                     })
                 }
 
-                $layoutKind = if ($anc.IsPerfLayout) { 'PerfDirectory' } else { 'SameFolder' }
+                $layoutKind = if ($anc.IsPerfLayout) { 'PerfDirectory' } elseif ($anc.IsHprofSubfolder) { 'HprofSubfolder' } else { 'SameFolder' }
 
                 $gList.Add([PSCustomObject]@{
                     BaseDir                = $anc.BaseDir
