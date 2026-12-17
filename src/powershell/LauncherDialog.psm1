@@ -1629,9 +1629,16 @@ function Show-AnalyzerLauncherDialog {
             return $null
         }
         finally {
-            $ownedFonts = if ($null -ne $form.Tag -and $form.Tag.ContainsKey('OwnedFonts')) { $form.Tag.OwnedFonts } else { @() }
-            if ($null -ne $form.Tag -and $null -ne $form.Tag.ToolTip) {
-                $form.Tag.ToolTip.Dispose()
+            $ownedFonts = @()
+            if ($null -ne $form.Tag) {
+                $ownedFontsProp = $form.Tag.PSObject.Properties['OwnedFonts']
+                if ($null -ne $ownedFontsProp -and $null -ne $ownedFontsProp.Value) {
+                    $ownedFonts = @($ownedFontsProp.Value)
+                }
+                $toolTipProp = $form.Tag.PSObject.Properties['ToolTip']
+                if ($null -ne $toolTipProp -and $null -ne $toolTipProp.Value) {
+                    $toolTipProp.Value.Dispose()
+                }
             }
             $form.Dispose()
             foreach ($fnt in @($ownedFonts)) {
