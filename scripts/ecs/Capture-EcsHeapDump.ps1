@@ -261,16 +261,18 @@ if ($Action -eq 'Histogram' -or $Action -eq 'Both') {
         $cleanLines = New-Object System.Collections.Generic.List[string]
         $inTable = $false
         $hasTotal = $false
+        $hasRows = $false
         foreach ($line in ($rawOut -split "`r?`n")) {
             $stripped = [regex]::Replace($line, '\x1B\[[0-9;?]*[A-Za-z]', '').TrimEnd("`r")
             if ($stripped -match '^\s*num\s+#instances\s+#bytes') { $inTable = $true }
             if ($inTable) {
                 $cleanLines.Add($stripped)
+                if ($stripped -match '^\s*\d+:\s+[0-9,]+\s+[0-9,]+\s+\S') { $hasRows = $true }
                 if ($stripped -match '^\s*Total\s+[0-9,]+\s+[0-9,]+\s*$') { $hasTotal = $true; break }
             }
         }
-        if (-not $hasTotal) {
-            throw 'GC.class_histogram のヘッダまたは Total 行を確認できませんでした。解析対象ファイルは保存しません。'
+        if (-not $hasTotal -or -not $hasRows) {
+            throw 'GC.class_histogram のヘッダ、クラス行、または Total 行を確認できませんでした。解析対象ファイルは保存しません。'
         }
         [System.IO.File]::WriteAllLines($localHistoPath, $cleanLines.ToArray(), (New-Object System.Text.UTF8Encoding($false)))
         Write-Host ("保存完了: {0} ({1} 行)" -f $localHistoPath, $cleanLines.Count) -ForegroundColor Green
@@ -339,6 +341,7 @@ if [ "$free_bytes" -lt "$required_bytes" ]; then printf '%s\n' 'ERR: Insufficien
 if ! command -v gzip >/dev/null 2>&1; then printf '%s\n' 'ERR: gzip not found' >&2; exit 3; fi
 printf 'Capturing heap dump from PID=%s to %s ...\n' "$PID" "$raw"
 jcmd "$PID" GC.heap_dump "$raw"
+if [ ! -s "$raw" ]; then printf '%s\n' 'ERR: No nonempty heap dump was written' >&2; exit 1; fi
 gzip -1 -f "$raw"
 ls -lh "$gz"
 if [ -n "$s3_uri" ]; then

@@ -560,15 +560,56 @@ Test-Case '異常系: 空 HPROF の解析失敗で非 0 終了かつ一時展開
 }
 
 Write-Section '=== 9. ペア比較 (フォルダをまたぐ 2 件選択) の検証 ==='
-$pairA1 = [PSCustomObject]@{ BaseDir = 'task_01/perf' }
-$pairA2 = [PSCustomObject]@{ BaseDir = 'task_01/perf' }
-$pairB1 = [PSCustomObject]@{ BaseDir = 'task_02/perf' }
+$pairA1 = [PSCustomObject]@{ BaseDir = 'task_01/perf'; Phase = 'After'; SourceType = 'HISTOGRAM' }
+$pairA2 = [PSCustomObject]@{ BaseDir = 'task_01/perf'; Phase = 'After'; SourceType = 'HISTOGRAM' }
+$pairB1 = [PSCustomObject]@{ BaseDir = 'task_02/perf'; Phase = 'After'; SourceType = 'HISTOGRAM' }
 Test-Case 'ペア比較: 同一フォルダの 2 件は許可される' { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairA2); $true }
 Test-Case 'ペア比較: フォルダをまたぐ 2 件はペア比較として許可される' { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairB1); $true }
 Test-Case 'ペア比較: フォルダをまたぐ 3 件は従来どおり拒否される' {
     try { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairA2, $pairB1); $false } catch { $true }
 }
 Test-Case 'ペア比較: 単一フォルダの 3 件は許可される' { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairA2, $pairA1); $true }
+
+$zipPair = Join-Path $tmpRoot 'independent-pair.zip'
+$pathOld = 'back/taskA/perf/heap_histogram_after_20261214_100000.txt'
+$pathNew = 'front/taskB/perf/20261215_110000_after_taskB_before_12345678_histogram.txt'
+$pathBefore = 'back/taskA/perf/heap_histogram_before_20261214_090000.txt'
+$pathDump = 'front/taskB/perf/heap_after_20261215_110000.hprof'
+$pathTie = 'front/taskB/perf/heap_histogram_after_20261214_100000.txt'
+$histSmall = "num #instances #bytes class name`n1: 1 16 com.example.Payload`nTotal 1 16`n"
+$histLarge = "num #instances #bytes class name`n1: 1 16000000 com.example.Payload`nTotal 1 16000000`n"
+New-TestZip -ZipPath $zipPair -Entries @(
+    @{Name=$pathNew;Text=$histLarge}, @{Name=$pathOld;Text=$histSmall},
+    @{Name=$pathBefore;Text=$histSmall}, @{Name=$pathDump;Text='dummy'}, @{Name=$pathTie;Text=$histSmall}
+)
+$foundPair = Find-ZipHeapDumpTargets -ZipPath $zipPair
+Test-Case 'ECS collector names coexist with classic matches; a Before label cannot change the After phase' {
+    $fromEcs = Select-ZipTargetsByPath -DiscoveryResult $foundPair -EntryPaths $pathNew
+    $fromEcs.SourceType -eq 'HISTOGRAM' -and $fromEcs.Phase -eq 'After' -and $foundPair.AllItems.Count -eq 5
+}
+$cmdPair = @{ ZipPath=$zipPair; NoDialog=$true; ExcelEngine='OpenXml'; ExportJsonSummary=$true; NoCharts=$true; AppPackagePrefixes=@('com.example.') }
+$pairOut = Join-Path $tmpRoot 'independent.xlsx'
+& $mainScript @cmdPair -ZipEntryPaths @($pathNew,$pathOld) -OutputPath $pairOut | Out-Null
+$pairReport = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($pairOut, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+Test-Case 'independent ZIP pair preserves positive delta and exact source paths but does not diagnose a leak' {
+    (Test-Path -LiteralPath $pairOut) -and $pairReport.comparisonMode -eq 'INDEPENDENT_PAIR' -and
+    $pairReport.beforeSnapshot.zipEntry -eq $pathOld -and $pairReport.afterSnapshot.zipEntry -eq $pathNew -and
+    $pairReport.netHeapGrowthMB -eq 15.26 -and $pairReport.overallVerdict -eq 'INFO' -and
+    $pairReport.findingsCount -eq 0 -and @($pairReport.topSuspects).Count -eq 0
+}
+foreach ($rejection in @(
+    @{ paths=@($pathNew,$pathBefore); pattern='*同じ形式の After*'; label='cross-folder Before/After' },
+    @{ paths=@($pathDump,$pathOld); pattern='*同じ形式の After*'; label='cross-folder mixed formats' },
+    @{ paths=@($pathTie,$pathOld); pattern='*同時刻*'; label='cross-folder equal timestamps' },
+    @{ paths=@($pathNew,$pathNew); pattern='*重複*'; label='duplicate ZIP paths' },
+    @{ paths=@($pathNew,'does/not/exist.txt'); pattern='*一意に特定*'; label='unresolved ZIP path' }
+)) {
+    Test-Case $rejection.label {
+        $rejectOut = Join-Path $tmpRoot 'rejected-pair.xlsx'
+        try { & $mainScript @cmdPair -ZipEntryPaths $rejection.paths -OutputPath $rejectOut | Out-Null; $false }
+        catch { $_.Exception.Message -like $rejection.pattern -and -not (Test-Path -LiteralPath $rejectOut) }
+    }
+}
 
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
