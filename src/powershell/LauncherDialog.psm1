@@ -182,6 +182,12 @@ function Format-AnalyzerCommandPreview {
         $tokens.Add([string]$maxGraphObjects)
     }
 
+    $eclipseMatPath = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $Parameters -Name 'EclipseMatPath' -Default ''))
+    if (-not [string]::IsNullOrEmpty($eclipseMatPath)) {
+        $tokens.Add('-EclipseMatPath')
+        $tokens.Add((Format-PowerShellSingleQuoted $eclipseMatPath))
+    }
+
     $outputPath = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $Parameters -Name 'OutputPath' -Default ''))
     if (-not [string]::IsNullOrEmpty($outputPath)) {
         $tokens.Add('-OutputPath')
@@ -433,6 +439,37 @@ function New-LauncherFlow {
     $f.Margin = New-Object System.Windows.Forms.Padding(0)
     return ,$f
 }
+function Test-LauncherEclipseMatPath {
+    param([string]$PathValue)
+    $p = ConvertTo-TrimmedPath $PathValue
+    if ([string]::IsNullOrWhiteSpace($p)) {
+        return [PSCustomObject]@{ State = 'Empty'; Message = '※ 任意: Eclipse MAT 1.17.0 展開先フルパス (例: C:\tools\mat)。未指定時は通常分析のみ実行 (DL: MemoryAnalyzer-1.17.0.20260601-win32.win32.x86_64.zip)' }
+    }
+    if (-not (Test-Path -LiteralPath $p)) {
+        return [PSCustomObject]@{ State = 'Missing'; Message = '⚠ 警告: 指定パスに Eclipse MAT が見つかりません。利用できないため通常分析のみへフォールバックして実行します。' }
+    }
+    $it = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
+    if ($null -eq $it) {
+        return [PSCustomObject]@{ State = 'Missing'; Message = '⚠ 警告: 指定パスにアクセスできません。通常分析のみへフォールバックして実行します。' }
+    }
+    if (-not $it.PSIsContainer) {
+        if ($it.Name -ieq 'ParseHeapDump.bat' -or $it.Name -ieq 'MemoryAnalyzer.exe') {
+            return [PSCustomObject]@{ State = 'Available'; Message = ('✓ Eclipse MAT を検出しました ({0}) — 10_Eclipse_MAT分析結果 シートを追加出力します。' -f $it.Name) }
+        }
+        return [PSCustomObject]@{ State = 'Missing'; Message = '⚠ 警告: 指定ファイルは ParseHeapDump.bat / MemoryAnalyzer.exe ではありません。通常分析へフォールバックします。' }
+    }
+    foreach ($dir in @($it.FullName, (Join-Path $it.FullName 'mat'))) {
+        if (-not (Test-Path -LiteralPath $dir)) { continue }
+        if (Test-Path -LiteralPath (Join-Path $dir 'ParseHeapDump.bat')) {
+            return [PSCustomObject]@{ State = 'Available'; Message = '✓ Eclipse MAT を検出しました (ParseHeapDump.bat) — 10_Eclipse_MAT分析結果 シートを追加出力します。' }
+        }
+        if (Test-Path -LiteralPath (Join-Path $dir 'MemoryAnalyzer.exe')) {
+            return [PSCustomObject]@{ State = 'Available'; Message = '✓ Eclipse MAT を検出しました (MemoryAnalyzer.exe) — 10_Eclipse_MAT分析結果 シートを追加出力します。' }
+        }
+    }
+    return [PSCustomObject]@{ State = 'Missing'; Message = '⚠ 警告: 指定フォルダに Eclipse MAT (ParseHeapDump.bat / MemoryAnalyzer.exe) が配置されていません。通常分析へフォールバックします。' }
+}
+
 function New-AnalyzerLauncherForm {
     <#
     .SYNOPSIS
@@ -810,13 +847,33 @@ function New-AnalyzerLauncherForm {
     $flowAnalysisMode = New-LauncherFlow
     $flowAnalysisMode.Controls.AddRange(@($cmbAnalysisMode, $chkMaxGraphObjects, $nudMaxGraphObjects))
 
+    $lblEclipseMat = New-Object System.Windows.Forms.Label
+    $lblEclipseMat.Text = 'Eclipse MAT パス (任意):'
+    $lblEclipseMat.AutoSize = $true
+    $lblEclipseMat.Anchor = $anchorLeft
+
+    $txtEclipseMatPath = New-Object System.Windows.Forms.TextBox
+    $txtEclipseMatPath.Anchor = $anchorLR
+    $toolTip.SetToolTip($txtEclipseMatPath, 'Windows 11 に展開した Eclipse MAT 1.17.0 のフルパス (-EclipseMatPath)。MAT フォルダまたは ParseHeapDump.bat / MemoryAnalyzer.exe のフルパスを指定可。DL: https://www.eclipse.org/downloads/download.php?file=/mat/1.17.0/rcp/MemoryAnalyzer-1.17.0.20260601-win32.win32.x86_64.zip')
+
+    $btnBrowseEclipseMat = New-Object System.Windows.Forms.Button
+    $btnBrowseEclipseMat.Text = '参照...'
+    $btnBrowseEclipseMat.Size = New-Object System.Drawing.Size(92, 26)
+    $btnBrowseEclipseMat.Anchor = $anchorLeft
+
+    $lblEclipseMatHint = New-Object System.Windows.Forms.Label
+    $lblEclipseMatHint.Text = '※ 任意: Eclipse MAT 1.17.0 展開先フルパス (例: C:\tools\mat)。未指定時は通常分析のみ実行 (DL: MemoryAnalyzer-1.17.0.20260601-win32.win32.x86_64.zip)'
+    $lblEclipseMatHint.ForeColor = [System.Drawing.Color]::DimGray
+    $lblEclipseMatHint.AutoSize = $true
+    $lblEclipseMatHint.Anchor = $anchorLeft
+
     $chkForceRecompile = New-Object System.Windows.Forms.CheckBox
     $chkForceRecompile.Text = 'C# 解析エンジンを強制再コンパイルする (-ForceRecompile)'
     $chkForceRecompile.AutoSize = $true
     $chkForceRecompile.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkForceRecompile, 'キャッシュ DLL を無視して src\core\*.cs を再コンパイルします (-ForceRecompile)。')
 
-    $tlpAnalysis = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', 'A', 'A', 'A')
+    $tlpAnalysis = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', 'A', 'A', 'A', 'A', 'A')
     $tlpAnalysis.Dock = [System.Windows.Forms.DockStyle]::Top
     $tlpAnalysis.AutoSize = $true
     $tlpAnalysis.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
@@ -831,7 +888,12 @@ function New-AnalyzerLauncherForm {
     $tlpAnalysis.Controls.Add($lblAnalysisMode, 0, 3)
     $tlpAnalysis.Controls.Add($flowAnalysisMode, 1, 3)
     $tlpAnalysis.SetColumnSpan($flowAnalysisMode, 2)
-    $tlpAnalysis.Controls.Add($chkForceRecompile, 1, 4)
+    $tlpAnalysis.Controls.Add($lblEclipseMat, 0, 4)
+    $tlpAnalysis.Controls.Add($txtEclipseMatPath, 1, 4)
+    $tlpAnalysis.Controls.Add($btnBrowseEclipseMat, 2, 4)
+    $tlpAnalysis.Controls.Add($lblEclipseMatHint, 1, 5)
+    $tlpAnalysis.SetColumnSpan($lblEclipseMatHint, 2)
+    $tlpAnalysis.Controls.Add($chkForceRecompile, 1, 6)
     $tlpAnalysis.SetColumnSpan($chkForceRecompile, 2)
     $grpAnalysis.Controls.Add($tlpAnalysis)
 
@@ -1050,6 +1112,9 @@ function New-AnalyzerLauncherForm {
         AnalysisModeKeys        = $analysisModeKeys
         MaxGraphObjectsCheckBox = $chkMaxGraphObjects
         MaxGraphObjectsNumeric  = $nudMaxGraphObjects
+        EclipseMatPathTextBox   = $txtEclipseMatPath
+        BrowseEclipseMatButton  = $btnBrowseEclipseMat
+        EclipseMatHintLabel     = $lblEclipseMatHint
         ForceRecompileCheckBox  = $chkForceRecompile
         OutputPathTextBox       = $txtOutputPath
         BrowseOutputButton      = $btnBrowseOutput
@@ -1096,9 +1161,26 @@ function New-AnalyzerLauncherForm {
         $params = Get-AnalyzerLauncherParameters -Form $st.Form
         $st.PreviewTextBox.Text = Format-AnalyzerCommandPreview -Parameters $params
         $validation = Test-LauncherParameters -Parameters $params
+        $matCheck = Test-LauncherEclipseMatPath -PathValue $params.EclipseMatPath
+        $st.EclipseMatHintLabel.Text = $matCheck.Message
+        if ($matCheck.State -eq 'Available') {
+            $st.EclipseMatHintLabel.ForeColor = [System.Drawing.Color]::FromArgb(20, 108, 67)
+        }
+        elseif ($matCheck.State -eq 'Missing') {
+            $st.EclipseMatHintLabel.ForeColor = [System.Drawing.Color]::FromArgb(180, 83, 9)
+        }
+        else {
+            $st.EclipseMatHintLabel.ForeColor = [System.Drawing.Color]::DimGray
+        }
         if ($validation.IsValid) {
-            $st.StatusLabel.Text = $validation.InfoMessage
-            $st.StatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
+            if ($matCheck.State -eq 'Missing') {
+                $st.StatusLabel.Text = ($validation.InfoMessage + ' (⚠ Eclipse MAT 未検出: 通常分析のみへフォールバック)')
+                $st.StatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(180, 83, 9)
+            }
+            else {
+                $st.StatusLabel.Text = $validation.InfoMessage
+                $st.StatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
+            }
         }
         else {
             $st.StatusLabel.Text = $validation.ErrorMessage
@@ -1135,6 +1217,7 @@ function New-AnalyzerLauncherForm {
             $st.MaxGraphObjectsCheckBox.Checked = $false
             $st.MaxGraphObjectsNumeric.Value = [decimal]22000000
             $st.MaxGraphObjectsNumeric.Enabled = $false
+            $st.EclipseMatPathTextBox.Text = ''
             $st.ForceRecompileCheckBox.Checked = $false
             $st.OutputPathTextBox.Text = ''
             $st.ExcelEngineCombo.SelectedIndex = 0
@@ -1183,6 +1266,8 @@ function New-AnalyzerLauncherForm {
     $cmbAnalysisMode.Tag = $state
     $chkMaxGraphObjects.Tag = $state
     $nudMaxGraphObjects.Tag = $state
+    $txtEclipseMatPath.Tag = $state
+    $btnBrowseEclipseMat.Tag = $state
     $chkForceRecompile.Tag = $state
     $txtOutputPath.Tag = $state
     $btnBrowseOutput.Tag = $state
@@ -1210,6 +1295,7 @@ function New-AnalyzerLauncherForm {
     $txtConfigPath.Add_TextChanged($onRefresh)
     $cmbAnalysisMode.Add_SelectedIndexChanged($onRefresh)
     $nudMaxGraphObjects.Add_ValueChanged($onRefresh)
+    $txtEclipseMatPath.Add_TextChanged($onRefresh)
     $chkForceRecompile.Add_CheckedChanged($onRefresh)
     $txtOutputPath.Add_TextChanged($onRefresh)
     $cmbExcelEngine.Add_SelectedIndexChanged($onRefresh)
@@ -1241,6 +1327,32 @@ function New-AnalyzerLauncherForm {
             if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
                 $st.ZipPathTextBox.Text = $dlg.FileName
                 $st.LastBrowseDir = Split-Path -Parent $dlg.FileName
+            }
+        }
+        finally { $dlg.Dispose() }
+    })
+
+    $btnBrowseEclipseMat.Add_Click({
+        param($sender, $e)
+        $st = $sender.Tag
+        $dlg = New-Object System.Windows.Forms.FolderBrowserDialog
+        try {
+            $dlg.Description = 'Eclipse MAT 1.17.0 を展開したフォルダを選択してください (ParseHeapDump.bat / MemoryAnalyzer.exe を含むフォルダ)'
+            $dlg.ShowNewFolderButton = $false
+            $cur = ConvertTo-TrimmedPath $st.EclipseMatPathTextBox.Text
+            if (-not [string]::IsNullOrEmpty($cur)) {
+                if (Test-Path -LiteralPath $cur -PathType Container) {
+                    $dlg.SelectedPath = [System.IO.Path]::GetFullPath($cur)
+                }
+                else {
+                    $pDir = Get-SafeParentDirectory -PathValue $cur
+                    if (-not [string]::IsNullOrEmpty($pDir) -and (Test-Path -LiteralPath $pDir -PathType Container)) {
+                        $dlg.SelectedPath = [System.IO.Path]::GetFullPath($pDir)
+                    }
+                }
+            }
+            if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+                $st.EclipseMatPathTextBox.Text = $dlg.SelectedPath
             }
         }
         finally { $dlg.Dispose() }
@@ -1479,6 +1591,7 @@ function New-AnalyzerLauncherForm {
             $initNoCharts = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'NoCharts' -Default $false)
             $initJson     = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'ExportJsonSummary' -Default $false)
             $initOpen     = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'OpenReport' -Default $false)
+            $initMatPath  = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $InitialOptions -Name 'EclipseMatPath' -Default ''))
             $initRecomp   = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'ForceRecompile' -Default $false)
 
             $txtZipPath.Text = $initZip
@@ -1506,6 +1619,7 @@ function New-AnalyzerLauncherForm {
                 $clamped = [Math]::Min([decimal]$nudMaxGraphObjects.Maximum, [Math]::Max([decimal]$nudMaxGraphObjects.Minimum, [decimal]$initMaxObj))
                 $nudMaxGraphObjects.Value = $clamped
             }
+            $txtEclipseMatPath.Text = $initMatPath
             $chkForceRecompile.Checked = $initRecomp
 
             for ($i = 0; $i -lt $excelEngineKeys.Length; $i++) {
@@ -1607,6 +1721,7 @@ function Get-AnalyzerLauncherParameters {
         AppPackagePrefixes = [string[]]@(ConvertFrom-PackagePrefixText -Text $st.AppPackagesTextBox.Text)
         AnalysisMode       = $analysisMode
         MaxGraphObjects    = $maxGraphObjects
+        EclipseMatPath     = (ConvertTo-TrimmedPath $st.EclipseMatPathTextBox.Text)
         ForceRecompile     = [bool]$st.ForceRecompileCheckBox.Checked
         OutputPath         = (ConvertTo-TrimmedPath $st.OutputPathTextBox.Text)
         ExcelEngine        = $excelEngine

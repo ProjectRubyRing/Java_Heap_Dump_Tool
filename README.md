@@ -366,3 +366,11 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
   - `GC.heap_dump` はヒープ使用量と同程度のディスク空き容量を一時消費し、数秒〜数十秒の STW が発生します。本番トラフィックのない性能試験環境・またはターゲットグループから切り離したタスクで実行し、`ephemeralStorage` の余裕を確保してください。
 - **`.hprof.gz` の読み込みで "heap dump end record (0x2C) is missing" 等の EOF エラーになる場合:**
   - `jcmd GC.heap_dump -gz` の出力は複数の gzip メンバーを連結した形式（マルチメンバー）になることがあり、Windows PowerShell 5.1（.NET Framework）の `GZipStream` は先頭メンバーしか展開できません。末尾メンバーの CRC / サイズ検証で弾かれるか、途中で EOF になります。採取は `-gz` なし（非圧縮）にするか、外部で展開してから `.hprof` を渡してください。
+## プラスアルファ機能: Eclipse MAT 連携詳細解析 (`-EclipseMatPath`)
+
+Windows 11 環境に展開した **Eclipse MAT (Memory Analyzer Tool 1.17.0)** のフルパスを GUI ダイアログの「Eclipse MAT パス (任意)」または CLI オプション `-EclipseMatPath`（あるいは設定 JSON の `analysis.eclipseMatPath`）で指定すると、通常の 9 シート解析に加えて Eclipse MAT による詳細解析を実行し、試験前後の詳細比較をまとめた **`10_Eclipse_MAT分析結果`** シートを追加出力します。
+
+- **ダウンロードリンク**: https://www.eclipse.org/downloads/download.php?file=/mat/1.17.0/rcp/MemoryAnalyzer-1.17.0.20260601-win32.win32.x86_64.zip
+- **指定方法**: 展開先フォルダ（例: `C:\tools\mat`）または `ParseHeapDump.bat` / `MemoryAnalyzer.exe` のフルパスを指定してください。
+- **実行内容**: Before / After の `.hprof` に対して `overview`・`suspects`・`top_components` をバッチ実行し、Before / After の両方が揃っている場合は `-baseline` による2スナップショット差分比較 (`suspects2`) も併せて実行します。
+- **フォールバック動作**: 指定パスに Eclipse MAT が配置されていない場合や実行に失敗した場合は、GUI ステータス・コンソール警告・Excel シート 01 の分析モード注記に利用不可である旨を明示したうえで、通常の 9 シート分析のみへ自動フォールバックして完了します。
