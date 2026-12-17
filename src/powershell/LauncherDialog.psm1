@@ -566,7 +566,7 @@ function New-AnalyzerLauncherForm {
     $toolTip.SetToolTip($chkNoDialog, 'チェックを入れると -NoDialog が有効になり、ZIP 内の解析対象選択ダイアログを表示せず自動選択して実行します。')
 
     $lblZipHint = New-Object System.Windows.Forms.Label
-    $lblZipHint.Text = "※ 未チェックの場合、実行後に ZIP 内の Before / After (HPROF / Histogram) をチェックボックスで選択するダイアログが表示されます。`r`n※ 同フォルダ構成 (run01/heap_before_*.hprof) と hprof サブフォルダ構成 (run01/hprof/heap_before_*.hprof) の両方に対応しています。"
+    $lblZipHint.Text = "※ 未チェックの場合、実行後に ZIP 内の Before / After (HPROF / Histogram) をチェックボックスで選択するダイアログが表示されます。`r`n※ perf ディレクトリ配下 (深いサブフォルダや入れ子 ZIP を含む) の .hprof / histogram .txt を自動認識します。"
     $lblZipHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblZipHint.AutoSize = $false
     $lblZipHint.Dock = [System.Windows.Forms.DockStyle]::Fill

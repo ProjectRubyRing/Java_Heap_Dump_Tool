@@ -34,7 +34,7 @@
 
 .PARAMETER ZipPath
     ヒープダンプ (.hprof) / クラスヒストグラム (.txt) を含む ZIP アーカイブのパス。
-    ZIP 内の .hprof ファイル / hprof フォルダを起点に、同一起点フォルダ内の
+    ZIP 内の perf ディレクトリ配下 (深い階層・入れ子 ZIP を含む) の
     heap_before_*.hprof / heap_after_*.hprof / heap_histogram_before_*.txt / heap_histogram_after_*.txt を
     自動認識し、ダイアログで解析対象を選択できます。
 
@@ -289,6 +289,10 @@ try {
         $zipTempRoot = $zipExtract.TempRoot
         if (@($zipExtract.BeforeFiles).Count -gt 0) {
             $effectiveBeforeFiles = @($effectiveBeforeFiles + @($zipExtract.BeforeFiles))
+        }
+        $duringProp = $zipExtract.PSObject.Properties['DuringFiles']
+        if ($null -ne $duringProp -and @($duringProp.Value).Count -gt 0) {
+            $effectiveDuringFiles = @($effectiveDuringFiles + @($duringProp.Value))
         }
         if (@($zipExtract.AfterFiles).Count -gt 0) {
             $effectiveAfterFiles = @($effectiveAfterFiles + @($zipExtract.AfterFiles))
