@@ -53,6 +53,11 @@ try {
     $r = Invoke-Case 'no-sidecars' @(@{path='after.txt';phase='After'},@{path='before.txt';phase='Before'})
     Check ($r.comparisonMode -eq 'BEFORE_AFTER' -and $r.beforeSnapshot.fileName -eq 'before.txt') 'metadata-less same-type comparison still works'
 
+    $r = Invoke-Case 'after-pair-reverse-manifest' @((New-Entry 'after.txt' After $after),(New-Entry 'before.txt' After $before))
+    Check ($r.beforeSnapshot.fileName -eq 'before.txt' -and $r.afterSnapshot.fileName -eq 'after.txt' -and ($r.analysisNotes -join ' ') -like '*元ラベルは両方 After*') 'After pair uses manifest time, not row order'
+    Invoke-Case 'after-pair-tie' @((New-Entry 'before.txt' After $before),(New-Entry 'after.txt' After $before)) $true '*同時刻*'
+    Invoke-Case 'after-pair-different-clock-sources' @((New-Entry 'before.txt' After $before),@{path='after.txt';phase='After'}) $true '*同じ基準*'
+
     $fixture = Join-Path $root 'synthetic'
     & (Join-Path $repo 'scripts/test/Generate-SampleData.ps1') -SyntheticOnly -OutputDir $fixture | Out-Host
     $dumpPath = Join-Path $root 'after.hprof'
@@ -73,6 +78,15 @@ try {
     Invoke-Case 'contradictory-hprof-metadata' @((New-Entry 'before.txt' Before $before 'same-jvm'),(New-Entry 'after.hprof' After $before 'other-jvm')) $true '*HPROF*採取時刻に矛盾*'
     $r = Invoke-Case 'verified-after-hprof' @((New-Entry 'before.txt' Before $before 'same-jvm'),(New-Entry 'same.txt' After $after 'same-jvm'),(New-Entry 'after.hprof' After $after 'same-jvm'))
     Check ($r.retentionEvidenceSnapshot.fileName -eq 'after.hprof') 'same captureGroup and close acquisition time permit supplemental evidence'
+    $olderAsNewName = 'heap_after_20261216_100000.hprof'
+    $newerAsOldName = 'heap_after_20261215_100000.hprof'
+    [IO.File]::WriteAllBytes((Join-Path $root $newerAsOldName), $raw)
+    $oldHeader = [BitConverter]::GetBytes(([DateTimeOffset]$before).ToUnixTimeMilliseconds())
+    if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($oldHeader) }
+    [Array]::Copy($oldHeader, 0, $raw, $pos, 8)
+    [IO.File]::WriteAllBytes((Join-Path $root $olderAsNewName), $raw)
+    $r = Invoke-Case 'after-pair-hprof-use-header' @(@{path=$newerAsOldName;phase='After'},@{path=$olderAsNewName;phase='After'})
+    Check ($r.beforeSnapshot.fileName -eq $olderAsNewName -and $r.afterSnapshot.fileName -eq $newerAsOldName -and $r.retentionEvidenceSnapshot.fileName -eq $newerAsOldName -and ($r.analysisNotes -join ' ') -like '*HPROF ヘッダーで確認*') 'After HPROF pair uses header even when filenames and manifest order disagree'
     $r = Invoke-Case 'different-group-hprof' @((New-Entry 'before.txt' Before $before 'same-jvm'),(New-Entry 'same.txt' After $after 'same-jvm'),(New-Entry 'after.hprof' After $after 'another-jvm'))
     Check ($null -eq $r.retentionEvidenceSnapshot) 'same time alone does not associate an unrelated JVM'
 }

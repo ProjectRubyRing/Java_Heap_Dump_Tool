@@ -675,7 +675,7 @@ function New-ComTimeSeriesMatrix {
     for ($i = 0; $i -lt $tsCnt; $i++) {
         $t = $Report.TimeSeriesRows[$i]
         $mat3[$i, 0] = $t.RiskLevel
-        $mat3[$i, 1] = $t.LeakScore
+        $mat3[$i, 1] = if ($Report.ComparisonMode -eq "INDEPENDENT_PAIR") { "N/A" } else { $t.LeakScore }
         $mat3[$i, 2] = Protect-ExcelCellText $t.Layer
         $mat3[$i, 3] = Protect-ExcelCellText $t.ClassName
         $mat3[$i, 4] = Protect-ExcelCellText $t.PackagePrefix
@@ -873,7 +873,10 @@ function Export-HeapAnalysisExcelCom {
         if ((Get-ComSafeCount $Report.Findings) -eq 0) {
             $m = $ws01.Range("A${r01}:J${r01}")
             $m.Merge()
-            Set-ExcelCellValueSafe -TargetRange $m -Value '顕著なメモリリーク所見は検出されませんでした。詳細は各シートを確認してください。'
+            $emptyFindings = if ($Report.ComparisonMode -eq 'INDEPENDENT_PAIR') {
+                'リーク判定は行っていません。クラス別の参考差分は時系列比較シートを確認してください。'
+            } else { '顕著なメモリリーク所見は検出されませんでした。詳細は各シートを確認してください。' }
+            Set-ExcelCellValueSafe -TargetRange $m -Value $emptyFindings
             $m.Font.Name = $FontName
             $m.Font.Size = 9.5
             $m.Borders.LineStyle = $script:XL_CONTINUOUS

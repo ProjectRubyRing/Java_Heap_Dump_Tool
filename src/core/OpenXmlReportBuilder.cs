@@ -172,7 +172,9 @@ namespace JavaHeapDumpTool
             int row = 9;
             if (r.Findings.Count == 0)
             {
-                ws.SetCell(row, 1, "顕著なメモリリーク所見は検出されませんでした。詳細は各シートを確認してください。", XlsxCellStyle.DataText);
+                ws.SetCell(row, 1, r.ComparisonMode == "INDEPENDENT_PAIR"
+                    ? "リーク判定は行っていません。クラス別の参考差分は時系列比較シートを確認してください。"
+                    : "顕著なメモリリーク所見は検出されませんでした。詳細は各シートを確認してください。", XlsxCellStyle.DataText);
                 for (int c = 2; c <= 10; c++) ws.SetCell(row, c, "", XlsxCellStyle.DataText);
                 ws.MergeCells(row, 1, row, 10);
                 row++;
@@ -457,7 +459,9 @@ namespace JavaHeapDumpTool
                 bool isWar = ClassClassifier.IsActionableAppLayer(t.Layer);
 
                 ws.SetCell(row, 1, t.RiskLevel, RiskStyle(t.RiskLevel));
-                ws.SetCell(row, 2, t.LeakScore, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                if (r.ComparisonMode == "INDEPENDENT_PAIR")
+                    ws.SetCell(row, 2, "N/A", z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
+                else ws.SetCell(row, 2, t.LeakScore, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                 ws.SetCell(row, 3, t.Layer, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter));
                 ws.SetCell(row, 4, t.ClassName, isWar ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
                 ws.SetCell(row, 5, t.PackagePrefix, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);

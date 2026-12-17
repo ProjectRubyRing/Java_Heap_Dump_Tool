@@ -55,6 +55,7 @@ function Resolve-SnapshotPhase {
         [string[]]$DuringPatterns,
         [string[]]$AfterPatterns
     )
+    $usesDefaultPatterns = -not ($BeforePatterns -or $DuringPatterns -or $AfterPatterns)
     if ($null -eq $BeforePatterns -or $BeforePatterns.Length -eq 0) {
         $BeforePatterns = @('(?i)(^|[_\-./\\])(before|pre|baseline|init|start|t0|00|01_before|mae)([_\-./\\.]|$)')
     }
@@ -65,6 +66,11 @@ function Resolve-SnapshotPhase {
         $AfterPatterns = @('(?i)(^|[_\-./\\])(after|post|end|final|soak|cooldown|postgc|ato)([_\-./\\.]|$)')
     }
 
+    # The ECS collectors encode the role before the host/task and optional label.
+    # A label such as "before" or "00" must not replace that role.
+    if ($usesDefaultPatterns -and $FileName -match '(?i)^\d{8}_\d{6}_(before|during|after)_') {
+        return [Globalization.CultureInfo]::InvariantCulture.TextInfo.ToTitleCase($Matches[1].ToLowerInvariant())
+    }
     foreach ($p in $BeforePatterns) { if ($FileName -match $p) { return 'Before' } }
     foreach ($p in $AfterPatterns)  { if ($FileName -match $p) { return 'After' } }
     foreach ($p in $DuringPatterns) { if ($FileName -match $p) { return 'During' } }
@@ -82,7 +88,7 @@ function Get-PhaseSortRank {
 }
 
 function Resolve-TimestampFromName {
-    param([string]$FilePath)
+    param([string]$FilePath, [switch]$NameOnly)
     $name = [System.IO.Path]::GetFileName($FilePath)
     # 20261214_103045 / 2026-12-14_10-30-45 / 20261214T103045
     foreach ($m in [regex]::Matches($name, '(?:^|[^0-9])(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[T_\-]?(\d{2})[-_:]?(\d{2})[-_:]?(\d{2})(?![0-9])')) {
@@ -97,6 +103,7 @@ function Resolve-TimestampFromName {
         }
         catch {}
     }
+    if ($NameOnly) { return $null }
     return ([System.IO.File]::GetLastWriteTimeUtc($FilePath))
 }
 
@@ -298,7 +305,8 @@ function Get-SnapshotInputs {
             }
             $base
         }
-        $ts = if ($null -ne $ExplicitTs) { [DateTime]$ExplicitTs } else { Resolve-TimestampFromName -FilePath $full }
+        $nameTs = Resolve-TimestampFromName -FilePath $full -NameOnly
+        $ts = if ($null -ne $ExplicitTs) { [DateTime]$ExplicitTs } elseif ($null -ne $nameTs) { $nameTs } else { [IO.File]::GetLastWriteTimeUtc($full) }
 
         [void]$items.Add([PSCustomObject]@{
             FilePath      = $full
@@ -309,6 +317,8 @@ function Get-SnapshotInputs {
             SnapshotId    = $id
             TimestampUtc  = $ts
             HasManifestTimestamp = ($null -ne $ExplicitTs)
+            HasFileNameTimestamp = ($null -ne $nameTs)
+            IsAfterPair   = $false
             CaptureGroup = $CaptureGroup
             ManualOrder   = $ManualOrder
             ManifestOrder = if ($IsFromManifest) { $ManualOrder } else { [int]::MaxValue }
@@ -430,6 +440,17 @@ function Get-SnapshotInputs {
                 $sorted[1] = $labeled
             }
             Write-Warning ("入力が 2 件のため、フェーズ {0} が指定された {1} を優先し、{2} (判定フェーズ: {3}) を {4} として比較します (Before={5} / After={6})。" -f $labeled.Phase, $labeled.FileName, $other.FileName, $otherPhase, $other.Phase, $sorted[0].FileName, $sorted[1].FileName)
+        }
+        elseif ($p0 -eq 'After' -and $p1 -eq 'After' -and $sorted[0].SourceType -eq $sorted[1].SourceType) {
+            # A preliminary order for discovery clients. The CLI re-evaluates it
+            # against the HPROF headers after parsing, not against manifest order.
+            if ($sorted[0].TimestampUtc -gt $sorted[1].TimestampUtc) {
+                $tmpItem = $sorted[0]; $sorted[0] = $sorted[1]; $sorted[1] = $tmpItem
+            }
+            $sorted[0].IsAfterPair = $true
+            $sorted[1].IsAfterPair = $true
+            $sorted[0].Phase = 'Before'
+            $sorted[1].Phase = 'After'
         }
         elseif (-not ($p0 -eq 'Before' -and $p1 -eq 'After')) {
             if ($p0 -ne 'Unknown' -or $p1 -ne 'Unknown') {

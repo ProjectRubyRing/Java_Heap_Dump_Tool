@@ -98,6 +98,7 @@ param(
     [string[]]$AfterFiles = @(),
     [string]$ManifestPath = '',
     [string]$ZipPath = '',
+    [string[]]$ZipEntryPaths = @(),
     [switch]$Interactive,
     [switch]$NoDialog,
     [switch]$Recurse,
@@ -185,6 +186,9 @@ $didStartWork = $false
 $exitCode = 0
 
 try {
+    if ((Get-SafeCount $ZipEntryPaths) -gt 0 -and (-not $ZipPath -or -not $NoDialog)) {
+        throw '-ZipEntryPaths には -ZipPath と -NoDialog を併用してください。'
+    }
     # 対話ランチャーダイアログによる機能・オプション選択
     $hasExplicitInput = (-not [string]::IsNullOrEmpty($effectiveInputDir)) -or
         ((Get-SafeCount $effectiveBeforeFiles) -gt 0) -or
@@ -291,6 +295,8 @@ try {
         }
     }
 
+    $zipInputByPath = @{}
+    $isCrossFolderAfterPair = $false
     if (-not [string]::IsNullOrEmpty($effectiveZipPath)) {
         if ($effectiveInputDir -or $effectiveManifestPath -or (Get-SafeCount $effectiveBeforeFiles) -gt 0 -or
             (Get-SafeCount $effectiveDuringFiles) -gt 0 -or (Get-SafeCount $effectiveAfterFiles) -gt 0) {
@@ -305,7 +311,10 @@ try {
         Write-Host ("ZIP 内から {0} フォルダ / {1} ファイルを自動認識しました。" -f (Get-SafeCount $zipDiscovery.Groups), (Get-SafeCount $zipDiscovery.AllItems)) -ForegroundColor Green
 
         $selectedZipItems = $null
-        if ($effectiveNoDialog) {
+        if ((Get-SafeCount $ZipEntryPaths) -gt 0) {
+            $selectedZipItems = @(Select-ZipTargetsByPath -DiscoveryResult $zipDiscovery -EntryPaths $ZipEntryPaths)
+        }
+        elseif ($effectiveNoDialog) {
             $selectedZipItems = @(Get-DefaultZipSelectedItems -DiscoveryResult $zipDiscovery)
         }
         else {
@@ -320,10 +329,14 @@ try {
         }
 
         Assert-ZipSingleCaptureGroup -SelectedTargets $selectedZipItems
+        $isCrossFolderAfterPair = @($selectedZipItems | ForEach-Object { $_.BaseDir } | Sort-Object -Unique).Count -gt 1
         $didStartWork = $true
         Write-Host ("選択された {0} 件を ZIP から一時展開しています..." -f (Get-SafeCount $selectedZipItems)) -ForegroundColor Cyan
         $zipExtract = Expand-ZipSelectedTargets -ZipPath $zipDiscovery.ZipPath -SelectedTargets @($selectedZipItems)
         $zipTempRoot = $zipExtract.TempRoot
+        foreach ($extracted in $zipExtract.ExtractedFiles) {
+            $zipInputByPath[$extracted.FilePath] = $extracted.NormalizedEntryPath
+        }
         if ((Get-SafeCount $zipExtract.BeforeFiles) -gt 0) {
             $effectiveBeforeFiles = @($effectiveBeforeFiles + @($zipExtract.BeforeFiles))
         }
@@ -396,7 +409,8 @@ foreach ($path in $explicitFiles) {
 Write-Host ("検出された入力スナップショット: {0} 件" -f $inputCount) -ForegroundColor Green
 for ($i = 0; $i -lt $inputCount; $i++) {
     $it = $inputs[$i]
-    Write-Host ("  [{0}] ({1,-6}) [{2,-9}] {3}" -f ($i + 1), $it.Phase, $it.SourceType, $it.FileName)
+    $role = if ($it.IsAfterPair) { 'After (元ラベル)' } else { $it.Phase }
+    Write-Host ("  [{0}] ({1,-6}) [{2,-9}] {3}" -f ($i + 1), $role, $it.SourceType, $it.FileName)
 }
 
 # Resolve destinations before opening a workbook or starting MAT. A report must not replace an input.
@@ -466,10 +480,11 @@ for ($i = 0; $i -lt $inputCount; $i++) {
     $pct = [int](100.0 * $i / $inputCount)
     Write-Progress -Activity 'Java ヒープダンプ解析中' -Status ("[{0}/{1}] {2} ({3})" -f ($i + 1), $inputCount, $it.FileName, $it.SourceType) -PercentComplete $pct
 
+    $inputPhase = if ($it.IsAfterPair) { 'After' } else { $it.Phase }
     if ($it.SourceType -eq 'HPROF') {
-        Write-Host ("  -> HPROF解析開始: {0} (Phase={1}, Mode={2})..." -f $it.FileName, $it.Phase, $aOpts.Mode)
+        Write-Host ("  -> HPROF解析開始: {0} (Phase={1}, Mode={2})..." -f $it.FileName, $inputPhase, $aOpts.Mode)
         try {
-            $hRes = $hprofAnalyzer.Analyze($it.FilePath, $it.Phase, $it.SnapshotId)
+            $hRes = $hprofAnalyzer.Analyze($it.FilePath, $inputPhase, $it.SnapshotId)
         }
         catch {
             # 元の例外 (スタックトレース・型) を InnerException として保持する
@@ -488,9 +503,9 @@ for ($i = 0; $i -lt $inputCount; $i++) {
             $hRes.ParseSeconds, $hRes.TotalObjects, ($hRes.TotalShallowBytes / 1MB), $hRes.AnalysisModeUsed, ([string]::Join(', ', [string[]]@($hRes.DetectedWars)))) -ForegroundColor Gray
     }
     else {
-        Write-Host ("  -> Histogram解析開始: {0} (Phase={1})..." -f $it.FileName, $it.Phase)
+        Write-Host ("  -> Histogram解析開始: {0} (Phase={1})..." -f $it.FileName, $inputPhase)
         try {
-            $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $it.Phase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
+            $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $inputPhase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
         }
         catch {
             throw (New-Object System.Exception(("ヒストグラムの解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message), $_.Exception))
@@ -504,6 +519,50 @@ for ($i = 0; $i -lt $inputCount; $i++) {
     }
 }
 Write-Progress -Activity 'Java ヒープダンプ解析中' -Completed
+
+$afterPairNote = ''
+if ($inputCount -eq 2 -and $inputs[0].IsAfterPair -and $inputs[1].IsAfterPair) {
+    if ($snapshotList[0].SourceType -eq 'HPROF') {
+        if (-not ($snapshotList[0].HasReliableTimestamp -and $snapshotList[1].HasReliableTimestamp)) {
+            throw 'After 同士の HPROF ヘッダーから比較順を確認できません。採取時刻を確認してください。'
+        }
+        $orderEvidence = 'HPROF ヘッダー'
+    }
+    elseif ($inputs[0].HasManifestTimestamp -and $inputs[1].HasManifestTimestamp) {
+        $orderEvidence = 'マニフェストの採取時刻'
+    }
+    elseif ($inputs[0].HasFileNameTimestamp -and $inputs[1].HasFileNameTimestamp -and
+            -not ($inputs[0].HasManifestTimestamp -or $inputs[1].HasManifestTimestamp)) {
+        $orderEvidence = 'ファイル名の日時（同じ時刻基準が前提）'
+    }
+    elseif ($isCrossFolderAfterPair -or $inputs[0].HasManifestTimestamp -or $inputs[1].HasManifestTimestamp -or
+            $inputs[0].HasFileNameTimestamp -or $inputs[1].HasFileNameTimestamp) {
+        throw 'After 同士の比較順を同じ基準で確認できません。両方のファイル名の日時、または両方の timestampUtc を確認してください。'
+    }
+    else {
+        $orderEvidence = 'ファイル更新日時（コピー時刻の可能性があるため要確認）'
+    }
+    if ($snapshotList[0].TimestampUtc -eq $snapshotList[1].TimestampUtc) {
+        throw 'After 同士の採取時刻が同時刻のため比較順を決められません。時刻を確認してください。'
+    }
+    if ($snapshotList[0].TimestampUtc -gt $snapshotList[1].TimestampUtc) {
+        $tmpSnapshot = $snapshotList[0]
+        $snapshotList[0] = $snapshotList[1]
+        $snapshotList[1] = $tmpSnapshot
+    }
+    $pairNames = @()
+    for ($j = 0; $j -lt 2; $j++) {
+        $pairSnapshot = $snapshotList[$j]
+        $pairSnapshot.Phase = if ($j -eq 0) { 'Before' } else { 'After' }
+        $pairSnapshot.SequenceOrder = $j + 1
+        if ($null -ne $pairSnapshot.HprofDetail) { $pairSnapshot.HprofDetail.Phase = $pairSnapshot.Phase }
+        $pairNames += $(if ($zipInputByPath.ContainsKey($pairSnapshot.FilePath)) {
+            $zipInputByPath[$pairSnapshot.FilePath]
+        } else { $pairSnapshot.FileName })
+    }
+    $afterPairNote = "元ラベルは両方 After です。${orderEvidence}で確認し、古い方を比較基準 Before ($($pairNames[0]))、新しい方を After ($($pairNames[1])) としました。同じ JVM・負荷条件での比較か確認してください。"
+    Write-Warning $afterPairNote
+}
 
 # 時系列比較＆リークスコアリング
 Write-Host "`n[3/4] 時系列比較・WAR帰属統合・リークスコアリングを実行しています..." -ForegroundColor Yellow
@@ -529,7 +588,9 @@ if ($null -ne $cfgAnalysis) {
     if ($vMed -gt 0) { $sOpts.MediumThreshold = [int]$vMed }
 }
 
+$sOpts.IndependentCapturePair = $isCrossFolderAfterPair
 $report = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshotList, $sOpts)
+if ($afterPairNote) { $report.AnalysisNotes.Insert(0, $afterPairNote) }
 
 # 比較の基準 (Before) と比較対象 (After) にクラス行が 1 件もない場合は、比較結果が無意味 (全クラス解放/全クラス新規) になるため中止する
 if ((Get-SafeCount $report.Snapshots) -ge 2) {
@@ -548,7 +609,10 @@ if ([string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
         $effectiveEclipseMatPath = [string]$vMat
     }
 }
-if (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
+if ($isCrossFolderAfterPair -and -not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
+    $report.AnalysisNotes.Add('異なる ZIP フォルダの参考比較では Eclipse MAT のリーク差分判定も実行しません。')
+}
+elseif (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
     Write-Host ("`n[3.5/4] Eclipse MAT 詳細解析を実行しています: {0}" -f $effectiveEclipseMatPath) -ForegroundColor Yellow
     $matResult = Invoke-EclipseMatAnalysis -EclipseMatPath $effectiveEclipseMatPath -Report $report
     $report.EclipseMatResult = $matResult
@@ -622,8 +686,8 @@ if ($effectiveExportJsonSummary) {
         hasDuringPhase     = $report.HasDuringPhase
         hasTrendMetrics    = $report.HasTrendMetrics
         hasComparableShallow = $report.HasComparableShallow
-        beforeSnapshot     = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $bs = $report.Snapshots[$report.BeforeSnapshotIndex]; [PSCustomObject]@{ fileName = $bs.FileName; phase = $bs.Phase; sourceType = $bs.SourceType } } else { $null })
-        afterSnapshot      = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $as = $report.Snapshots[$report.AfterSnapshotIndex]; [PSCustomObject]@{ fileName = $as.FileName; phase = $as.Phase; sourceType = $as.SourceType } } else { $null })
+        beforeSnapshot     = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $bs = $report.Snapshots[$report.BeforeSnapshotIndex]; [PSCustomObject]@{ fileName = $bs.FileName; phase = $bs.Phase; sourceType = $bs.SourceType; zipEntry = $zipInputByPath[$bs.FilePath] } } else { $null })
+        afterSnapshot      = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $as = $report.Snapshots[$report.AfterSnapshotIndex]; [PSCustomObject]@{ fileName = $as.FileName; phase = $as.Phase; sourceType = $as.SourceType; zipEntry = $zipInputByPath[$as.FilePath] } } else { $null })
         analysisNotes      = @($report.AnalysisNotes)
         eclipseMat         = $(if ($null -ne $report.EclipseMatResult) {
             [PSCustomObject]@{
@@ -662,6 +726,7 @@ $vColor = switch ($report.OverallVerdict) {
 Write-Host (" 総合判定        : {0}" -f $report.OverallVerdictJa) -ForegroundColor $vColor
 $modeJa = switch ($report.ComparisonMode) {
     'BEFORE_AFTER' { '2時点比較 (Before → After)' }
+    'INDEPENDENT_PAIR' { '参考差分 (異なる ZIP 採取元)' }
     'REFERENCE_ONLY' { '参考表示 (同種の前後データなし)' }
     'TIME_SERIES'  { '時系列比較 (Before → During → After)' }
     default        { '単一スナップショット解析' }

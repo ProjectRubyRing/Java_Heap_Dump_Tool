@@ -75,6 +75,13 @@ try {
         Assert-True ($failure -match $case.Pattern -and $mock.Calls.Count -eq 1) "$($case.Reply): stop before S3 download"
     }
 
+    $mock.Reply = 'success'
+    $mock.Table = @('num #instances #bytes class name', 'Total 0 0')
+    $failure = $null
+    try { & $entry @common -Action Histogram -LocalOutputDir $local }
+    catch { $failure = $_.Exception.Message }
+    Assert-True ($failure -match 'クラス行' -and @(Get-ChildItem -LiteralPath $local -Filter '*_histogram.txt').Count -eq 1) 'exit zero with zero histogram rows does not publish a new file'
+
     # Linux verification of the actual remote POSIX command with stub executables.
     # Standalone Windows invocation still tests native-safe argument shape and response handling.
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
@@ -95,7 +102,7 @@ case "$2" in
     VM.flags)
         printf '%s\n' '   size_t MaxHeapSize = 5725224960 {product} {command line}'
         if [ "$MODE" = duplicate ]; then printf '%s\n' 'size_t MaxHeapSize := 10'; fi ;;
-    GC.heap_dump) printf 'stub dump' > "$3" ;;
+    GC.heap_dump) if [ "$MODE" = empty-dump ]; then : > "$3"; else printf 'stub dump' > "$3"; fi ;;
     *) exit 98 ;;
 esac
 '@
@@ -157,6 +164,13 @@ printf '<%s>\n' "$@" >> "$TRACE_FILE"
             Assert-True ($LASTEXITCODE -eq 0 -and $result -contains '__CAPTURE_EXIT__=0') 'actual POSIX heap dump and S3 upload succeed under stubs'
             Assert-True ((Get-Content -LiteralPath $env:TRACE_FILE -Raw).Contains("<s3://test-bucket/result's 日本語/")) 'S3 key apostrophe, whitespace and UTF-8 survive as one argument'
             Assert-True (@(Get-ChildItem -LiteralPath $remote -Filter '*.hprof.gz').Count -eq 1) 'dump path apostrophe, whitespace and UTF-8 survive; KeepContainerFile preserves gzip'
+
+            Remove-Item -LiteralPath (Get-ChildItem -LiteralPath $remote -Filter '*.hprof.gz').FullName -Force
+            $env:MODE = 'empty-dump'
+            $result = @(& /bin/sh -c $commands[2] 2>&1)
+            Assert-True ($LASTEXITCODE -eq 1 -and $result -contains '__CAPTURE_EXIT__=1' -and
+                @(Get-ChildItem -LiteralPath $remote -Filter '*.hprof*').Count -eq 0) 'exit zero from jcmd with empty dump cannot gzip or publish'
+
         }
         finally {
             $env:PATH = $oldPath

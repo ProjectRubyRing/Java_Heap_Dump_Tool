@@ -504,6 +504,7 @@ namespace JavaHeapDumpTool
 
     public class ScoringOptions
     {
+        public bool IndependentCapturePair { get; set; }
         public string EnvironmentName { get; set; }
         public int TopSuspects { get; set; }
         public int TopHistogramClasses { get; set; }
@@ -650,7 +651,7 @@ namespace JavaHeapDumpTool
                 });
             // The summary line chart uses the unfiltered table rows. Do not
             // connect different models, excluded points, or out-of-order rows.
-            report.CanChartShallowTrend = report.HasComparableShallow && beforeIdx == 0 &&
+            report.CanChartShallowTrend = !opts.IndependentCapturePair && report.HasComparableShallow && beforeIdx == 0 &&
                 afterIdx == ordered.Count - 1 && duringIndices.Count == ordered.Count - 2;
             for (int i = 0; report.CanChartShallowTrend && i < duringIndices.Count; i++)
                 report.CanChartShallowTrend = duringIndices[i] == i + 1;
@@ -682,6 +683,11 @@ namespace JavaHeapDumpTool
             {
                 report.ComparisonMode = "REFERENCE_ONLY";
             }
+            else if (opts.IndependentCapturePair)
+            {
+                report.ComparisonMode = "INDEPENDENT_PAIR";
+                report.AnalysisNotes.Add("ZIP の異なる採取元フォルダのため、同じ JVM や試験条件での採取とは確認できません。差分は参考値で、リーク判定・保持構造の比較は行いません。");
+            }
             else if (report.HasDuringPhase)
             {
                 report.ComparisonMode = "TIME_SERIES";
@@ -699,7 +705,7 @@ namespace JavaHeapDumpTool
             }
             // A Before/During dump is only historical evidence. Never attach its
             // retained sizes, root paths or structural verdicts to the final phase.
-            SnapshotData primarySnapshot = FindHprofForEndpoint(ordered, afterIdx, "After", beforeTime);
+            SnapshotData primarySnapshot = opts.IndependentCapturePair ? null : FindHprofForEndpoint(ordered, afterIdx, "After", beforeTime);
             SnapshotData baselineSnapshot = primarySnapshot == null || !report.HasMultipleSnapshots
                 ? null : FindHprofForEndpoint(ordered, beforeIdx, "Before", afterTime);
             HprofAnalysisResult primaryHprof = primarySnapshot == null ? null : primarySnapshot.HprofDetail;
@@ -720,7 +726,7 @@ namespace JavaHeapDumpTool
                 hasAnyHprof = true;
                 for (int w = 0; w < h.DetectedWars.Count; w++) warSet.Add(h.DetectedWars[w]);
             }
-            if (primaryHprof == null && hasAnyHprof)
+            if (primaryHprof == null && hasAnyHprof && !opts.IndependentCapturePair)
                 report.AnalysisNotes.Add("試験後 (After) の HPROF を採取時点・来歴と照合できないか、Before/During の HPROF しかないため、試験後の採点や所見に使用していません。試験後の保持情報は未測定です。");
             if (primaryHprof != null && report.HasMultipleSnapshots)
                 report.AnalysisNotes.Add("試験後の HPROF 証拠: " + DescribeSnapshot(primarySnapshot) + "。Retained Size と GC Root 経路は、このダンプ取得時点の情報です。");
@@ -1014,20 +1020,20 @@ namespace JavaHeapDumpTool
                 }
 
                 // Compute Leak Suspicion Score (0..100)
-                row.LeakScore = ComputeLeakScore(
+                row.LeakScore = opts.IndependentCapturePair ? 0 : ComputeLeakScore(
                     row, report, opts, finalHeapRef,
                     staticHolderTargetClasses.Contains(clsName),
                     threadLocalClasses.Contains(clsName),
                     collectionOwnerClasses.Contains(clsName));
-                row.RiskLevel = ScoreToRisk(row.LeakScore, opts);
-                row.Diagnosis = BuildClassDiagnosis(row, report.HasDuringPhase, report.HasMultipleSnapshots);
+                row.RiskLevel = opts.IndependentCapturePair ? "N/A" : ScoreToRisk(row.LeakScore, opts);
+                row.Diagnosis = opts.IndependentCapturePair ? "採取元が異なるため参考差分のみ" : BuildClassDiagnosis(row, report.HasDuringPhase, report.HasMultipleSnapshots);
 
                 allRows.Add(row);
             }
 
             // Build Leak Suspects Ranking (sorted by LeakScore desc, then NetGrowth/Retained desc)
             List<TimeSeriesClassRow> suspects = new List<TimeSeriesClassRow>();
-            for (int i = 0; i < allRows.Count; i++)
+            for (int i = 0; !opts.IndependentCapturePair && i < allRows.Count; i++)
             {
                 TimeSeriesClassRow r = allRows[i];
                 bool relevant = (r.LeakScore >= 15) ||
@@ -1078,7 +1084,12 @@ namespace JavaHeapDumpTool
             }
 
             // Synthesize Executive Findings & Overall Verdict
-            BuildExecutiveFindings(report, opts);
+            if (opts.IndependentCapturePair)
+            {
+                report.OverallVerdict = "INFO";
+                report.OverallVerdictJa = "判定保留 (異なる採取元の参考差分)";
+            }
+            else BuildExecutiveFindings(report, opts);
             return report;
         }
 
