@@ -9,7 +9,8 @@ if ($PSVersionTable.PSEdition -eq 'Core') {
     }
 } else {
     Import-Module (Join-Path $repo 'src/powershell/EngineLoader.psm1') -Force
-    Initialize-HeapDumpEngine -CoreSourceDir (Join-Path $repo 'src/core') -CacheDir $out
+    # Compile in memory: Windows locks a loaded cache DLL until this process exits.
+    Initialize-HeapDumpEngine -CoreSourceDir (Join-Path $repo 'src/core')
 }
 function Assert-Case($Condition, $Message) { if (-not $Condition) { throw $Message } }
 function Snap($Phase, $Source, $Order, $Bytes) {
