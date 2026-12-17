@@ -14,10 +14,10 @@ Set-StrictMode -Version Latest
       - heap_histogram_after_YYYYMMDD_HHMMSS.txt (.txt.gz 可)
 
     探索起点 (アンカー) ルール:
-      1. .hprof ファイルが見つかったフォルダを起点にして、同じフォルダ内の histogram .txt を見つける構成
-      2. hprof という名前のサブフォルダが見つかった親フォルダを起点にして、同じ親フォルダ内 (および hprof 内) の
-         histogram .txt を見つける構成
-    の両方に対応します。
+      1. perf ディレクトリ配下 (深いサブフォルダ・入れ子 ZIP を含む) にある .hprof / histogram .txt を
+         perf ディレクトリ単位で自動収集・グループ化します (hprof フォルダの有無は問いません)。
+      2. ZIP 内に perf ディレクトリが存在しない場合は、.hprof ファイル (または複数ヒストグラム) が
+         存在するフォルダを起点としてフォールバック探索します。
 #>
 
 function ConvertTo-NormalizedZipPath {
@@ -188,11 +188,308 @@ function Open-ZipArchiveForRead {
     return $zip
 }
 
+function Resolve-ZipHeapDumpFileNameFallback {
+    <#
+    .SYNOPSIS
+        標準命名規則 (heap_before_YYYYMMDD_HHMMSS.hprof 等) に一致しない一般的な
+        .hprof / .hprof.gz / ヒストグラムファイル名をフォールバック判定する。
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [string]$FileName,
+        [string]$NormalizedDirPath = ''
+    )
+
+    # macOS AppleDouble メタデータファイルは除外
+    if ($FileName.StartsWith('._')) { return $null }
+
+    $low = $FileName.ToLowerInvariant()
+    $srcType = $null
+    if ($low.EndsWith('.hprof') -or $low.EndsWith('.hprof.gz')) {
+        $srcType = 'HPROF'
+    }
+    elseif (($low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or $low.EndsWith('.histo') -or $low.EndsWith('.log')) -and
+            ($low -match 'histo')) {
+        $srcType = 'HISTOGRAM'
+    }
+    else {
+        return $null
+    }
+
+    # フェーズ推定: ファイル名を優先し、不明なら親フォルダ階層から推定
+    $resolvePhase = {
+        param([string]$Text)
+        if ([string]::IsNullOrEmpty($Text)) { return $null }
+        if ($Text -match '(?i)(^|[_\-./\\])(before|pre|baseline|init|start|t0|00|01_before|mae)([_\-./\\]|$)') { return 'Before' }
+        if ($Text -match '(?i)(^|[_\-./\\])(after|post|end|final|soak|cooldown|postgc|ato)([_\-./\\]|$)') { return 'After' }
+        if ($Text -match '(?i)(^|[_\-./\\])(during|mid|load|peak|run|stress|perf|chu|t[1-9])([_\-./\\]|$)') { return 'During' }
+        return $null
+    }
+
+    $phase = & $resolvePhase $FileName
+    if ($null -eq $phase) { $phase = & $resolvePhase $NormalizedDirPath }
+    if ($null -eq $phase) { $phase = 'Unknown' }
+
+    $phaseRank = switch ($phase) {
+        'Before' { 1 }
+        'During' { 2 }
+        'After'  { 3 }
+        default  { 2 }
+    }
+    $sourceTypeRank = if ($srcType -eq 'HPROF') { 1 } else { 2 }
+
+    $tsUtc = $null
+    $tsRaw = ''
+    foreach ($m in [regex]::Matches($FileName, '(?:^|[^0-9])(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[T_\-]?(\d{2})[-_:]?(\d{2})[-_:]?(\d{2})(?![0-9])')) {
+        try {
+            $tsUtc = New-Object DateTime([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, [int]$m.Groups[4].Value, [int]$m.Groups[5].Value, [int]$m.Groups[6].Value, [System.DateTimeKind]::Utc)
+            $tsRaw = $tsUtc.ToString('yyyyMMdd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
+            break
+        }
+        catch {}
+    }
+
+    return [PSCustomObject]@{
+        FileName       = $FileName
+        Phase          = $phase
+        PhaseRank      = $phaseRank
+        SourceType     = $srcType
+        SourceTypeRank = $sourceTypeRank
+        TimestampRaw   = $tsRaw
+        TimestampUtc   = $tsUtc
+    }
+}
+
+function Get-ZipPerfAncestorDir {
+    <#
+    .SYNOPSIS
+        ディレクトリパス内に 'perf' セグメントが含まれる場合、最も近い (最も深い) 'perf' ディレクトリパスを返す。
+        含まれない場合は $null を返す。
+    #>
+    param([string]$NormalizedDirPath)
+    if ([string]::IsNullOrEmpty($NormalizedDirPath)) { return $null }
+    $segs = $NormalizedDirPath.Split('/')
+    for ($i = $segs.Length - 1; $i -ge 0; $i--) {
+        if ($segs[$i].Equals('perf', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return ($segs[0..$i] -join '/')
+        }
+    }
+    return $null
+}
+
+function Open-NestedZipForRead {
+    <#
+    .SYNOPSIS
+        親 ZipArchive 内の入れ子 .zip エントリを一時ファイルへ書き出し、読み取り用 ZipArchive と
+        一時ファイルパスを返す (大容量の入れ子 ZIP でもメモリを圧迫しない)。
+    #>
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.IO.Compression.ZipArchiveEntry]$Entry
+    )
+    $tmpPath = Join-Path ([System.IO.Path]::GetTempPath()) ('JavaHeapDumpTool_NestedZip_{0}.zip' -f ([Guid]::NewGuid().ToString('N').Substring(0, 12)))
+    $inStream = $Entry.Open()
+    try {
+        $outStream = New-Object System.IO.FileStream($tmpPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
+        try {
+            $inStream.CopyTo($outStream, 1048576)
+        }
+        finally {
+            $outStream.Dispose()
+        }
+    }
+    catch {
+        if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+        throw
+    }
+    finally {
+        $inStream.Dispose()
+    }
+
+    try {
+        $nestedZip = Open-ZipArchiveForRead -ZipPath $tmpPath
+        return [PSCustomObject]@{
+            Zip      = $nestedZip
+            TempPath = $tmpPath
+        }
+    }
+    catch {
+        if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+        return $null
+    }
+}
+
+function Invoke-ZipArchiveScan {
+    param(
+        [Parameter(Mandatory = $true)]
+        [System.IO.Compression.ZipArchive]$ZipArchive,
+        [string]$PathPrefix = '',
+        [string[]]$NestedZipChain = @(),
+        [int]$Depth = 0,
+        [int]$MaxNestedDepth = 5,
+        [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]$StrictHprofByDir,
+        [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]$StrictHistoByDir,
+        [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]$FallbackHprofByDir,
+        [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]$FallbackHistoByDir,
+        [System.Collections.Generic.HashSet[string]]$PerfFolderDirs,
+        [System.Collections.Generic.Dictionary[string, string]]$DirDisplayMap
+    )
+
+    $joinPrefix = {
+        param([string]$LocalDir)
+        if ([string]::IsNullOrEmpty($PathPrefix)) { return $LocalDir }
+        if ([string]::IsNullOrEmpty($LocalDir)) { return $PathPrefix }
+        return ($PathPrefix + '/' + $LocalDir)
+    }
+
+    $registerDirHierarchy = {
+        param([string]$LocalDir)
+        $cur = $LocalDir
+        while (-not [string]::IsNullOrEmpty($cur)) {
+            $fullDir = & $joinPrefix $cur
+            if (-not $DirDisplayMap.ContainsKey($fullDir)) { $DirDisplayMap[$fullDir] = $fullDir }
+            $lp = Get-ZipDirLeafAndParent -NormalizedDirPath $cur
+            if ($lp.Leaf.Equals('perf', [System.StringComparison]::OrdinalIgnoreCase)) {
+                [void]$PerfFolderDirs.Add($fullDir)
+            }
+            $cur = $lp.Parent
+        }
+        $rootKey = & $joinPrefix ''
+        if (-not $DirDisplayMap.ContainsKey($rootKey)) { $DirDisplayMap[$rootKey] = $rootKey }
+    }
+
+    $addToMap = {
+        param($Map, [string]$Key, $Item)
+        if (-not $Map.ContainsKey($Key)) {
+            $Map[$Key] = New-Object 'System.Collections.Generic.List[object]'
+        }
+        $Map[$Key].Add($Item)
+    }
+
+    foreach ($entry in $ZipArchive.Entries) {
+        $rawName = $entry.FullName
+        if ([string]::IsNullOrEmpty($rawName)) { continue }
+
+        $isDirEntry = $rawName.EndsWith('/') -or $rawName.EndsWith('\')
+        $norm = ConvertTo-NormalizedZipPath -RawPath $rawName -TrimTrailingSlash:$isDirEntry
+        if ([string]::IsNullOrEmpty($norm)) { continue }
+        if (Test-IsUnsafeOrMetadataZipPath -NormalizedPath $norm) { continue }
+
+        if ($isDirEntry) {
+            & $registerDirHierarchy $norm
+            continue
+        }
+
+        $localDir = Get-ZipEntryParentDir -NormalizedFilePath $norm
+        & $registerDirHierarchy $localDir
+
+        $fileName = Get-ZipFileNameFromPath -NormalizedFilePath $norm
+        if ([string]::IsNullOrEmpty($fileName)) { continue }
+
+        # 入れ子 ZIP の再帰走査 (深い階層にさらに .zip が格納されている構成に対応)
+        if ($fileName.EndsWith('.zip', [System.StringComparison]::OrdinalIgnoreCase) -and (-not $fileName.StartsWith('._')) -and $Depth -lt $MaxNestedDepth) {
+            $opened = $null
+            try {
+                $opened = Open-NestedZipForRead -Entry $entry
+                if ($null -ne $opened -and $null -ne $opened.Zip) {
+                    $childPrefix = if ([string]::IsNullOrEmpty($PathPrefix)) { $norm + '!' } else { $PathPrefix + '/' + $norm + '!' }
+                    $childChain = @($NestedZipChain) + @($entry.FullName)
+                    Invoke-ZipArchiveScan `
+                        -ZipArchive $opened.Zip `
+                        -PathPrefix $childPrefix `
+                        -NestedZipChain $childChain `
+                        -Depth ($Depth + 1) `
+                        -MaxNestedDepth $MaxNestedDepth `
+                        -StrictHprofByDir $StrictHprofByDir `
+                        -StrictHistoByDir $StrictHistoByDir `
+                        -FallbackHprofByDir $FallbackHprofByDir `
+                        -FallbackHistoByDir $FallbackHistoByDir `
+                        -PerfFolderDirs $PerfFolderDirs `
+                        -DirDisplayMap $DirDisplayMap
+                }
+            }
+            catch {
+                Write-Verbose ("入れ子 ZIP の走査をスキップしました ({0}): {1}" -f $norm, $_.Exception.Message)
+            }
+            finally {
+                if ($null -ne $opened) {
+                    if ($null -ne $opened.Zip) { try { $opened.Zip.Dispose() } catch {} }
+                    if (-not [string]::IsNullOrEmpty($opened.TempPath) -and (Test-Path -LiteralPath $opened.TempPath)) {
+                        Remove-Item -LiteralPath $opened.TempPath -Force -ErrorAction SilentlyContinue
+                    }
+                }
+            }
+            continue
+        }
+
+        $fullDir = & $joinPrefix $localDir
+        $fullNormPath = if ([string]::IsNullOrEmpty($PathPrefix)) { $norm } else { $PathPrefix + '/' + $norm }
+        $uniqueEntryKey = if ($NestedZipChain.Count -eq 0) { $entry.FullName } else { (($NestedZipChain -join '!') + '!' + $entry.FullName) }
+
+        $mStrict = Resolve-ZipHeapDumpFileName -FileName $fileName
+        if ($null -ne $mStrict) {
+            $tsUtc = if ($null -ne $mStrict.TimestampUtc) { [DateTime]$mStrict.TimestampUtc } else { $entry.LastWriteTime.UtcDateTime }
+            $itemObj = [PSCustomObject]@{
+                EntryFullName       = $entry.FullName
+                UniqueEntryKey      = $uniqueEntryKey
+                NestedZipChain      = @($NestedZipChain)
+                NormalizedEntryPath = $fullNormPath
+                EntryDir            = $fullDir
+                FileName            = $fileName
+                Phase               = $mStrict.Phase
+                PhaseRank           = $mStrict.PhaseRank
+                SourceType          = $mStrict.SourceType
+                SourceTypeRank      = $mStrict.SourceTypeRank
+                TimestampRaw        = $mStrict.TimestampRaw
+                TimestampUtc        = $tsUtc
+                UncompressedBytes   = [long]$entry.Length
+                CompressedBytes     = [long]$entry.CompressedLength
+            }
+            if ($mStrict.SourceType -eq 'HPROF') {
+                & $addToMap $StrictHprofByDir $fullDir $itemObj
+            }
+            else {
+                & $addToMap $StrictHistoByDir $fullDir $itemObj
+            }
+            continue
+        }
+
+        $mFallback = Resolve-ZipHeapDumpFileNameFallback -FileName $fileName -NormalizedDirPath $localDir
+        if ($null -ne $mFallback) {
+            $tsUtc = if ($null -ne $mFallback.TimestampUtc) { [DateTime]$mFallback.TimestampUtc } else { $entry.LastWriteTime.UtcDateTime }
+            $itemObj = [PSCustomObject]@{
+                EntryFullName       = $entry.FullName
+                UniqueEntryKey      = $uniqueEntryKey
+                NestedZipChain      = @($NestedZipChain)
+                NormalizedEntryPath = $fullNormPath
+                EntryDir            = $fullDir
+                FileName            = $fileName
+                Phase               = $mFallback.Phase
+                PhaseRank           = $mFallback.PhaseRank
+                SourceType          = $mFallback.SourceType
+                SourceTypeRank      = $mFallback.SourceTypeRank
+                TimestampRaw        = $mFallback.TimestampRaw
+                TimestampUtc        = $tsUtc
+                UncompressedBytes   = [long]$entry.Length
+                CompressedBytes     = [long]$entry.CompressedLength
+            }
+            if ($mFallback.SourceType -eq 'HPROF') {
+                & $addToMap $FallbackHprofByDir $fullDir $itemObj
+            }
+            else {
+                & $addToMap $FallbackHistoByDir $fullDir $itemObj
+            }
+        }
+    }
+}
+
 function Find-ZipHeapDumpTargets {
     <#
     .SYNOPSIS
-        ZIP アーカイブ内のエントリを走査し、.hprof ファイルまたは hprof フォルダが見つかったフォルダを起点に
-        同一起点フォルダ内の解析対象ファイル群 (.hprof / histogram .txt) をグループ化して返す。
+        ZIP アーカイブ内 (深い階層および入れ子 ZIP を含む) のエントリを走査し、
+        perf ディレクトリ配下にある解析対象ファイル群 (.hprof / histogram .txt) を
+        perf ディレクトリ単位でグループ化して返す。
+        (perf ディレクトリが存在しない ZIP では .hprof / 複数ヒストグラムの格納フォルダへフォールバック)
     #>
     [CmdletBinding()]
     param(
@@ -203,199 +500,179 @@ function Find-ZipHeapDumpTargets {
     $fullZipPath = [System.IO.Path]::GetFullPath($ZipPath)
     $zip = Open-ZipArchiveForRead -ZipPath $fullZipPath
     try {
-        $hprofByDir = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
-        $histoByDir = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
-        $hprofFolderDirs = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-        $dirDisplayMap = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $strictHprofByDir   = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $strictHistoByDir   = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $fallbackHprofByDir = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $fallbackHistoByDir = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $perfFolderDirs     = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+        $dirDisplayMap      = New-Object 'System.Collections.Generic.Dictionary[string, string]' ([System.StringComparer]::OrdinalIgnoreCase)
 
-        $registerDirHierarchy = {
-            param([string]$DirPath)
-            $cur = $DirPath
-            while (-not [string]::IsNullOrEmpty($cur)) {
-                if (-not $dirDisplayMap.ContainsKey($cur)) { $dirDisplayMap[$cur] = $cur }
-                $lp = Get-ZipDirLeafAndParent -NormalizedDirPath $cur
-                if ($lp.Leaf.Equals('hprof', [System.StringComparison]::OrdinalIgnoreCase)) {
-                    [void]$hprofFolderDirs.Add($cur)
-                }
-                $cur = $lp.Parent
-            }
-            if (-not $dirDisplayMap.ContainsKey('')) { $dirDisplayMap[''] = '' }
-        }
+        Invoke-ZipArchiveScan `
+            -ZipArchive $zip `
+            -StrictHprofByDir $strictHprofByDir `
+            -StrictHistoByDir $strictHistoByDir `
+            -FallbackHprofByDir $fallbackHprofByDir `
+            -FallbackHistoByDir $fallbackHistoByDir `
+            -PerfFolderDirs $perfFolderDirs `
+            -DirDisplayMap $dirDisplayMap
 
-        foreach ($entry in $zip.Entries) {
-            $rawName = $entry.FullName
-            if ([string]::IsNullOrEmpty($rawName)) { continue }
+        $buildGroups = {
+            param(
+                [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]$HprofMap,
+                [System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]]$HistoMap,
+                [bool]$AllowHistogramOnlyFallback
+            )
 
-            $isDirEntry = $rawName.EndsWith('/') -or $rawName.EndsWith('\') -or [string]::IsNullOrEmpty($entry.Name)
-            $norm = ConvertTo-NormalizedZipPath -RawPath $rawName -TrimTrailingSlash:$isDirEntry
-            if ([string]::IsNullOrEmpty($norm)) { continue }
-            if (Test-IsUnsafeOrMetadataZipPath -NormalizedPath $norm) { continue }
+            $anchors = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
 
-            if ($isDirEntry) {
-                & $registerDirHierarchy $norm
-                continue
-            }
-
-            $entryDir = Get-ZipEntryParentDir -NormalizedFilePath $norm
-            & $registerDirHierarchy $entryDir
-
-            $fileName = Get-ZipFileNameFromPath -NormalizedFilePath $norm
-            $m = Resolve-ZipHeapDumpFileName -FileName $fileName
-            if ($null -eq $m) { continue }
-
-            $tsUtc = if ($null -ne $m.TimestampUtc) {
-                [DateTime]$m.TimestampUtc
-            }
-            else {
-                $entry.LastWriteTime.UtcDateTime
-            }
-
-            $itemObj = [PSCustomObject]@{
-                EntryFullName       = $entry.FullName
-                NormalizedEntryPath = $norm
-                EntryDir            = $entryDir
-                FileName            = $fileName
-                Phase               = $m.Phase
-                PhaseRank           = $m.PhaseRank
-                SourceType          = $m.SourceType
-                SourceTypeRank      = $m.SourceTypeRank
-                TimestampRaw        = $m.TimestampRaw
-                TimestampUtc        = $tsUtc
-                UncompressedBytes   = [long]$entry.Length
-                CompressedBytes     = [long]$entry.CompressedLength
-            }
-
-            if ($m.SourceType -eq 'HPROF') {
-                if (-not $hprofByDir.ContainsKey($entryDir)) {
-                    $hprofByDir[$entryDir] = New-Object 'System.Collections.Generic.List[object]'
-                }
-                $hprofByDir[$entryDir].Add($itemObj)
-            }
-            else {
-                if (-not $histoByDir.ContainsKey($entryDir)) {
-                    $histoByDir[$entryDir] = New-Object 'System.Collections.Generic.List[object]'
-                }
-                $histoByDir[$entryDir].Add($itemObj)
-            }
-        }
-
-        # 起点フォルダ (アンカー) の構築
-        $anchors = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
-
-        $ensureAnchor = {
-            param([string]$BaseDir, [string]$SearchDir, [bool]$IsSubfolderLayout)
-            if (-not $anchors.ContainsKey($BaseDir)) {
-                $canonicalBase = if ($dirDisplayMap.ContainsKey($BaseDir)) { $dirDisplayMap[$BaseDir] } else { $BaseDir }
-                $anchors[$BaseDir] = [PSCustomObject]@{
-                    BaseDir            = $canonicalBase
-                    SearchDirs         = (New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase))
-                    HasHprofSubfolder  = $false
-                    HasDirectHprof     = $false
-                }
-            }
-            $anc = $anchors[$BaseDir]
-            [void]$anc.SearchDirs.Add($BaseDir)
-            if (-not [string]::IsNullOrEmpty($SearchDir)) {
-                [void]$anc.SearchDirs.Add($SearchDir)
-            }
-            if ($IsSubfolderLayout) { $anc.HasHprofSubfolder = $true }
-            else { $anc.HasDirectHprof = $true }
-        }
-
-        # ルール 1: .hprof ファイルが見つかったフォルダを起点とする
-        # (直近フォルダ名が "hprof" の場合は、その親フォルダを起点とし、親と hprof の両方を探索対象にする)
-        foreach ($hDir in $hprofByDir.Keys) {
-            $lp = Get-ZipDirLeafAndParent -NormalizedDirPath $hDir
-            if ($lp.Leaf.Equals('hprof', [System.StringComparison]::OrdinalIgnoreCase)) {
-                & $ensureAnchor $lp.Parent $hDir $true
-            }
-            else {
-                & $ensureAnchor $hDir $hDir $false
-            }
-        }
-
-        # ルール 2: "hprof" という名前のフォルダが見つかった親フォルダも起点とする
-        # (例: hprof フォルダが空でも、同じ親フォルダに heap_histogram_*.txt が存在する場合に対応)
-        foreach ($hfDir in $hprofFolderDirs) {
-            $lp = Get-ZipDirLeafAndParent -NormalizedDirPath $hfDir
-            & $ensureAnchor $lp.Parent $hfDir $true
-        }
-
-        $groupList = New-Object 'System.Collections.Generic.List[object]'
-        $sortedBaseDirs = @($anchors.Keys | Sort-Object @{ Expression = { if ([string]::IsNullOrEmpty($_)) { 0 } else { 1 } } }, @{ Expression = { $_.ToLowerInvariant() } })
-
-        foreach ($baseKey in $sortedBaseDirs) {
-            $anc = $anchors[$baseKey]
-            $seenEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-            $collected = New-Object 'System.Collections.Generic.List[object]'
-
-            foreach ($sd in $anc.SearchDirs) {
-                if ($hprofByDir.ContainsKey($sd)) {
-                    foreach ($it in $hprofByDir[$sd]) {
-                        if ($seenEntries.Add($it.EntryFullName)) { $collected.Add($it) }
+            $ensureAnchor = {
+                param([string]$BaseDir, [string]$SearchDir, [bool]$IsPerfLayout)
+                if (-not $anchors.ContainsKey($BaseDir)) {
+                    $canonicalBase = if ($dirDisplayMap.ContainsKey($BaseDir)) { $dirDisplayMap[$BaseDir] } else { $BaseDir }
+                    $anchors[$BaseDir] = [PSCustomObject]@{
+                        BaseDir      = $canonicalBase
+                        SearchDirs   = (New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase))
+                        IsPerfLayout = $IsPerfLayout
                     }
                 }
-                if ($histoByDir.ContainsKey($sd)) {
-                    foreach ($it in $histoByDir[$sd]) {
-                        if ($seenEntries.Add($it.EntryFullName)) { $collected.Add($it) }
+                $anc = $anchors[$BaseDir]
+                [void]$anc.SearchDirs.Add($BaseDir)
+                if (-not [string]::IsNullOrEmpty($SearchDir)) {
+                    [void]$anc.SearchDirs.Add($SearchDir)
+                }
+                if ($IsPerfLayout) { $anc.IsPerfLayout = $true }
+            }
+
+            if ($perfFolderDirs.Count -gt 0) {
+                # ルール 1: perf ディレクトリ配下 (階層深さを問わず) の全対象ファイルを最寄りの perf ディレクトリ単位で収集
+                foreach ($hDir in $HprofMap.Keys) {
+                    $perfBase = Get-ZipPerfAncestorDir -NormalizedDirPath $hDir
+                    if ($null -ne $perfBase) {
+                        & $ensureAnchor $perfBase $hDir $true
+                    }
+                }
+                foreach ($tDir in $HistoMap.Keys) {
+                    $perfBase = Get-ZipPerfAncestorDir -NormalizedDirPath $tDir
+                    if ($null -ne $perfBase) {
+                        & $ensureAnchor $perfBase $tDir $true
+                    }
+                }
+            }
+            else {
+                # ルール 2 (perf ディレクトリが存在しない ZIP 向けフォールバック):
+                # .hprof が見つかったフォルダを起点とする (hprof フォルダ条件なし)
+                foreach ($hDir in $HprofMap.Keys) {
+                    & $ensureAnchor $hDir $hDir $false
+                }
+                # .hprof が一切ない ZIP で同一フォルダに 2 件以上のヒストグラムがあれば比較対象とする
+                if ($AllowHistogramOnlyFallback -and $anchors.Count -eq 0) {
+                    foreach ($tDir in $HistoMap.Keys) {
+                        if ($HistoMap[$tDir].Count -ge 2) {
+                            & $ensureAnchor $tDir $tDir $false
+                        }
                     }
                 }
             }
 
-            if ($collected.Count -eq 0) { continue }
+            $gList = New-Object 'System.Collections.Generic.List[object]'
+            $sortedBaseDirs = @($anchors.Keys | Sort-Object @{ Expression = { if ([string]::IsNullOrEmpty($_)) { 0 } else { 1 } } }, @{ Expression = { $_.ToLowerInvariant() } })
 
-            $displayFolder = if ([string]::IsNullOrEmpty($anc.BaseDir)) { '(ZIPルート)' } else { $anc.BaseDir }
-            $sortedItems = @($collected | Sort-Object `
-                @{ Expression = { $_.PhaseRank } }, `
-                @{ Expression = { $_.SourceTypeRank } }, `
-                @{ Expression = { $_.TimestampUtc } }, `
-                @{ Expression = { $_.FileName } })
+            foreach ($baseKey in $sortedBaseDirs) {
+                $anc = $anchors[$baseKey]
+                $seenEntries = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+                $collected = New-Object 'System.Collections.Generic.List[object]'
 
-            $enrichedItems = New-Object 'System.Collections.Generic.List[object]'
-            $hprofCount = 0
-            $histoCount = 0
-            $beforeCount = 0
-            $afterCount = 0
-            $totalBytes = [long]0
+                foreach ($sd in $anc.SearchDirs) {
+                    if ($HprofMap.ContainsKey($sd)) {
+                        foreach ($it in $HprofMap[$sd]) {
+                            if ($seenEntries.Add($it.UniqueEntryKey)) { $collected.Add($it) }
+                        }
+                    }
+                    if ($HistoMap.ContainsKey($sd)) {
+                        foreach ($it in $HistoMap[$sd]) {
+                            if ($seenEntries.Add($it.UniqueEntryKey)) { $collected.Add($it) }
+                        }
+                    }
+                }
 
-            foreach ($it in $sortedItems) {
-                if ($it.SourceType -eq 'HPROF') { $hprofCount++ } else { $histoCount++ }
-                if ($it.Phase -eq 'Before') { $beforeCount++ } else { $afterCount++ }
-                $totalBytes += $it.UncompressedBytes
+                if ($collected.Count -eq 0) { continue }
 
-                $enrichedItems.Add([PSCustomObject]@{
-                    BaseDir             = $anc.BaseDir
-                    DisplayFolder       = $displayFolder
-                    EntryFullName       = $it.EntryFullName
-                    NormalizedEntryPath = $it.NormalizedEntryPath
-                    EntryDir            = $it.EntryDir
-                    FileName            = $it.FileName
-                    Phase               = $it.Phase
-                    PhaseRank           = $it.PhaseRank
-                    SourceType          = $it.SourceType
-                    SourceTypeRank      = $it.SourceTypeRank
-                    TimestampRaw        = $it.TimestampRaw
-                    TimestampUtc        = $it.TimestampUtc
-                    UncompressedBytes   = $it.UncompressedBytes
-                    CompressedBytes     = $it.CompressedBytes
+                $displayFolder = if ([string]::IsNullOrEmpty($anc.BaseDir)) { '(ZIPルート)' } else { $anc.BaseDir }
+                $sortedItems = @($collected | Sort-Object `
+                    @{ Expression = { $_.PhaseRank } }, `
+                    @{ Expression = { $_.SourceTypeRank } }, `
+                    @{ Expression = { $_.TimestampUtc } }, `
+                    @{ Expression = { $_.FileName } })
+
+                $enrichedItems = New-Object 'System.Collections.Generic.List[object]'
+                $hprofCount = 0
+                $histoCount = 0
+                $beforeCount = 0
+                $afterCount = 0
+                $totalBytes = [long]0
+
+                foreach ($it in $sortedItems) {
+                    if ($it.SourceType -eq 'HPROF') { $hprofCount++ } else { $histoCount++ }
+                    if ($it.Phase -eq 'Before') { $beforeCount++ } elseif ($it.Phase -eq 'After') { $afterCount++ }
+                    $totalBytes += $it.UncompressedBytes
+
+                    $enrichedItems.Add([PSCustomObject]@{
+                        BaseDir             = $anc.BaseDir
+                        DisplayFolder       = $displayFolder
+                        EntryFullName       = $it.EntryFullName
+                        NestedZipChain      = @($it.NestedZipChain)
+                        NormalizedEntryPath = $it.NormalizedEntryPath
+                        EntryDir            = $it.EntryDir
+                        FileName            = $it.FileName
+                        Phase               = $it.Phase
+                        PhaseRank           = $it.PhaseRank
+                        SourceType          = $it.SourceType
+                        SourceTypeRank      = $it.SourceTypeRank
+                        TimestampRaw        = $it.TimestampRaw
+                        TimestampUtc        = $it.TimestampUtc
+                        UncompressedBytes   = $it.UncompressedBytes
+                        CompressedBytes     = $it.CompressedBytes
+                    })
+                }
+
+                $layoutKind = if ($anc.IsPerfLayout) { 'PerfDirectory' } else { 'SameFolder' }
+
+                $gList.Add([PSCustomObject]@{
+                    BaseDir                = $anc.BaseDir
+                    DisplayFolder          = $displayFolder
+                    LayoutKind             = $layoutKind
+                    HprofCount             = $hprofCount
+                    HistogramCount         = $histoCount
+                    BeforeCount            = $beforeCount
+                    AfterCount             = $afterCount
+                    TotalUncompressedBytes = $totalBytes
+                    Items                  = $enrichedItems.ToArray()
                 })
             }
 
-            $layoutKind = if ($anc.HasHprofSubfolder -and $anc.HasDirectHprof) { 'Mixed' }
-            elseif ($anc.HasHprofSubfolder) { 'HprofSubfolder' }
-            else { 'SameFolder' }
+            return $gList
+        }
 
-            $groupList.Add([PSCustomObject]@{
-                BaseDir                = $anc.BaseDir
-                DisplayFolder          = $displayFolder
-                LayoutKind             = $layoutKind
-                HprofCount             = $hprofCount
-                HistogramCount         = $histoCount
-                BeforeCount            = $beforeCount
-                AfterCount             = $afterCount
-                TotalUncompressedBytes = $totalBytes
-                Items                  = $enrichedItems.ToArray()
-            })
+        # まず標準命名規則 (heap_before_YYYYMMDD_HHMMSS.hprof 等) で探索
+        $groupList = & $buildGroups $strictHprofByDir $strictHistoByDir $false
+
+        # 標準命名規則で 0 件の場合、一般的な .hprof / .hprof.gz / ヒストグラムへフォールバック
+        if ($groupList.Count -eq 0) {
+            $mergedHprof = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
+            $mergedHisto = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
+            foreach ($srcMap in @($strictHprofByDir, $fallbackHprofByDir)) {
+                foreach ($k in $srcMap.Keys) {
+                    if (-not $mergedHprof.ContainsKey($k)) { $mergedHprof[$k] = New-Object 'System.Collections.Generic.List[object]' }
+                    foreach ($v in $srcMap[$k]) { $mergedHprof[$k].Add($v) }
+                }
+            }
+            foreach ($srcMap in @($strictHistoByDir, $fallbackHistoByDir)) {
+                foreach ($k in $srcMap.Keys) {
+                    if (-not $mergedHisto.ContainsKey($k)) { $mergedHisto[$k] = New-Object 'System.Collections.Generic.List[object]' }
+                    foreach ($v in $srcMap[$k]) { $mergedHisto[$k].Add($v) }
+                }
+            }
+            $groupList = & $buildGroups $mergedHprof $mergedHisto $true
         }
 
         $allItems = New-Object 'System.Collections.Generic.List[object]'
@@ -1052,6 +1329,7 @@ function Expand-ZipSelectedTargets {
     $zip = $null
     $extracted = New-Object 'System.Collections.Generic.List[object]'
     $beforeFiles = New-Object 'System.Collections.Generic.List[string]'
+    $duringFiles = New-Object 'System.Collections.Generic.List[string]'
     $afterFiles = New-Object 'System.Collections.Generic.List[string]'
 
     try {
@@ -1068,10 +1346,8 @@ function Expand-ZipSelectedTargets {
         $idx = 0
         foreach ($t in $targets) {
             $idx++
-            if (-not $entryMap.ContainsKey($t.EntryFullName)) {
-                throw ("ZIP 内にエントリが見つかりません: {0}" -f $t.EntryFullName)
-            }
-            $entry = $entryMap[$t.EntryFullName]
+            $chainProp = $t.PSObject.Properties['NestedZipChain']
+            $nestedChain = if ($null -ne $chainProp -and $null -ne $chainProp.Value) { @($chainProp.Value) } else { @() }
 
             $safeName = [System.IO.Path]::GetFileName([string]$t.FileName)
             if ([string]::IsNullOrEmpty($safeName) -or $safeName -eq '.' -or $safeName -eq '..' -or $safeName.IndexOfAny($invalidChars) -ge 0) {
@@ -1085,18 +1361,62 @@ function Expand-ZipSelectedTargets {
                 throw ("展開先パスが作業ディレクトリ外を指しているため中止しました: {0}" -f $t.EntryFullName)
             }
 
-            $inStream = $entry.Open()
+            $openedNested = New-Object 'System.Collections.Generic.List[object]'
             try {
-                $outStream = New-Object System.IO.FileStream($outPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
+                $entry = $null
+                if ($nestedChain.Count -eq 0) {
+                    if (-not $entryMap.ContainsKey($t.EntryFullName)) {
+                        throw ("ZIP 内にエントリが見つかりません: {0}" -f $t.EntryFullName)
+                    }
+                    $entry = $entryMap[$t.EntryFullName]
+                }
+                else {
+                    $curZip = $zip
+                    foreach ($zName in $nestedChain) {
+                        $zEntry = $null
+                        foreach ($cand in $curZip.Entries) {
+                            if ($cand.FullName -ceq $zName) { $zEntry = $cand; break }
+                        }
+                        if ($null -eq $zEntry) {
+                            throw ("入れ子 ZIP エントリが見つかりません: {0}" -f $zName)
+                        }
+                        $opened = Open-NestedZipForRead -Entry $zEntry
+                        if ($null -eq $opened -or $null -eq $opened.Zip) {
+                            throw ("入れ子 ZIP を開けませんでした: {0}" -f $zName)
+                        }
+                        $openedNested.Add($opened)
+                        $curZip = $opened.Zip
+                    }
+                    foreach ($cand in $curZip.Entries) {
+                        if ($cand.FullName -ceq $t.EntryFullName) { $entry = $cand; break }
+                    }
+                    if ($null -eq $entry) {
+                        throw ("入れ子 ZIP 内にエントリが見つかりません: {0}" -f $t.EntryFullName)
+                    }
+                }
+
+                $inStream = $entry.Open()
                 try {
-                    $inStream.CopyTo($outStream, 1048576)
+                    $outStream = New-Object System.IO.FileStream($outPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
+                    try {
+                        $inStream.CopyTo($outStream, 1048576)
+                    }
+                    finally {
+                        $outStream.Dispose()
+                    }
                 }
                 finally {
-                    $outStream.Dispose()
+                    $inStream.Dispose()
                 }
             }
             finally {
-                $inStream.Dispose()
+                for ($oi = $openedNested.Count - 1; $oi -ge 0; $oi--) {
+                    $o = $openedNested[$oi]
+                    if ($null -ne $o.Zip) { try { $o.Zip.Dispose() } catch {} }
+                    if (-not [string]::IsNullOrEmpty($o.TempPath) -and (Test-Path -LiteralPath $o.TempPath)) {
+                        Remove-Item -LiteralPath $o.TempPath -Force -ErrorAction SilentlyContinue
+                    }
+                }
             }
 
             if ($null -ne $t.TimestampUtc) {
@@ -1115,6 +1435,9 @@ function Expand-ZipSelectedTargets {
             if ($t.Phase -eq 'Before') {
                 $beforeFiles.Add($outPath)
             }
+            elseif ($t.Phase -eq 'During') {
+                $duringFiles.Add($outPath)
+            }
             else {
                 $afterFiles.Add($outPath)
             }
@@ -1124,6 +1447,7 @@ function Expand-ZipSelectedTargets {
             TempRoot       = $destRootFull
             ExtractedFiles = $extracted.ToArray()
             BeforeFiles    = $beforeFiles.ToArray()
+            DuringFiles    = $duringFiles.ToArray()
             AfterFiles     = $afterFiles.ToArray()
         }
     }
