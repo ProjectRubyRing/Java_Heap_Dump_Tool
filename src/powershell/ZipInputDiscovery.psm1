@@ -650,11 +650,11 @@ function Find-ZipHeapDumpTargets {
                 })
             }
 
-            return $gList
+            return $gList.ToArray()
         }
 
         # まず標準命名規則 (heap_before_YYYYMMDD_HHMMSS.hprof 等) で探索
-        $groupList = & $buildGroups $strictHprofByDir $strictHistoByDir $false
+        $groupList = @(& $buildGroups $strictHprofByDir $strictHistoByDir $false)
 
         # 標準命名規則で 0 件の場合、一般的な .hprof / .hprof.gz / ヒストグラムへフォールバック
         if ($groupList.Count -eq 0) {
@@ -672,7 +672,7 @@ function Find-ZipHeapDumpTargets {
                     foreach ($v in $srcMap[$k]) { $mergedHisto[$k].Add($v) }
                 }
             }
-            $groupList = & $buildGroups $mergedHprof $mergedHisto $true
+            $groupList = @(& $buildGroups $mergedHprof $mergedHisto $true)
         }
 
         $allItems = New-Object 'System.Collections.Generic.List[object]'
@@ -683,7 +683,7 @@ function Find-ZipHeapDumpTargets {
         return [PSCustomObject]@{
             ZipPath     = $fullZipPath
             ZipFileName = [System.IO.Path]::GetFileName($fullZipPath)
-            Groups      = $groupList.ToArray()
+            Groups      = @($groupList)
             AllItems    = $allItems.ToArray()
         }
     }
