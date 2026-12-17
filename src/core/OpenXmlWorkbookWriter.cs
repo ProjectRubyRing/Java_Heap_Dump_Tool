@@ -480,7 +480,14 @@ namespace JavaHeapDumpTool
             {
                 string rgb = sheet.TabColorHex.TrimStart('#');
                 if (rgb.Length == 6) rgb = "FF" + rgb;
-                sb.AppendFormat("<sheetPr><tabColor rgb=\"{0}\"/><pageSetUpPr fitToPage=\"1\"/></sheetPr>", rgb);
+                if (IsValidRgbHex(rgb))
+                {
+                    sb.AppendFormat("<sheetPr><tabColor rgb=\"{0}\"/><pageSetUpPr fitToPage=\"1\"/></sheetPr>", rgb);
+                }
+                else
+                {
+                    sb.Append("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>");
+                }
             }
             else
             {
@@ -662,6 +669,7 @@ namespace JavaHeapDumpTool
                 string color = (spec.SeriesColorsHex != null && s < spec.SeriesColorsHex.Count && !string.IsNullOrEmpty(spec.SeriesColorsHex[s]))
                     ? spec.SeriesColorsHex[s].TrimStart('#')
                     : defaultPalette[s % defaultPalette.Length];
+                if (!IsValidRgbHex(color)) color = defaultPalette[s % defaultPalette.Length];
                 string sName = (spec.SeriesNames != null && s < spec.SeriesNames.Count) ? spec.SeriesNames[s] : ("Series " + (s + 1));
 
                 sb.AppendFormat("<c:ser><c:idx val=\"{0}\"/><c:order val=\"{0}\"/>", s);
@@ -688,6 +696,19 @@ namespace JavaHeapDumpTool
             sb.Append("<c:legend><c:legendPos val=\"b\"/><c:overlay val=\"0\"/></c:legend>");
             sb.Append("<c:plotVisOnly val=\"1\"/></c:chart></c:chartSpace>");
             return sb.ToString();
+        }
+
+        private static bool IsValidRgbHex(string rgb)
+        {
+            if (string.IsNullOrEmpty(rgb)) return false;
+            if (rgb.Length != 6 && rgb.Length != 8) return false;
+            for (int k = 0; k < rgb.Length; k++)
+            {
+                char ch = rgb[k];
+                bool hex = (ch >= '0' && ch <= '9') || (ch >= 'a' && ch <= 'f') || (ch >= 'A' && ch <= 'F');
+                if (!hex) return false;
+            }
+            return true;
         }
 
         private static string EscapeXmlText(string s)

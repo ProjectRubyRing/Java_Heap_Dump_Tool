@@ -231,7 +231,7 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 7, ToMb(s.ThirdPartyBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 ws.SetCell(row, 8, ToMb(s.JdkBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 ws.SetCell(row, 9, s.TotalInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
-                ws.SetCell(row, 10, s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss"), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 10, s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
                 row++;
             }
             int trendDataEnd = row - 1;
@@ -870,12 +870,12 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 4, s.SourceType, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
                 ws.SetCell(row, 5, s.FileName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
                 ws.SetCell(row, 6, ToMb(s.FileSizeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 7, s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss"), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 7, s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
                 ws.SetCell(row, 8, s.TotalInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
                 ws.SetCell(row, 9, ToMb(s.TotalBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 ws.SetCell(row, 10, ToMb(s.WarAppBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 ws.SetCell(row, 11, s.ClassCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
-                ws.SetCell(row, 12, string.Format("{0} ({1:0.00}s)", s.AnalysisMode, s.ParseSeconds), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 12, string.Format(CultureInfo.InvariantCulture, "{0} ({1:0.00}s)", s.AnalysisMode, s.ParseSeconds), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
                 ws.SetCell(row, 13, s.Warnings.Count > 0 ? string.Join(" / ", s.Warnings.ToArray()) : "-", z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
                 row++;
             }

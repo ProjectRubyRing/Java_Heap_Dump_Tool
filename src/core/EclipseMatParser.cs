@@ -885,9 +885,18 @@ namespace JavaHeapDumpTool
             }
 
             // Append Compare Table items if not already merged
+            HashSet<string> mergedKeys = new HashSet<string>(StringComparer.Ordinal);
+            for (int i = 0; i < list.Count; i++)
+            {
+                EclipseMatComponentItem existingItem = list[i];
+                mergedKeys.Add(existingItem.Category + "\u001f" + existingItem.DetailNote + "\u001f" + existingItem.ComponentName);
+            }
             for (int i = 0; i < compareTableItems.Count; i++)
             {
                 EclipseMatComponentItem ci = compareTableItems[i];
+                string key = ci.Category + "\u001f" + ci.DetailNote + "\u001f" + ci.ComponentName;
+                if (mergedKeys.Contains(key)) continue;
+                mergedKeys.Add(key);
                 list.Add(ci);
             }
 

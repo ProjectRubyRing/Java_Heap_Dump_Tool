@@ -668,7 +668,8 @@ if ((Get-SafeCount $report.Findings) -gt 0) {
 }
 
 if ($effectiveOpenReport) {
-    Start-Process -FilePath $finalExcelPath
+    try { Start-Process -FilePath $finalExcelPath }
+    catch { Write-Warning ("レポートを開けませんでした: {0}" -f $_.Exception.Message) }
 }
 }
 catch {

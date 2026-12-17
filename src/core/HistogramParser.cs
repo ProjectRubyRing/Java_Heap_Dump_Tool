@@ -322,8 +322,16 @@ namespace JavaHeapDumpTool
                         HistogramEntry existing;
                         if (snap.Classes.TryGetValue(formatted, out existing))
                         {
-                            existing.Instances = checked(existing.Instances + inst);
-                            existing.Bytes = checked(existing.Bytes + bytes);
+                            try
+                            {
+                                existing.Instances = checked(existing.Instances + inst);
+                                existing.Bytes = checked(existing.Bytes + bytes);
+                            }
+                            catch (OverflowException)
+                            {
+                                skippedRows++;
+                                continue;
+                            }
                             if (string.IsNullOrEmpty(existing.ModuleName) && !string.IsNullOrEmpty(mod))
                             {
                                 existing.ModuleName = mod;

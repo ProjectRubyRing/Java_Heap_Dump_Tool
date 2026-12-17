@@ -1836,7 +1836,7 @@ namespace JavaHeapDumpTool
                     cm.SpOff1 = FindFieldOffset(cm, "referent", TYPE_OBJECT);
                     cm.SpOff2 = FindFieldOffset(cm, "value", TYPE_OBJECT);
                 }
-                else if (ci == idxDirectByteBuffer)
+                else if (ci == idxDirectByteBuffer || IsSubclassOf(cm, idxDirectByteBuffer, classById))
                 {
                     cm.SpecialKind = SPECIAL_DIRECT_BYTE_BUFFER;
                     cm.SpOff1 = FindFieldOffset(cm, "att", TYPE_OBJECT);
@@ -1848,13 +1848,13 @@ namespace JavaHeapDumpTool
                 {
                     cm.SpecialKind = SPECIAL_HTTP_SESSION;
                 }
-                else if (ci == idxHashMapNode)
+                else if (ci == idxHashMapNode || IsSubclassOf(cm, idxHashMapNode, classById))
                 {
                     cm.SpecialKind = SPECIAL_HASH_MAP_NODE;
                     cm.SpOff1 = FindFieldOffset(cm, "key", TYPE_OBJECT);
                     cm.SpOff2 = FindFieldOffset(cm, "value", TYPE_OBJECT);
                 }
-                else if (ci == idxChmNode)
+                else if (ci == idxChmNode || IsSubclassOf(cm, idxChmNode, classById))
                 {
                     cm.SpecialKind = SPECIAL_CHM_NODE;
                     cm.SpOff1 = FindFieldOffset(cm, "key", TYPE_OBJECT);
@@ -4040,6 +4040,7 @@ namespace JavaHeapDumpTool
 
             if (foundRoot < 0)
             {
+                bool visitedCapped = queue.Count > 0 && childOf.Count >= MaxVisited;
                 int ps = predOffsets[targetNode];
                 int pe = predOffsets[targetNode + 1];
                 if (ps < pe && predSources[ps] > 0)
@@ -4048,9 +4049,9 @@ namespace JavaHeapDumpTool
                     string pCls = classList[nodeClassIdx[p]].FormattedName;
                     string lbl = LookupEdgeLabelInferred(p, targetNode, outOffsets, outTargets, outFieldIdx, nodeObjIds, nodeClassIdx, classList);
                     immediateHolderOut = pCls + "." + lbl;
-                    return "(depth>" + maxDepth + ") ... -> " + pCls + "." + lbl + " -> " + classList[nodeClassIdx[targetNode]].FormattedName;
+                    return (visitedCapped ? "(visited-node limit " + MaxVisited + " reached) ... -> " : "(depth>" + maxDepth + ") ... -> ") + pCls + "." + lbl + " -> " + classList[nodeClassIdx[targetNode]].FormattedName;
                 }
-                return "(GC Root path not found within depth " + maxDepth + ")";
+                return visitedCapped ? "(GC Root path not found within visited-node limit " + MaxVisited + ")" : "(GC Root path not found within depth " + maxDepth + ")";
             }
 
             GcRootRecord rootRec = nodeToRoot[foundRoot];

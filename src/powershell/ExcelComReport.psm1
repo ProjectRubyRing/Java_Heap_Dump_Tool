@@ -717,10 +717,6 @@ function Export-HeapAnalysisExcelCom {
     if (-not [string]::IsNullOrEmpty($outDir) -and -not (Test-Path -LiteralPath $outDir)) {
         New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     }
-    if (Test-Path -LiteralPath $fullOutPath) {
-        Remove-Item -LiteralPath $fullOutPath -Force
-    }
-
     $excel = $null
     $wb = $null
     $sheetsToRelease = New-Object System.Collections.ArrayList
@@ -1022,6 +1018,7 @@ function Export-HeapAnalysisExcelCom {
                 }
             }
 
+            $hasTrendChart = ($Report.CanChartShallowTrend -and $trendEnd -ge $trendStart)
             if ($topEnd -ge $topStart) {
                 $chObj2 = $null; $chartObjs2 = $null; $ch2 = $null; $ct2 = $null; $lg2 = $null; $sc2 = $null
                 $b1 = $null; $b2 = $null
@@ -1763,6 +1760,9 @@ function Export-HeapAnalysisExcelCom {
         Write-Host '  -> Excel ファイルを保存しています...' -ForegroundColor Gray
         $ws01.Activate()
         try { $excel.Calculation = $script:XL_CALC_AUTOMATIC } catch {}
+        if (Test-Path -LiteralPath $fullOutPath) {
+            Remove-Item -LiteralPath $fullOutPath -Force
+        }
         $wb.SaveAs($fullOutPath, $script:XL_OPENXML_WORKBOOK)
         $wb.Close($false)
         $wbClosed = $true
