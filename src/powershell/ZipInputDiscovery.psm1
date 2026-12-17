@@ -713,6 +713,15 @@ function Find-ZipHeapDumpTargets {
     }
 }
 
+function Assert-ZipSingleCaptureGroup {
+    param([object[]]$SelectedTargets)
+    $folders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+    foreach ($item in $SelectedTargets) { [void]$folders.Add([string]$item.BaseDir) }
+    if ($folders.Count -gt 1) {
+        throw 'ZIP 内の複数フォルダをまたいで比較できません。採取元のフォルダを1つだけ選択してください。'
+    }
+}
+
 function Get-DefaultZipSelectedItems {
     <#
     .SYNOPSIS
@@ -1062,7 +1071,7 @@ function New-ZipTargetSelectionForm {
         if ($uCnt -gt 0) { $phaseParts.Add(('Unknown: {0}' -f $uCnt)) }
         $msg = '選択中: {0} 件 ({1} | HPROF: {2}, Histogram: {3} | 展開サイズ: {4})' -f $cnt, ($phaseParts -join ' / '), $hCnt, $tCnt, $sizeText
         if ((Get-ZipSafeCount $folderSet) -gt 1) {
-            $msg += '  ※ 複数フォルダが選択されています'
+            $msg += '  ※ 複数フォルダをまたいだ解析はできません。1フォルダを選択してください。'
             $st.SummaryLabel.ForeColor = [System.Drawing.Color]::DarkOrange
         }
         else {
@@ -1244,8 +1253,13 @@ function New-ZipTargetSelectionForm {
         param($sender, $e)
         if ($sender.DialogResult -eq [System.Windows.Forms.DialogResult]::OK) {
             $st = $sender.Tag
-            if ((Get-ZipSafeCount $st.ListView.CheckedItems) -eq 0) {
-                # 未選択のまま「解析開始」が押された場合は閉じず、DialogResult をリセットしてサマリー欄で知らせる
+            $blocked = (Get-ZipSafeCount $st.ListView.CheckedItems) -eq 0
+            if (-not $blocked) {
+                try { Assert-ZipSingleCaptureGroup -SelectedTargets @(Get-ZipSelectionFormSelectedItems -Form $sender) }
+                catch { $blocked = $true }
+            }
+            if ($blocked) {
+                # Keep the dialog open for an empty or cross-folder selection.
                 & $st.UpdateSummary $st
                 $sender.DialogResult = [System.Windows.Forms.DialogResult]::None
                 $e.Cancel = $true
@@ -1500,7 +1514,7 @@ function Expand-ZipSelectedTargets {
 Export-ModuleMember -Function `
     Resolve-ZipHeapDumpFileName, `
     Find-ZipHeapDumpTargets, `
-    Get-DefaultZipSelectedItems, `
+    Assert-ZipSingleCaptureGroup, Get-DefaultZipSelectedItems, `
     Show-ZipFileOpenDialog, `
     New-ZipTargetSelectionForm, `
     Get-ZipSelectionFormSelectedItems, `

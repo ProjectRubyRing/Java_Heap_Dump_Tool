@@ -59,24 +59,18 @@ fi
 MIN_FREE_MB="${MIN_FREE_MB:-4096}"
 TS="$(date -u +%Y%m%d_%H%M%S)"
 HOST_SHORT="$(uname -n | cut -c1-12)"
-BASE="${TS}_${PHASE}_${HOST_SHORT}"
-
 mkdir -p "${OUT_DIR}"
 
-# 中断・異常終了時に肥大な未完了ダンプをコンテナ内へ残留させない
-HPROF_RAW=""
-HPROF_GZ=""
-UPLOAD_COMPLETED=0
-cleanup() {
-    rc=$?
-    if [ -n "${HPROF_RAW}" ] && [ -f "${HPROF_RAW}" ]; then
-        rm -f "${HPROF_RAW}"
-    fi
-    if [ "${rc}" -ne 0 ] && [ -n "${S3_PREFIX}" ] && [ "${UPLOAD_COMPLETED}" -eq 0 ] && [ -n "${HPROF_GZ}" ] && [ -f "${HPROF_GZ}" ]; then
-        rm -f "${HPROF_GZ}"
-    fi
-}
-trap cleanup EXIT INT TERM HUP
+# Reserve a private workspace on the same filesystem. A concurrent capture or
+# retry in the same second must not overwrite (or clean up) an earlier result.
+WORK_DIR=$(mktemp -d "${OUT_DIR%/}/.heap-capture.XXXXXXXX")
+SUFFIX=${WORK_DIR##*.}
+BASE="${TS}_${PHASE}_${HOST_SHORT}_${SUFFIX}"
+cleanup() { rm -rf -- "${WORK_DIR}"; }
+trap cleanup 0
+trap 'exit 129' HUP
+trap 'exit 130' INT
+trap 'exit 143' TERM
 
 # JBoss EAP 8.1.9 の JVM PID を厳密に一意特定
 find_jboss_pid() {
@@ -161,11 +155,18 @@ fi
 if [ "${MODE}" = "histogram" ] || [ "${MODE}" = "both" ]; then
     HISTO_FILE="${OUT_DIR}/${BASE}_histogram.txt"
     echo "[INFO] GC.class_histogram 取得中 -> ${HISTO_FILE}"
-    if ! jcmd "${PID}" GC.class_histogram > "${HISTO_FILE}"; then
-        echo "[ERROR] GC.class_histogram の取得に失敗しました。不完全なファイルを削除します。" >&2
-        rm -f "${HISTO_FILE}"
+    HISTO_TMP="${WORK_DIR}/capture_histogram.txt"
+    if ! jcmd "${PID}" GC.class_histogram > "${HISTO_TMP}" ||
+       ! LC_ALL=C awk '
+           /^[[:space:]]*num[[:space:]]+#instances[[:space:]]+#bytes/ { headers++ }
+           /^[[:space:]]*[0-9]+:[[:space:]]+[0-9]+[[:space:]]+[0-9]+/ { rows++ }
+           /^[[:space:]]*Total[[:space:]]+[0-9]+[[:space:]]+[0-9]+[[:space:]]*$/ { totals++ }
+           END { exit !(headers == 1 && rows > 0 && totals == 1) }
+       ' "${HISTO_TMP}"; then
+        echo "[ERROR] GC.class_histogram の出力を確認できません。不完全なファイルは公開しません。" >&2
         exit 1
     fi
+    mv -- "${HISTO_TMP}" "${HISTO_FILE}"
     echo "[INFO] ヒストグラム完了: $(wc -l < "${HISTO_FILE}") 行 ($(du -h "${HISTO_FILE}" | awk '{print $1}'))"
     if [ -n "${S3_PREFIX}" ]; then
         aws s3 cp "${HISTO_FILE}" "${S3_PREFIX%/}/${BASE}_histogram.txt" --only-show-errors
@@ -179,17 +180,21 @@ if [ "${MODE}" = "hprof" ] || [ "${MODE}" = "both" ]; then
         check_heap_dump_space || exit $?
     fi
 
-    HPROF_RAW="${OUT_DIR}/${BASE}.hprof"
-    HPROF_GZ="${HPROF_RAW}.gz"
+    HPROF_RAW="${WORK_DIR}/capture.hprof"
+    HPROF_GZ="${OUT_DIR}/${BASE}.hprof.gz"
     echo "[INFO] GC.heap_dump 取得中 -> ${HPROF_RAW} (一時的に STW が発生します)"
     jcmd "${PID}" GC.heap_dump "${HPROF_RAW}"
+    if [ ! -s "${HPROF_RAW}" ]; then
+        echo "[ERROR] GC.heap_dump が有効な出力ファイルを作成しませんでした。" >&2
+        exit 1
+    fi
     echo "[INFO] gzip -1 圧縮中..."
-    gzip -1 -f "${HPROF_RAW}"
+    gzip -1 "${HPROF_RAW}"
+    mv -- "${HPROF_RAW}.gz" "${HPROF_GZ}"
     echo "[INFO] HPROF 完了: $(du -h "${HPROF_GZ}" | awk '{print $1}')"
 
     if [ -n "${S3_PREFIX}" ]; then
         aws s3 cp "${HPROF_GZ}" "${S3_PREFIX%/}/${BASE}.hprof.gz" --only-show-errors
-        UPLOAD_COMPLETED=1
         echo "[INFO] S3 アップロード完了: ${S3_PREFIX%/}/${BASE}.hprof.gz"
         rm -f "${HPROF_GZ}"
         echo "[INFO] コンテナ内一時ファイルを削除しました。"

@@ -21,14 +21,14 @@ function Check($ok, [string]$title) {
 function New-Entry([string]$name, [string]$phase, [DateTime]$stamp, [string]$group = '') {
     [ordered]@{ path = $name; phase = $phase; timestampUtc = $stamp.ToString('o'); captureGroup = $group }
 }
-function Invoke-Case([string]$name, [object[]]$entries, [bool]$shouldFail = $false) {
+function Invoke-Case([string]$name, [object[]]$entries, [bool]$shouldFail = $false, [string]$errorPattern = '*採取時刻が逆順*') {
     $manifest = Join-Path $root ($name + '.json')
     $out = Join-Path $root ($name + '.xlsx')
     @{ snapshots = $entries } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifest -Encoding UTF8
     try {
         & $cli -ManifestPath $manifest -NoDialog -OutputPath $out -ExcelEngine OpenXml -ExportJsonSummary -NoCharts | Out-Host
     } catch {
-        if (-not $shouldFail -or $_.Exception.Message -notlike '*採取時刻が逆順*') { throw }
+        if (-not $shouldFail -or $_.Exception.Message -notlike $errorPattern) { throw }
         Check (-not (Test-Path -LiteralPath $out)) "$name rejected without report"
         return
     }
@@ -70,6 +70,7 @@ try {
     if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($ts) }
     [Array]::Copy($ts, 0, $raw, $pos, 8)
     [IO.File]::WriteAllBytes($dumpPath, $raw)
+    Invoke-Case 'contradictory-hprof-metadata' @((New-Entry 'before.txt' Before $before 'same-jvm'),(New-Entry 'after.hprof' After $before 'other-jvm')) $true '*HPROF*採取時刻に矛盾*'
     $r = Invoke-Case 'verified-after-hprof' @((New-Entry 'before.txt' Before $before 'same-jvm'),(New-Entry 'same.txt' After $after 'same-jvm'),(New-Entry 'after.hprof' After $after 'same-jvm'))
     Check ($r.retentionEvidenceSnapshot.fileName -eq 'after.hprof') 'same captureGroup and close acquisition time permit supplemental evidence'
     $r = Invoke-Case 'different-group-hprof' @((New-Entry 'before.txt' Before $before 'same-jvm'),(New-Entry 'same.txt' After $after 'same-jvm'),(New-Entry 'after.hprof' After $after 'another-jvm'))
