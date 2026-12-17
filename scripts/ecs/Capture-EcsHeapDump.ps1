@@ -336,6 +336,7 @@ minimum_bytes=$(( minimum * 1048576 ))
 if [ "$minimum_bytes" -gt "$required_bytes" ]; then required_bytes=$minimum_bytes; fi
 printf 'Free space on %s: %s bytes (estimated requirement: %s bytes)\n' "$dump_dir" "$free_bytes" "$required_bytes"
 if [ "$free_bytes" -lt "$required_bytes" ]; then printf '%s\n' 'ERR: Insufficient free space' >&2; exit 3; fi
+if ! command -v gzip >/dev/null 2>&1; then printf '%s\n' 'ERR: gzip not found' >&2; exit 3; fi
 printf 'Capturing heap dump from PID=%s to %s ...\n' "$PID" "$raw"
 jcmd "$PID" GC.heap_dump "$raw"
 gzip -1 -f "$raw"

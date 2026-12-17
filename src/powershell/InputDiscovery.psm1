@@ -151,7 +151,13 @@ function ConvertTo-ManifestUtcTimestamp {
     }
     elseif ($null -ne $tsRaw -and -not [string]::IsNullOrEmpty([string]$tsRaw)) {
         # AssumeUniversal: オフセットなしの文字列を UTC とみなす (Kind=Utc になる)。AdjustToUniversal: オフセット付きは UTC に換算する
-        $tsObj = [DateTime]::Parse([string]$tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
+        try {
+            $tsObj = [DateTime]::Parse([string]$tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
+        }
+        catch {
+            # 不正な timestampUtc で解析全体を落とさず、未指定 ($null) として扱う
+            $tsObj = $null
+        }
     }
     return $tsObj
 }

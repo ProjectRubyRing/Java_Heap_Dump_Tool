@@ -161,7 +161,11 @@ fi
 if [ "${MODE}" = "histogram" ] || [ "${MODE}" = "both" ]; then
     HISTO_FILE="${OUT_DIR}/${BASE}_histogram.txt"
     echo "[INFO] GC.class_histogram 取得中 -> ${HISTO_FILE}"
-    jcmd "${PID}" GC.class_histogram > "${HISTO_FILE}"
+    if ! jcmd "${PID}" GC.class_histogram > "${HISTO_FILE}"; then
+        echo "[ERROR] GC.class_histogram の取得に失敗しました。不完全なファイルを削除します。" >&2
+        rm -f "${HISTO_FILE}"
+        exit 1
+    fi
     echo "[INFO] ヒストグラム完了: $(wc -l < "${HISTO_FILE}") 行 ($(du -h "${HISTO_FILE}" | awk '{print $1}'))"
     if [ -n "${S3_PREFIX}" ]; then
         aws s3 cp "${HISTO_FILE}" "${S3_PREFIX%/}/${BASE}_histogram.txt" --only-show-errors

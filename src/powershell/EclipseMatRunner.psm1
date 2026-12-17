@@ -344,34 +344,36 @@ function Invoke-EclipseMatAnalysis {
     $result = New-Object JavaHeapDumpTool.EclipseMatComparisonResult
     $result.MatInstallPath = $EclipseMatPath
 
-    # 1. Eclipse MAT 配置チェック (存在しない場合は警告して通常分析へフォールバック)
-    $resolved = Resolve-EclipseMatInstallation -Path $EclipseMatPath
-    if (-not $resolved.IsAvailable) {
-        $result.Status = 'FallbackUnavailable'
-        $result.HasData = $false
-        $result.WarningMessage = $resolved.WarningMessage
-        Write-Warning $resolved.WarningMessage
-        return $result
-    }
-
-    $result.LauncherUsed = $resolved.LauncherType
-
-    # Reuse validated analysis endpoints where they are both HPROFs.
-    $selected = Select-EclipseMatSnapshots -Report $Report
-    $beforeSnap = $selected.Before
-    $afterSnap = $selected.After
-    if ($null -eq $beforeSnap -and $null -eq $afterSnap) {
-        $msg = $selected.Warning
-        if (-not $msg) { $msg = '入力に Eclipse MAT で解析できる HPROF がありません。通常の分析のみを行います。' }
-        $result.Status = 'FallbackUnavailable'
-        $result.WarningMessage = $msg
-        Write-Warning $msg
-        return $result
-    }
-
-    $sw = [System.Diagnostics.Stopwatch]::StartNew()
-    $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ('JavaHeapDumpTool_MAT_' + [Guid]::NewGuid().ToString('N').Substring(0, 10))
+    $sw = $null
+    $workDir = $null
     try {
+        # 1. Eclipse MAT 配置チェック (存在しない場合は警告して通常分析へフォールバック)
+        $resolved = Resolve-EclipseMatInstallation -Path $EclipseMatPath
+        if (-not $resolved.IsAvailable) {
+            $result.Status = 'FallbackUnavailable'
+            $result.HasData = $false
+            $result.WarningMessage = $resolved.WarningMessage
+            Write-Warning $resolved.WarningMessage
+            return $result
+        }
+
+        $result.LauncherUsed = $resolved.LauncherType
+
+        # Reuse validated analysis endpoints where they are both HPROFs.
+        $selected = Select-EclipseMatSnapshots -Report $Report
+        $beforeSnap = $selected.Before
+        $afterSnap = $selected.After
+        if ($null -eq $beforeSnap -and $null -eq $afterSnap) {
+            $msg = $selected.Warning
+            if (-not $msg) { $msg = '入力に Eclipse MAT で解析できる HPROF がありません。通常の分析のみを行います。' }
+            $result.Status = 'FallbackUnavailable'
+            $result.WarningMessage = $msg
+            Write-Warning $msg
+            return $result
+        }
+
+        $sw = [System.Diagnostics.Stopwatch]::StartNew()
+        $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ('JavaHeapDumpTool_MAT_' + [Guid]::NewGuid().ToString('N').Substring(0, 10))
         New-Item -ItemType Directory -Path $workDir -ErrorAction Stop | Out-Null
         $beforeOk = $false
         $afterOk = $false
@@ -454,17 +456,17 @@ function Invoke-EclipseMatAnalysis {
         return $parsed
     }
     catch {
-        $sw.Stop()
+        if ($null -ne $sw) { $sw.Stop() }
         $errMsg = ("Eclipse MAT の実行中にエラーが発生したため、通常の分析のみへフォールバックしました: {0}" -f $_.Exception.Message)
         Write-Warning $errMsg
         $result.Status = 'FallbackError'
         $result.HasData = $false
-        $result.ExecutionSeconds = $sw.Elapsed.TotalSeconds
+        if ($null -ne $sw) { $result.ExecutionSeconds = $sw.Elapsed.TotalSeconds }
         $result.WarningMessage = $errMsg
         return $result
     }
     finally {
-        if (Test-Path -LiteralPath $workDir) {
+        if (-not [string]::IsNullOrEmpty($workDir) -and (Test-Path -LiteralPath $workDir)) {
             try { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
         }
     }

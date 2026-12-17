@@ -51,6 +51,7 @@ cat > "${WORK_DIR}/harness/VerifyHarness.csproj" <<EOF
     <Compile Include="${REPO_ROOT}/src/core/HistogramParser.cs" />
     <Compile Include="${REPO_ROOT}/src/core/OpenXmlWorkbookWriter.cs" />
     <Compile Include="${REPO_ROOT}/src/core/OpenXmlReportBuilder.cs" />
+    <Compile Include="${REPO_ROOT}/src/core/EclipseMatParser.cs" />
   </ItemGroup>
 </Project>
 EOF
