@@ -292,6 +292,10 @@ try {
     }
 
     if (-not [string]::IsNullOrEmpty($effectiveZipPath)) {
+        if ($effectiveInputDir -or $effectiveManifestPath -or (Get-SafeCount $effectiveBeforeFiles) -gt 0 -or
+            (Get-SafeCount $effectiveDuringFiles) -gt 0 -or (Get-SafeCount $effectiveAfterFiles) -gt 0) {
+            throw 'ZIP 入力と外部のスナップショットは同じレポートに混在できません。別々に解析してください。'
+        }
         Write-Host ("ZIP アーカイブを走査しています: {0}" -f $effectiveZipPath) -ForegroundColor Cyan
         $zipDiscovery = Find-ZipHeapDumpTargets -ZipPath $effectiveZipPath
         if ((Get-SafeCount $zipDiscovery.AllItems) -eq 0) {
@@ -315,6 +319,7 @@ try {
             }
         }
 
+        Assert-ZipSingleCaptureGroup -SelectedTargets $selectedZipItems
         $didStartWork = $true
         Write-Host ("選択された {0} 件を ZIP から一時展開しています..." -f (Get-SafeCount $selectedZipItems)) -ForegroundColor Cyan
         $zipExtract = Expand-ZipSelectedTargets -ZipPath $zipDiscovery.ZipPath -SelectedTargets @($selectedZipItems)
@@ -378,10 +383,38 @@ if ($requestedCount -ge 2 -and $inputCount -lt 2) {
     throw ("指定された {0} 件のうち解析できる入力が {1} 件のみのため、Before/After 比較ができません。空ファイル・未対応形式・ヒストグラムヘッダ未検出のファイルがないか、上記の警告を確認してください。" -f $requestedCount, $inputCount)
 }
 
+# Never substitute an inferred endpoint when an explicitly requested file was skipped.
+$resolvedFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
+foreach ($it in $inputs) { [void]$resolvedFiles.Add($it.FilePath) }
+$explicitFiles = @(Get-SnapshotRequestedPaths -BeforeFiles $effectiveBeforeFiles -DuringFiles $effectiveDuringFiles -AfterFiles $effectiveAfterFiles -ManifestPath $effectiveManifestPath)
+foreach ($path in $explicitFiles) {
+    if (-not $resolvedFiles.Contains($path)) {
+        throw "明示指定した入力ファイルを解析できません: $path。比較対象を置き換えずに中止します。"
+    }
+}
+
 Write-Host ("検出された入力スナップショット: {0} 件" -f $inputCount) -ForegroundColor Green
 for ($i = 0; $i -lt $inputCount; $i++) {
     $it = $inputs[$i]
     Write-Host ("  [{0}] ({1,-6}) [{2,-9}] {3}" -f ($i + 1), $it.Phase, $it.SourceType, $it.FileName)
+}
+
+# Resolve destinations before opening a workbook or starting MAT. A report must not replace an input.
+if ([string]::IsNullOrEmpty($effectiveOutputPath)) {
+    $effectiveOutputPath = Join-Path (Join-Path $scriptRoot 'output') ("HeapLeakReport_{0}.xlsx" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
+}
+$effectiveOutputPath = [IO.Path]::GetFullPath($effectiveOutputPath)
+if (-not [string]::Equals([IO.Path]::GetExtension($effectiveOutputPath), '.xlsx', [StringComparison]::OrdinalIgnoreCase)) {
+    throw "出力先には .xlsx ファイルを指定してください: $effectiveOutputPath"
+}
+$jsonOut = if ($effectiveExportJsonSummary) { [IO.Path]::ChangeExtension($effectiveOutputPath, '.summary.json') } else { '' }
+foreach ($protected in @($inputs.FilePath) + @($resolvedConfigPath, $effectiveManifestPath, $effectiveZipPath)) {
+    if ([string]::IsNullOrWhiteSpace([string]$protected)) { continue }
+    $fullProtected = [IO.Path]::GetFullPath([string]$protected)
+    if ([string]::Equals($fullProtected, $effectiveOutputPath, [StringComparison]::OrdinalIgnoreCase) -or
+        [string]::Equals($fullProtected, $jsonOut, [StringComparison]::OrdinalIgnoreCase)) {
+        throw "出力先と入力ファイルが同一です。別のレポート名を指定してください: $fullProtected"
+    }
 }
 
 # コア C# 5.0 エンジンロード
@@ -447,9 +480,7 @@ for ($i = 0; $i -lt $inputCount; $i++) {
         $snap.HasReliableTimestamp = $snap.TimestampUtc -gt [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
         if ($snap.HasReliableTimestamp -and $it.HasManifestTimestamp -and
             [Math]::Abs(($snap.TimestampUtc - $it.TimestampUtc).TotalMinutes) -gt 5) {
-            $snap.CaptureGroup = ''
-            $snap.Warnings.Add('HPROF ヘッダー時刻とマニフェスト時刻が一致しないため、別ファイルの根拠との統合を行いません。')
-            Write-Warning ("HPROF ヘッダーとマニフェストの採取時刻に矛盾があります: {0}" -f $it.FileName)
+            throw ("HPROF ヘッダーとマニフェストの採取時刻に矛盾があります: {0}。取得元と timestampUtc を確認してください。" -f $it.FileName)
         }
         $snap.SequenceOrder = $i + 1
         $snapshotList.Add($snap)
@@ -530,13 +561,6 @@ if (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
     }
 }
 
-# 出力パス決定
-if ([string]::IsNullOrEmpty($effectiveOutputPath)) {
-    $outDir = Join-Path $scriptRoot 'output'
-    if (-not (Test-Path -LiteralPath $outDir)) { New-Item -ItemType Directory -Path $outDir -Force | Out-Null }
-    $effectiveOutputPath = Join-Path $outDir ("HeapLeakReport_{0}.xlsx" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
-}
-
 $effectiveEngine = $effectiveExcelEngine
 if ([string]::IsNullOrEmpty($effectiveEngine)) {
     $vEng = Get-OptionalProp -Object $cfgReport -Name 'excelEngine'
@@ -578,7 +602,6 @@ else {
 
 # オプション: JSON サマリー出力
 if ($effectiveExportJsonSummary) {
-    $jsonOut = [System.IO.Path]::ChangeExtension($finalExcelPath, '.summary.json')
     $summaryObj = [PSCustomObject]@{
         generatedAt        = $report.GeneratedAtLocal.ToString('o')
         environment        = $report.EnvironmentName
@@ -614,7 +637,17 @@ if ($effectiveExportJsonSummary) {
             }
         } else { $null })
     }
-    $summaryObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonOut -Encoding UTF8
+    $jsonStage = $jsonOut + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
+    try {
+        $summaryObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonStage -Encoding UTF8 -ErrorAction Stop
+        if ([IO.File]::Exists($jsonOut)) { [IO.File]::Replace($jsonStage, $jsonOut, [NullString]::Value) }
+        else { [IO.File]::Move($jsonStage, $jsonOut) }
+    }
+    finally {
+        if ([IO.File]::Exists($jsonStage)) {
+            try { [IO.File]::Delete($jsonStage) } catch { Write-Warning "一時ファイルを削除できません: $jsonStage" }
+        }
+    }
     Write-Host ("JSON サマリー出力: {0}" -f $jsonOut) -ForegroundColor Gray
 }
 

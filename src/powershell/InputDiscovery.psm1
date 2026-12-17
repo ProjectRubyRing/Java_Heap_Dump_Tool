@@ -155,8 +155,7 @@ function ConvertTo-ManifestUtcTimestamp {
             $tsObj = [DateTime]::Parse([string]$tsRaw, [System.Globalization.CultureInfo]::InvariantCulture, ([System.Globalization.DateTimeStyles]::AdjustToUniversal -bor [System.Globalization.DateTimeStyles]::AssumeUniversal))
         }
         catch {
-            # 不正な timestampUtc で解析全体を落とさず、未指定 ($null) として扱う
-            $tsObj = $null
+            throw "マニフェストの timestampUtc が不正です: '$tsRaw'。採取時刻を修正するか、時刻が不明なら項目を省略してください。"
         }
     }
     return $tsObj

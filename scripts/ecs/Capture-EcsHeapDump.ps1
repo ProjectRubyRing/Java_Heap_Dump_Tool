@@ -196,7 +196,7 @@ $taskShort = if ($taskName.Length -gt 8) { $taskName.Substring(0, 8) } else { $t
 $ts = Get-Date -Format 'yyyyMMdd_HHmmss'
 $phaseLower = $Phase.ToLowerInvariant()
 $suffix = if (-not [string]::IsNullOrEmpty($Label)) { "_$Label" } else { '' }
-$baseName = "{0}_{1}_{2}{3}" -f $ts, $phaseLower, $taskShort, $suffix
+$baseName = "{0}_{1}_{2}{3}_{4}" -f $ts, $phaseLower, $taskShort, $suffix, [Guid]::NewGuid().ToString('N').Substring(0, 12)
 
 $absLocalDir = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($LocalOutputDir)
 

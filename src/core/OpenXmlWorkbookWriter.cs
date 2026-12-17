@@ -286,8 +286,10 @@ namespace JavaHeapDumpTool
                     }
                 }
             }
-                if (File.Exists(outputPath)) File.Delete(outputPath);
-                File.Move(tmpPath, outputPath);
+                if (File.Exists(outputPath))
+                    File.Replace(tmpPath, outputPath, null);
+                else
+                    File.Move(tmpPath, outputPath);
                 moved = true;
             }
             finally
@@ -670,6 +672,7 @@ namespace JavaHeapDumpTool
                     ? spec.SeriesColorsHex[s].TrimStart('#')
                     : defaultPalette[s % defaultPalette.Length];
                 if (!IsValidRgbHex(color)) color = defaultPalette[s % defaultPalette.Length];
+                else if (color.Length == 8) color = color.Substring(2); // DrawingML srgbClr is RRGGBB, not ARGB.
                 string sName = (spec.SeriesNames != null && s < spec.SeriesNames.Count) ? spec.SeriesNames[s] : ("Series " + (s + 1));
 
                 sb.AppendFormat("<c:ser><c:idx val=\"{0}\"/><c:order val=\"{0}\"/>", s);

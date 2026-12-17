@@ -30,7 +30,8 @@ jobs:
             '.\tests\Chronology.Tests.ps1',
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1',
-            '.\tests\EclipseMat.Tests.ps1'
+            '.\tests\EclipseMat.Tests.ps1',
+            '.\tests\ReportBoundaries.Tests.ps1'
           )) {
             Write-Host "Running $test"
             & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test
@@ -70,7 +71,8 @@ jobs:
             '.\tests\Chronology.Tests.ps1',
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1',
-            '.\tests\EclipseMat.Tests.ps1'
+            '.\tests\EclipseMat.Tests.ps1',
+            '.\tests\ReportBoundaries.Tests.ps1'
           )) {
             Write-Host "Running $test"
             & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test
@@ -90,3 +92,4 @@ jobs:
           pwsh -NoProfile -File tests/CaptureCommand.Tests.ps1
           pwsh -NoProfile -File tests/EclipseMat.Tests.ps1
           pwsh -NoProfile -File tests/ZipInputDiscovery.Tests.ps1
+          pwsh -NoProfile -File tests/ReportBoundaries.Tests.ps1

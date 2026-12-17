@@ -52,7 +52,7 @@ try {
     if (-not $remote.StartsWith('/')) { $remote = "/tmp/remote file's 日本語" }
     & $entry @common -Action Both -RunGcBeforeDump -KeepContainerFile -IncludeUnreachableInHistogram -LocalOutputDir $local -ContainerDumpDir $remote -S3Bucket 'test-bucket' -S3Prefix "result's 日本語"
     Assert-True ($mock.Calls.Count -eq 4) 'three execute-command calls and one S3 download'
-    Assert-True (@(Get-ChildItem -LiteralPath $local -Filter '*01234567_histogram.txt').Count -eq 1) 'full task ARN yields a safe local basename'
+    Assert-True (@(Get-ChildItem -LiteralPath $local -Filter '*01234567_*_histogram.txt').Count -eq 1) 'full task ARN yields a safe local basename'
     $commands = @(0..2 | ForEach-Object {
         $argv = $mock.Calls[$_]
         [string]$argv[[Array]::IndexOf($argv, '--command') + 1]

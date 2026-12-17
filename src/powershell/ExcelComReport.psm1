@@ -717,6 +717,7 @@ function Export-HeapAnalysisExcelCom {
     if (-not [string]::IsNullOrEmpty($outDir) -and -not (Test-Path -LiteralPath $outDir)) {
         New-Item -ItemType Directory -Path $outDir -Force | Out-Null
     }
+    $stagedPath = Join-Path $outDir ('.heap-report-' + [Guid]::NewGuid().ToString('N') + '.xlsx')
     $excel = $null
     $wb = $null
     $sheetsToRelease = New-Object System.Collections.ArrayList
@@ -1760,13 +1761,15 @@ function Export-HeapAnalysisExcelCom {
         Write-Host '  -> Excel ファイルを保存しています...' -ForegroundColor Gray
         $ws01.Activate()
         try { $excel.Calculation = $script:XL_CALC_AUTOMATIC } catch {}
-        if (Test-Path -LiteralPath $fullOutPath) {
-            Remove-Item -LiteralPath $fullOutPath -Force
-        }
-        $wb.SaveAs($fullOutPath, $script:XL_OPENXML_WORKBOOK)
+        $wb.SaveAs($stagedPath, $script:XL_OPENXML_WORKBOOK)
         $wb.Close($false)
         $wbClosed = $true
-        $excel.Quit()
+        if ([IO.File]::Exists($fullOutPath)) {
+            [IO.File]::Replace($stagedPath, $fullOutPath, [NullString]::Value)
+        }
+        else {
+            [IO.File]::Move($stagedPath, $fullOutPath)
+        }
 
         return $fullOutPath
     }
@@ -1787,6 +1790,9 @@ function Export-HeapAnalysisExcelCom {
         [System.GC]::WaitForPendingFinalizers()
         [System.GC]::Collect()
         [System.GC]::WaitForPendingFinalizers()
+        if ([IO.File]::Exists($stagedPath)) {
+            try { [IO.File]::Delete($stagedPath) } catch { Write-Warning "一時ファイルを削除できません: $stagedPath" }
+        }
     }
 }
 
