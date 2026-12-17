@@ -40,6 +40,7 @@ $script:XL_LEGEND_BOTTOM         = -4107
 $script:XL_CELL_VALUE            = 1
 $script:XL_EQUAL                 = 3
 $script:XL_MB                    = 1048576.0
+$script:BF_SET_PROP              = [System.Reflection.BindingFlags]::SetProperty -bor [System.Reflection.BindingFlags]::Public -bor [System.Reflection.BindingFlags]::Instance
 
 function ConvertTo-ExcelBgrColor {
     param([Parameter(Mandatory = $true)][string]$Hex)
@@ -200,7 +201,7 @@ function Set-ExcelCellValueSafe {
         $invokeArgs[0] = $v
         [void]$target.GetType().InvokeMember(
             'Value2',
-            [System.Reflection.BindingFlags]::SetProperty,
+            $script:BF_SET_PROP,
             $null,
             $target,
             $invokeArgs
@@ -290,7 +291,7 @@ function Set-ExcelRangeMatrixSafe {
         $invokeArgs[0] = $clean
         [void]$target.GetType().InvokeMember(
             'Value2',
-            [System.Reflection.BindingFlags]::SetProperty,
+            $script:BF_SET_PROP,
             $null,
             $target,
             $invokeArgs
@@ -298,7 +299,14 @@ function Set-ExcelRangeMatrixSafe {
         return
     }
     catch {
-        # 環境依存 (Office PIA 構成等) で配列一括設定が失敗した場合は型安全なセル単位書き込みへフォールバック
+        # 第2手段: object[,] 専用 CallSite で一括代入 (文字列代入と CallSite を分離しているため誤キャストしない)
+        try {
+            $Range.Value2 = [object[,]]$clean
+            return
+        }
+        catch {
+            # 環境依存で配列一括設定がいずれも失敗した場合のみセル単位書き込みへフォールバック
+        }
     }
 
     $cells = $null
@@ -730,6 +738,7 @@ function Export-HeapAnalysisExcelCom {
         $excel.DisplayAlerts = $false
         $excel.ScreenUpdating = $false
         $excel.EnableEvents = $false
+        try { $excel.PrintCommunication = $false } catch {}
 
         # ロケール不一致 (0x80028018) 対策
         try {
@@ -774,6 +783,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 01: エグゼクティブサマリー
         # =====================================================================
+        Write-Host '  -> [Excel 1/9] 01_エグゼクティブサマリー 作成中...' -ForegroundColor Gray
         $warListStr = if ((Get-ComSafeCount $Report.DetectedWars) -gt 0) { [string]::Join(', ', @($Report.DetectedWars)) } else { '(自動検出なし / パッケージ指定判定)' }
         Set-ExcelBanner -Sheet $ws01 `
             -Title 'Java ヒープダンプ / メモリリーク分析レポート (エグゼクティブサマリー)' `
@@ -1059,6 +1069,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 02: リーク容疑ランキング
         # =====================================================================
+        Write-Host '  -> [Excel 2/9] 02_リーク容疑ランキング 作成中...' -ForegroundColor Gray
         Set-ExcelBanner -Sheet $ws02 `
             -Title 'リーク容疑クラス ランキング (時系列推移 × HPROF Retained Size × GC Root経路)' `
             -Subtitle 'WAR/APPクラスと増加・滞留の大きいクラスをリークスコア(0-100)順にランク付けし、保持元(Holder)とGC Root経路を特定します。' `
@@ -1101,6 +1112,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 03: ヒストグラム時系列推移
         # =====================================================================
+        Write-Host '  -> [Excel 3/9] 03_ヒストグラム時系列推移 作成中...' -ForegroundColor Gray
         $tsTotalCols = 6 + ($sCount * 2) + 5
         $sub03 = if ($Report.HasDuringPhase) { '全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。' } else { '全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。During (試験中) スナップショットがないため、During 関連の差分・残存率・単調増加率は N/A です。' }
         Set-ExcelBanner -Sheet $ws03 `
@@ -1150,6 +1162,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 04: HPROF_Dominator分析
         # =====================================================================
+        Write-Host '  -> [Excel 4/9] 04_HPROF_Dominator分析 作成中...' -ForegroundColor Gray
         $hp = $Report.PrimaryHprof
         $sub04 = if ($null -ne $hp) {
             "対象HPROF: {0} ({1}) | Reachable: {2:0.00} MB | Unreachable(GC待ち): {3:0.00} MB" -f $hp.FileName, $hp.AnalysisModeUsed, (ConvertTo-MbValue $hp.ReachableShallowBytes), (ConvertTo-MbValue $hp.UnreachableShallowBytes)
@@ -1202,6 +1215,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 05: WAR_ClassLoader分析
         # =====================================================================
+        Write-Host '  -> [Excel 5/9] 05_WAR_ClassLoader分析 作成中...' -ForegroundColor Gray
         Set-ExcelBanner -Sheet $ws05 `
             -Title 'JBoss EAP 8.1.9 WAR / ModuleClassLoader・レイヤー・パッケージ別 ヒープ内訳' `
             -Subtitle 'org.jboss.modules.ModuleClassLoader (deployment.<app>.war) を自動検出し、WAR別メモリ占有とClassLoaderリークを診断します。' `
@@ -1307,6 +1321,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 06: Static保持_コレクション分析
         # =====================================================================
+        Write-Host '  -> [Excel 6/9] 06_Static保持_コレクション分析 作成中...' -ForegroundColor Gray
         Set-ExcelBanner -Sheet $ws06 `
             -Title 'Staticフィールド保持 & 肥大化コレクション (Map / List / Set) 分析' `
             -Subtitle 'WARアプリのStatic変数・シングルトンキャッシュおよび要素数の肥大化したコレクションと保持元GC Rootを一覧表示します。' `
@@ -1391,6 +1406,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 07: JBoss_WAR特化診断
         # =====================================================================
+        Write-Host '  -> [Excel 7/9] 07_JBoss_WAR特化診断 作成中...' -ForegroundColor Gray
         Set-ExcelBanner -Sheet $ws07 `
             -Title 'JBoss EAP 8.1.9 / OpenJDK 21 / ECS 特化リーク診断 (ThreadLocal・Session・CDI・Hibernate・JDBC・Off-Heap)' `
             -Subtitle 'Undertowワーカースレッド上のThreadLocal解放漏れ、HTTPセッション肥大化、CDI/JPA/JDBCリソース、ECS OOMKill要因となるDirectBufferを診断します。' `
@@ -1469,6 +1485,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 08: スナップショット比較一覧
         # =====================================================================
+        Write-Host '  -> [Excel 8/9] 08_スナップショット比較一覧 作成中...' -ForegroundColor Gray
         Set-ExcelBanner -Sheet $ws08 `
             -Title '入力スナップショット監査ログ (性能試験エビデンス一覧)' `
             -Subtitle '本レポートのインプットとなったHPROF / GC.class_histogramファイルのメタデータと解析所要時間一覧です。' `
@@ -1524,6 +1541,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         # Sheet 09: 分析ガイド・凡例
         # =====================================================================
+        Write-Host '  -> [Excel 9/9] 09_分析ガイド・凡例 作成中...' -ForegroundColor Gray
         Set-ExcelBanner -Sheet $ws09 `
             -Title '分析指標・判定基準・JBoss EAP 8.1.9 / ECS メモリリーク調査プレイブック' `
             -Subtitle '本Excelレポートの各指標の読み方と、原因プログラム特定〜修正までの標準手順をまとめています。' `
@@ -1557,6 +1575,7 @@ function Export-HeapAnalysisExcelCom {
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws09 -TabColorHex '#78909C'
 
         # 先頭シートをアクティブ化して保存
+        Write-Host '  -> Excel ファイルを保存しています...' -ForegroundColor Gray
         $ws01.Activate()
         try { $excel.Calculation = $script:XL_CALC_AUTOMATIC } catch {}
         $wb.SaveAs($fullOutPath, $script:XL_OPENXML_WORKBOOK)
