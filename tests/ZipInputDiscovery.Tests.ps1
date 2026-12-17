@@ -559,6 +559,17 @@ Test-Case '異常系: 空 HPROF の解析失敗で非 0 終了かつ一時展開
     $resBad.ExitCode -ne 0 -and $resBad.Output -match '解析に失敗' -and $afterTempCount -eq $beforeTempCount
 }
 
+Write-Section '=== 9. ペア比較 (フォルダをまたぐ 2 件選択) の検証 ==='
+$pairA1 = [PSCustomObject]@{ BaseDir = 'task_01/perf' }
+$pairA2 = [PSCustomObject]@{ BaseDir = 'task_01/perf' }
+$pairB1 = [PSCustomObject]@{ BaseDir = 'task_02/perf' }
+Test-Case 'ペア比較: 同一フォルダの 2 件は許可される' { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairA2); $true }
+Test-Case 'ペア比較: フォルダをまたぐ 2 件はペア比較として許可される' { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairB1); $true }
+Test-Case 'ペア比較: フォルダをまたぐ 3 件は従来どおり拒否される' {
+    try { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairA2, $pairB1); $false } catch { $true }
+}
+Test-Case 'ペア比較: 単一フォルダの 3 件は許可される' { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairA2, $pairA1); $true }
+
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" ZIP 機能テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
