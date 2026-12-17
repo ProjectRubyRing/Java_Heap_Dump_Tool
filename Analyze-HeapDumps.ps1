@@ -112,6 +112,15 @@ param(
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 
+function Get-SafeCount {
+    param($Value)
+    if ($null -eq $Value) { return 0 }
+    if ($Value -is [System.Collections.ICollection]) { return $Value.Count }
+    $p = $Value.PSObject.Properties['Count']
+    if ($null -ne $p -and $null -ne $p.Value) { return [int]$p.Value }
+    return @($Value).Count
+}
+
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $coreDir    = Join-Path $scriptRoot 'src\core'
 $psModDir   = Join-Path $scriptRoot 'src\powershell'
@@ -157,9 +166,9 @@ $exitCode = 0
 try {
     # 対話ランチャーダイアログによる機能・オプション選択
     $hasExplicitInput = (-not [string]::IsNullOrEmpty($effectiveInputDir)) -or
-        ($effectiveBeforeFiles.Count -gt 0) -or
-        ($effectiveDuringFiles.Count -gt 0) -or
-        ($effectiveAfterFiles.Count -gt 0) -or
+        ((Get-SafeCount $effectiveBeforeFiles) -gt 0) -or
+        ((Get-SafeCount $effectiveDuringFiles) -gt 0) -or
+        ((Get-SafeCount $effectiveAfterFiles) -gt 0) -or
         (-not [string]::IsNullOrEmpty($effectiveManifestPath)) -or
         (-not [string]::IsNullOrEmpty($effectiveZipPath))
 
@@ -195,16 +204,16 @@ try {
             }
 
             $effectiveInputDir           = [string]$launcherParams.InputDir
-            $effectiveBeforeFiles        = @($launcherParams.BeforeFiles)
-            $effectiveDuringFiles        = @($launcherParams.DuringFiles)
-            $effectiveAfterFiles         = @($launcherParams.AfterFiles)
+            $effectiveBeforeFiles        = if ($null -ne $launcherParams.BeforeFiles) { @($launcherParams.BeforeFiles) } else { @() }
+            $effectiveDuringFiles        = if ($null -ne $launcherParams.DuringFiles) { @($launcherParams.DuringFiles) } else { @() }
+            $effectiveAfterFiles         = if ($null -ne $launcherParams.AfterFiles) { @($launcherParams.AfterFiles) } else { @() }
             $effectiveManifestPath       = [string]$launcherParams.ManifestPath
             $effectiveZipPath            = [string]$launcherParams.ZipPath
             $effectiveNoDialog           = [bool]$launcherParams.NoDialog
             $effectiveRecurse            = [bool]$launcherParams.Recurse
             $effectiveOutputPath         = [string]$launcherParams.OutputPath
             $effectiveConfigPath         = [string]$launcherParams.ConfigPath
-            $effectiveAppPackagePrefixes = @($launcherParams.AppPackagePrefixes)
+            $effectiveAppPackagePrefixes = if ($null -ne $launcherParams.AppPackagePrefixes) { @($launcherParams.AppPackagePrefixes) } else { @() }
             $effectiveAnalysisMode       = [string]$launcherParams.AnalysisMode
             $effectiveMaxGraphObjects    = [int]$launcherParams.MaxGraphObjects
             $effectiveExcelEngine        = [string]$launcherParams.ExcelEngine
@@ -262,11 +271,11 @@ try {
     if (-not [string]::IsNullOrEmpty($effectiveZipPath)) {
         Write-Host ("ZIP アーカイブを走査しています: {0}" -f $effectiveZipPath) -ForegroundColor Cyan
         $zipDiscovery = Find-ZipHeapDumpTargets -ZipPath $effectiveZipPath
-        if (@($zipDiscovery.AllItems).Count -eq 0) {
+        if ((Get-SafeCount $zipDiscovery.AllItems) -eq 0) {
             throw ("ZIP 内に解析対象ファイルが見つかりませんでした: {0}。対象パターン: heap_before_YYYYMMDD_HHMMSS.hprof / heap_after_YYYYMMDD_HHMMSS.hprof および同一起点フォルダ内の heap_histogram_before_YYYYMMDD_HHMMSS.txt / heap_histogram_after_YYYYMMDD_HHMMSS.txt" -f $zipDiscovery.ZipPath)
         }
 
-        Write-Host ("ZIP 内から {0} フォルダ / {1} ファイルを自動認識しました。" -f @($zipDiscovery.Groups).Count, @($zipDiscovery.AllItems).Count) -ForegroundColor Green
+        Write-Host ("ZIP 内から {0} フォルダ / {1} ファイルを自動認識しました。" -f (Get-SafeCount $zipDiscovery.Groups), (Get-SafeCount $zipDiscovery.AllItems)) -ForegroundColor Green
 
         $selectedZipItems = $null
         if ($effectiveNoDialog) {
@@ -277,24 +286,24 @@ try {
                 throw '非対話環境のため解析対象選択ダイアログを表示できません。バッチ実行時は -NoDialog を指定してください。'
             }
             $selectedZipItems = Show-ZipTargetSelectionDialog -DiscoveryResult $zipDiscovery
-            if ($null -eq $selectedZipItems -or @($selectedZipItems).Count -eq 0) {
+            if ((Get-SafeCount $selectedZipItems) -eq 0) {
                 Write-Host '解析対象の選択がキャンセルされました。処理を終了します。' -ForegroundColor Yellow
                 return
             }
         }
 
         $didStartWork = $true
-        Write-Host ("選択された {0} 件を ZIP から一時展開しています..." -f @($selectedZipItems).Count) -ForegroundColor Cyan
+        Write-Host ("選択された {0} 件を ZIP から一時展開しています..." -f (Get-SafeCount $selectedZipItems)) -ForegroundColor Cyan
         $zipExtract = Expand-ZipSelectedTargets -ZipPath $zipDiscovery.ZipPath -SelectedTargets @($selectedZipItems)
         $zipTempRoot = $zipExtract.TempRoot
-        if (@($zipExtract.BeforeFiles).Count -gt 0) {
+        if ((Get-SafeCount $zipExtract.BeforeFiles) -gt 0) {
             $effectiveBeforeFiles = @($effectiveBeforeFiles + @($zipExtract.BeforeFiles))
         }
         $duringProp = $zipExtract.PSObject.Properties['DuringFiles']
-        if ($null -ne $duringProp -and @($duringProp.Value).Count -gt 0) {
+        if ($null -ne $duringProp -and $null -ne $duringProp.Value -and (Get-SafeCount $duringProp.Value) -gt 0) {
             $effectiveDuringFiles = @($effectiveDuringFiles + @($duringProp.Value))
         }
-        if (@($zipExtract.AfterFiles).Count -gt 0) {
+        if ((Get-SafeCount $zipExtract.AfterFiles) -gt 0) {
             $effectiveAfterFiles = @($effectiveAfterFiles + @($zipExtract.AfterFiles))
         }
     }
@@ -324,7 +333,8 @@ try {
         -Recurse:$effectiveRecurse `
         -PhaseConfig $phaseCfg)
 
-    if ($inputs.Count -eq 0) {
+    $inputCount = Get-SafeCount $inputs
+    if ($inputCount -eq 0) {
         throw '解析対象の .hprof / .hprof.gz または GC.class_histogram (.txt) ファイルが見つかりませんでした。-ZipPath / -InputDir または -BeforeFiles/-DuringFiles/-AfterFiles を指定してください。'
     }
 
@@ -340,12 +350,13 @@ try {
         -Recurse:$effectiveRecurse)
 # マニフェスト・明示指定どうしの重複は冒頭の Find-DuplicateSnapshotPath で止めている。
 # $requestedFiles は -InputDir 由来の重複だけ除去済み (同じファイルを明示指定と -InputDir の両方で指定しても 1 件)
-if ($requestedFiles.Count -ge 2 -and $inputs.Count -lt 2) {
-    throw ("指定された {0} 件のうち解析できる入力が {1} 件のみのため、Before/After 比較ができません。空ファイル・未対応形式・ヒストグラムヘッダ未検出のファイルがないか、上記の警告を確認してください。" -f $requestedFiles.Count, $inputs.Count)
+$requestedCount = Get-SafeCount $requestedFiles
+if ($requestedCount -ge 2 -and $inputCount -lt 2) {
+    throw ("指定された {0} 件のうち解析できる入力が {1} 件のみのため、Before/After 比較ができません。空ファイル・未対応形式・ヒストグラムヘッダ未検出のファイルがないか、上記の警告を確認してください。" -f $requestedCount, $inputCount)
 }
 
-Write-Host ("検出された入力スナップショット: {0} 件" -f $inputs.Count) -ForegroundColor Green
-for ($i = 0; $i -lt $inputs.Count; $i++) {
+Write-Host ("検出された入力スナップショット: {0} 件" -f $inputCount) -ForegroundColor Green
+for ($i = 0; $i -lt $inputCount; $i++) {
     $it = $inputs[$i]
     Write-Host ("  [{0}] ({1,-6}) [{2,-9}] {3}" -f ($i + 1), $it.Phase, $it.SourceType, $it.FileName)
 }
@@ -372,7 +383,7 @@ if ($null -ne $cfg -and $null -ne $cfg.target) {
     if ($null -ne $cfg.target.jbossPackagePrefixes) { $aOpts.JBossPackagePrefixes = [string[]]$cfg.target.jbossPackagePrefixes }
     if ($null -ne $cfg.target.thirdPartyPackagePrefixes) { $aOpts.ThirdPartyPackagePrefixes = [string[]]$cfg.target.thirdPartyPackagePrefixes }
 }
-if ($effectiveAppPackagePrefixes.Count -gt 0) { $aOpts.AppPackagePrefixes = $effectiveAppPackagePrefixes }
+if ((Get-SafeCount $effectiveAppPackagePrefixes) -gt 0) { $aOpts.AppPackagePrefixes = $effectiveAppPackagePrefixes }
 if (-not [string]::IsNullOrEmpty($effectiveAnalysisMode)) { $aOpts.Mode = $effectiveAnalysisMode }
 if ($effectiveMaxGraphObjects -gt 0) { $aOpts.MaxGraphObjects = $effectiveMaxGraphObjects }
 
@@ -381,10 +392,10 @@ Write-Host "`n[2/4] スナップショットを解析しています..." -Foregr
 $hprofAnalyzer = New-Object JavaHeapDumpTool.HprofAnalyzer($aOpts)
 $snapshotList = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
 
-for ($i = 0; $i -lt $inputs.Count; $i++) {
+for ($i = 0; $i -lt $inputCount; $i++) {
     $it = $inputs[$i]
-    $pct = [int](100.0 * $i / $inputs.Count)
-    Write-Progress -Activity 'Java ヒープダンプ解析中' -Status ("[{0}/{1}] {2} ({3})" -f ($i + 1), $inputs.Count, $it.FileName, $it.SourceType) -PercentComplete $pct
+    $pct = [int](100.0 * $i / $inputCount)
+    Write-Progress -Activity 'Java ヒープダンプ解析中' -Status ("[{0}/{1}] {2} ({3})" -f ($i + 1), $inputCount, $it.FileName, $it.SourceType) -PercentComplete $pct
 
     if ($it.SourceType -eq 'HPROF') {
         Write-Host ("  -> HPROF解析開始: {0} (Phase={1}, Mode={2})..." -f $it.FileName, $it.Phase, $aOpts.Mode)
@@ -446,7 +457,7 @@ if ($null -ne $cfg -and $null -ne $cfg.analysis) {
 $report = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshotList, $sOpts)
 
 # 比較の基準 (Before) と比較対象 (After) にクラス行が 1 件もない場合は、比較結果が無意味 (全クラス解放/全クラス新規) になるため中止する
-if ($report.Snapshots.Count -ge 2) {
+if ((Get-SafeCount $report.Snapshots) -ge 2) {
     foreach ($chkIdx in @($report.BeforeSnapshotIndex, $report.AfterSnapshotIndex)) {
         $chkSnap = $report.Snapshots[$chkIdx]
         if ($chkSnap.ClassCount -eq 0) {
@@ -513,15 +524,15 @@ if ($effectiveExportJsonSummary) {
         retentionEvidenceSnapshot = $(if ($null -ne $report.PrimaryHprof) {
             [PSCustomObject]@{ fileName = $report.PrimaryHprof.FileName; phase = $report.PrimaryHprof.Phase; mode = $report.PrimaryHprof.AnalysisModeUsed }
         } else { $null })
-        findingsCount      = $report.Findings.Count
+        findingsCount      = (Get-SafeCount $report.Findings)
         topFindings        = @($report.Findings | Select-Object -First 10)
         topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, @{ Name = 'NetGrowthBytes'; Expression = { if ($report.HasComparableShallow) { $_.NetGrowthBytes } else { $null } } }, @{ Name = 'LatestRetainedBytes'; Expression = { if ($_.HasLatestRetained) { $_.LatestRetainedBytes } else { $null } } }, @{ Name = 'UnreclaimedRatio'; Expression = { if ($_.HasUnreclaimedRatio) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
         comparisonMode     = $report.ComparisonMode
         hasDuringPhase     = $report.HasDuringPhase
         hasTrendMetrics    = $report.HasTrendMetrics
         hasComparableShallow = $report.HasComparableShallow
-        beforeSnapshot     = $(if ($report.Snapshots.Count -gt 0) { $bs = $report.Snapshots[$report.BeforeSnapshotIndex]; [PSCustomObject]@{ fileName = $bs.FileName; phase = $bs.Phase; sourceType = $bs.SourceType } } else { $null })
-        afterSnapshot      = $(if ($report.Snapshots.Count -gt 0) { $as = $report.Snapshots[$report.AfterSnapshotIndex]; [PSCustomObject]@{ fileName = $as.FileName; phase = $as.Phase; sourceType = $as.SourceType } } else { $null })
+        beforeSnapshot     = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $bs = $report.Snapshots[$report.BeforeSnapshotIndex]; [PSCustomObject]@{ fileName = $bs.FileName; phase = $bs.Phase; sourceType = $bs.SourceType } } else { $null })
+        afterSnapshot      = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $as = $report.Snapshots[$report.AfterSnapshotIndex]; [PSCustomObject]@{ fileName = $as.FileName; phase = $as.Phase; sourceType = $as.SourceType } } else { $null })
         analysisNotes      = @($report.AnalysisNotes)
     }
     $summaryObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonOut -Encoding UTF8
@@ -544,7 +555,7 @@ $modeJa = switch ($report.ComparisonMode) {
     default        { '単一スナップショット解析' }
 }
 Write-Host (" 比較モード      : {0}" -f $modeJa)
-if ($report.Snapshots.Count -ge 2) {
+if ((Get-SafeCount $report.Snapshots) -ge 2) {
     Write-Host (" Before          : {0}" -f $report.Snapshots[$report.BeforeSnapshotIndex].FileName)
     Write-Host (" After           : {0}" -f $report.Snapshots[$report.AfterSnapshotIndex].FileName)
 }
@@ -559,7 +570,7 @@ if ($report.HasTotalUnreclaimedRatio) {
 else {
     Write-Host ' 試験後 残存率   : N/A (During なし、または During ピークが Before 以下のため算出不能)'
 }
-Write-Host (" 検出 WAR        : {0}" -f $(if ($report.DetectedWars.Count -gt 0) { [string]::Join(', ', $report.DetectedWars.ToArray()) } else { '(なし)' }))
+Write-Host (" 検出 WAR        : {0}" -f $(if ((Get-SafeCount $report.DetectedWars) -gt 0) { [string]::Join(', ', @($report.DetectedWars)) } else { '(なし)' }))
 Write-Host (" 出力 Excel      : {0}" -f $finalExcelPath) -ForegroundColor Green
 Write-Host "=========================================================================`n" -ForegroundColor Cyan
 
@@ -567,7 +578,7 @@ foreach ($note in $report.AnalysisNotes) {
     Write-Host ("[注記] {0}" -f $note) -ForegroundColor Yellow
 }
 
-if ($report.Findings.Count -gt 0) {
+if ((Get-SafeCount $report.Findings) -gt 0) {
     Write-Host '【最優先 調査対象 (TOP 5)】' -ForegroundColor White
     $topF = @($report.Findings | Select-Object -First 5)
     foreach ($f in $topF) {
@@ -587,6 +598,9 @@ catch {
         Write-Host ('[ERROR] ' + $_.Exception.Message) -ForegroundColor Red
         if ($null -ne $_.Exception.InnerException) {
             Write-Host ('  詳細: ' + $_.Exception.InnerException.Message) -ForegroundColor DarkRed
+        }
+        if ($null -ne $_.InvocationInfo -and -not [string]::IsNullOrEmpty($_.InvocationInfo.PositionMessage)) {
+            Write-Host ('  発生箇所: ' + $_.InvocationInfo.PositionMessage.Trim()) -ForegroundColor DarkGray
         }
         $exitCode = 1
     }
