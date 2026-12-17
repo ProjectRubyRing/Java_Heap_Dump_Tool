@@ -75,6 +75,20 @@ function Release-ComObjectSafe {
     if ($null -ne $ComObj) {
         try {
             if ([System.Runtime.InteropServices.Marshal]::IsComObject($ComObj)) {
+                [void][System.Runtime.InteropServices.Marshal]::ReleaseComObject($ComObj)
+            }
+        }
+        catch {
+            # Ignore cleanup errors
+        }
+    }
+}
+
+function Release-ComObjectFinal {
+    param([object]$ComObj)
+    if ($null -ne $ComObj) {
+        try {
+            if ([System.Runtime.InteropServices.Marshal]::IsComObject($ComObj)) {
                 [void][System.Runtime.InteropServices.Marshal]::FinalReleaseComObject($ComObj)
             }
         }
@@ -596,23 +610,21 @@ function Export-HeapAnalysisExcelCom {
         }
 
         $addSheet = {
-            param([string]$Name)
-            $last = $wb.Worksheets.Item((Get-ComSafeCount $wb.Worksheets))
-            $s = $wb.Worksheets.Add([System.Reflection.Missing]::Value, $last)
+            param([string]$Name, [object]$AfterSheet)
+            $s = $wb.Worksheets.Add([System.Reflection.Missing]::Value, $AfterSheet)
             $s.Name = $Name
             [void]$sheetsToRelease.Add($s)
-            Release-ComObjectSafe $last
             return $s
         }
 
-        $ws02 = & $addSheet '02_リーク容疑ランキング'
-        $ws03 = & $addSheet '03_ヒストグラム時系列推移'
-        $ws04 = & $addSheet '04_HPROF_Dominator分析'
-        $ws05 = & $addSheet '05_WAR_ClassLoader分析'
-        $ws06 = & $addSheet '06_Static保持_コレクション分析'
-        $ws07 = & $addSheet '07_JBoss_WAR特化診断'
-        $ws08 = & $addSheet '08_スナップショット比較一覧'
-        $ws09 = & $addSheet '09_分析ガイド・凡例'
+        $ws02 = & $addSheet '02_リーク容疑ランキング' $ws01
+        $ws03 = & $addSheet '03_ヒストグラム時系列推移' $ws02
+        $ws04 = & $addSheet '04_HPROF_Dominator分析' $ws03
+        $ws05 = & $addSheet '05_WAR_ClassLoader分析' $ws04
+        $ws06 = & $addSheet '06_Static保持_コレクション分析' $ws05
+        $ws07 = & $addSheet '07_JBoss_WAR特化診断' $ws06
+        $ws08 = & $addSheet '08_スナップショット比較一覧' $ws07
+        $ws09 = & $addSheet '09_分析ガイド・凡例' $ws08
 
         # =====================================================================
         # Sheet 01: エグゼクティブサマリー
@@ -1411,20 +1423,21 @@ function Export-HeapAnalysisExcelCom {
     }
     finally {
         [System.Threading.Thread]::CurrentThread.CurrentCulture = $prevCulture
-        foreach ($s in $sheetsToRelease) { Release-ComObjectSafe $s }
+        foreach ($s in $sheetsToRelease) { Release-ComObjectFinal $s }
         if ($null -ne $wb) {
             if (-not (Get-Variable -Name wbClosed -Scope Local -ErrorAction SilentlyContinue | ForEach-Object { $_.Value })) {
                 try { $wb.Close($false) } catch {}
             }
-            Release-ComObjectSafe $wb
+            Release-ComObjectFinal $wb
         }
         if ($null -ne $excel) {
             try { $excel.Quit() } catch {}
-            Release-ComObjectSafe $excel
+            Release-ComObjectFinal $excel
         }
         [System.GC]::Collect()
         [System.GC]::WaitForPendingFinalizers()
         [System.GC]::Collect()
+        [System.GC]::WaitForPendingFinalizers()
     }
 }
 
