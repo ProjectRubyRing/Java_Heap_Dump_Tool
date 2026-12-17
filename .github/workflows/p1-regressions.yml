@@ -13,12 +13,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        id: checkout
       - name: PowerShell 5.1 leak and capture regressions
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
           $testHost = Join-Path $PSHOME 'powershell.exe'
           # A script invoked in-process may leave LASTEXITCODE unset or stale.
+          $failures = @()
           foreach ($test in @(
             '.\tests\LeakEvidence.Tests.ps1',
             '.\tests\GraphRetention.Tests.ps1',
@@ -29,10 +31,13 @@ jobs:
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1'
           )) {
+            Write-Host "Running $test"
             & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test
-            if ($LASTEXITCODE -ne 0) { throw "$test exited with code $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { $failures += "$test exited with code $LASTEXITCODE" }
           }
+          if ($failures.Count -gt 0) { throw ($failures -join [Environment]::NewLine) }
       - name: PowerShell 5.1 existing comparison suite
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
@@ -52,6 +57,7 @@ jobs:
           $ErrorActionPreference = 'Stop'
           $testHost = Join-Path $PSHOME 'pwsh.exe'
           # A script invoked in-process may leave LASTEXITCODE unset or stale.
+          $failures = @()
           foreach ($test in @(
             '.\tests\LeakEvidence.Tests.ps1',
             '.\tests\GraphRetention.Tests.ps1',
@@ -62,9 +68,11 @@ jobs:
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1'
           )) {
+            Write-Host "Running $test"
             & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test
-            if ($LASTEXITCODE -ne 0) { throw "$test exited with code $LASTEXITCODE" }
+            if ($LASTEXITCODE -ne 0) { $failures += "$test exited with code $LASTEXITCODE" }
           }
+          if ($failures.Count -gt 0) { throw ($failures -join [Environment]::NewLine) }
 
   linux-capture-disk:
     runs-on: ubuntu-latest
