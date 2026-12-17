@@ -311,6 +311,23 @@ Test-Case '既定選択 (Get-DefaultZipSelectedItems) は先頭フォルダ task
     $defItems.Count -eq 4 -and (@($defItems | Where-Object { $_.BaseDir -ne 'task_01' }).Count -eq 0)
 }
 
+$deepZip = Join-Path $tmpRoot 'nested_perf.zip'
+$innerZip = Join-Path $tmpRoot 'inner_capture.zip'
+New-TestZip -ZipPath $innerZip -Entries @(
+    @{ Name = 'front/intra-api/task09/perf/hprof/deep/heap_before_20261215_100000.hprof'; Text = 'INNER_B' },
+    @{ Name = 'front/intra-api/task09/perf/heap_histogram_after_20261215_110005.txt'; Text = 'INNER_A' }
+)
+New-TestZip -ZipPath $deepZip -Entries @(
+    @{ Name = 'archive/capture.zip'; FilePath = $innerZip },
+    @{ Name = 'back/intra-api/task10/perf/heap_before_20261215_100000.hprof'; Text = 'OUTER_B' }
+)
+$discoveredDeep = Find-ZipHeapDumpTargets -ZipPath $deepZip
+Test-Case '入れ子ZIPの深い perf 配下もまとめ、別タスクの perf とは混ぜない' {
+    $nestedGroup = @($discoveredDeep.Groups | Where-Object { $_.BaseDir -like '*task09/perf' })
+    $nestedGroup.Count -eq 1 -and $nestedGroup[0].LayoutKind -eq 'PerfDirectory' -and
+    $nestedGroup[0].Items.Count -eq 2 -and $discoveredDeep.Groups.Count -eq 2
+}
+
 Write-Section '=== 5. 選択項目の一時展開 (Expand-ZipSelectedTargets) ==='
 # task_01 と task_02 から同名ファイル (heap_before_20261215_100000.hprof) を同時に展開しても衝突しないこと
 $sameNamePair = @(
@@ -329,106 +346,108 @@ Test-Case '異なるフォルダの同名ファイルを衝突せず個別パス
     @($extRes.BeforeFiles).Count -eq 2 -and @($extRes.AfterFiles).Count -eq 0
 }
 
-Write-Section '=== 6. Windows Forms 解析対象選択ダイアログ (New-ZipTargetSelectionForm) ==='
-$form = New-ZipTargetSelectionForm -DiscoveryResult $dMulti
-try {
-    # Button.PerformClick() は Form.Visible=$true (CanSelect=$true) のときのみ Click イベントを発火するため、
-    # 画面外・透明で実際に Win32 ハンドルを生成して実 UI イベントを検証する
-    $form.ShowInTaskbar = $false
-    $form.TopMost = $false
-    $form.Opacity = 0
-    $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
-    $form.Location = New-Object System.Drawing.Point(-32000, -32000)
-    $form.Show()
-    [System.Windows.Forms.Application]::DoEvents()
+if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+    Write-Section '=== 6. Windows Forms 解析対象選択ダイアログ (New-ZipTargetSelectionForm) ==='
+    $form = New-ZipTargetSelectionForm -DiscoveryResult $dMulti
+    try {
+        # Button.PerformClick() は Form.Visible=$true (CanSelect=$true) のときのみ Click イベントを発火するため、
+        # 画面外・透明で実際に Win32 ハンドルを生成して実 UI イベントを検証する
+        $form.ShowInTaskbar = $false
+        $form.TopMost = $false
+        $form.Opacity = 0
+        $form.StartPosition = [System.Windows.Forms.FormStartPosition]::Manual
+        $form.Location = New-Object System.Drawing.Point(-32000, -32000)
+        $form.Show()
+        [System.Windows.Forms.Application]::DoEvents()
 
-    $st = $form.Tag
-    $initSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
-    Test-Case '初期表示: 全 4 グループ / 12 項目を表示し、先頭フォルダ task_01 の 4 件が既定チェック済み' {
-        $st.ListView.Groups.Count -eq 4 -and
-        $st.ListView.Items.Count -eq 12 -and
-        $initSel.Count -eq 4 -and
-        (@($initSel | Where-Object { $_.BaseDir -ne 'task_01' }).Count -eq 0) -and
-        $st.OkButton.Enabled -eq $true -and
-        $st.SummaryLabel.Text -match '選択中:\s*4\s*件'
-    }
+        $st = $form.Tag
+        $initSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
+        Test-Case '初期表示: 全 4 グループ / 12 項目を表示し、先頭フォルダ task_01 の 4 件が既定チェック済み' {
+            $st.ListView.Groups.Count -eq 4 -and
+            $st.ListView.Items.Count -eq 12 -and
+            $initSel.Count -eq 4 -and
+            (@($initSel | Where-Object { $_.BaseDir -ne 'task_01' }).Count -eq 0) -and
+            $st.OkButton.Enabled -eq $true -and
+            $st.SummaryLabel.Text -match '選択中:\s*4\s*件'
+        }
 
-    $st.HprofOnlyButton.PerformClick()
-    [System.Windows.Forms.Application]::DoEvents()
-    $hprofSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
-    Test-Case '「HPROF のみ」ボタン: task_01 内の HPROF 2 件のみ選択 (他フォルダを混ぜない)' {
-        $hprofSel.Count -eq 2 -and
-        (@($hprofSel | Where-Object { $_.SourceType -ne 'HPROF' -or $_.BaseDir -ne 'task_01' }).Count -eq 0)
-    }
+        $st.HprofOnlyButton.PerformClick()
+        [System.Windows.Forms.Application]::DoEvents()
+        $hprofSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
+        Test-Case '「HPROF のみ」ボタン: task_01 内の HPROF 2 件のみ選択 (他フォルダを混ぜない)' {
+            $hprofSel.Count -eq 2 -and
+            (@($hprofSel | Where-Object { $_.SourceType -ne 'HPROF' -or $_.BaseDir -ne 'task_01' }).Count -eq 0)
+        }
 
-    $st.HistogramOnlyButton.PerformClick()
-    [System.Windows.Forms.Application]::DoEvents()
-    $histoSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
-    Test-Case '「Histogram のみ」ボタン: task_01 内の Histogram 2 件のみ選択' {
-        $histoSel.Count -eq 2 -and
-        (@($histoSel | Where-Object { $_.SourceType -ne 'HISTOGRAM' -or $_.BaseDir -ne 'task_01' }).Count -eq 0)
-    }
+        $st.HistogramOnlyButton.PerformClick()
+        [System.Windows.Forms.Application]::DoEvents()
+        $histoSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
+        Test-Case '「Histogram のみ」ボタン: task_01 内の Histogram 2 件のみ選択' {
+            $histoSel.Count -eq 2 -and
+            (@($histoSel | Where-Object { $_.SourceType -ne 'HISTOGRAM' -or $_.BaseDir -ne 'task_01' }).Count -eq 0)
+        }
 
-    # 個別チェックボックスの切替でも ItemChecked イベントが動作しサマリーが更新されること
-    $st.ListView.Items[0].Checked = $true
-    [System.Windows.Forms.Application]::DoEvents()
-    $manualSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
-    Test-Case '個別チェックボックス切替: ItemChecked により 3 件選択・サマリー更新' {
-        $manualSel.Count -eq 3 -and $st.SummaryLabel.Text -match '選択中:\s*3\s*件'
-    }
+        # 個別チェックボックスの切替でも ItemChecked イベントが動作しサマリーが更新されること
+        $st.ListView.Items[0].Checked = $true
+        [System.Windows.Forms.Application]::DoEvents()
+        $manualSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
+        Test-Case '個別チェックボックス切替: ItemChecked により 3 件選択・サマリー更新' {
+            $manualSel.Count -eq 3 -and $st.SummaryLabel.Text -match '選択中:\s*3\s*件'
+        }
 
-    $st.ClearAllButton.PerformClick()
-    [System.Windows.Forms.Application]::DoEvents()
-    $emptySel = @(Get-ZipSelectionFormSelectedItems -Form $form)
-    Test-Case '「すべて解除」ボタン: 0 件になり注意メッセージ表示 (「解析開始」ボタンは常時有効のまま)' {
-        $emptySel.Count -eq 0 -and
-        $st.OkButton.Enabled -eq $true -and
-        $st.SummaryLabel.Text -match '1 件以上選択'
-    }
+        $st.ClearAllButton.PerformClick()
+        [System.Windows.Forms.Application]::DoEvents()
+        $emptySel = @(Get-ZipSelectionFormSelectedItems -Form $form)
+        Test-Case '「すべて解除」ボタン: 0 件になり注意メッセージ表示 (「解析開始」ボタンは常時有効のまま)' {
+            $emptySel.Count -eq 0 -and
+            $st.OkButton.Enabled -eq $true -and
+            $st.SummaryLabel.Text -match '1 件以上選択'
+        }
 
-    # 未選択のまま DialogResult=OK で閉じようとしても FormClosing でキャンセルされること
-    $form.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    $form.Close()
-    [System.Windows.Forms.Application]::DoEvents()
-    Test-Case 'FormClosing ガード: 未選択状態で OK 確定しても閉じず開始を阻止する' {
-        $form.IsDisposed -eq $false -and $form.Visible -eq $true -and $st.OkButton.Enabled -eq $true
-    }
-    $form.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
+        # 未選択のまま DialogResult=OK で閉じようとしても FormClosing でキャンセルされること
+        $form.DialogResult = [System.Windows.Forms.DialogResult]::OK
+        $form.Close()
+        [System.Windows.Forms.Application]::DoEvents()
+        Test-Case 'FormClosing ガード: 未選択状態で OK 確定しても閉じず開始を阻止する' {
+            $form.IsDisposed -eq $false -and $form.Visible -eq $true -and $st.OkButton.Enabled -eq $true
+        }
+        $form.DialogResult = [System.Windows.Forms.DialogResult]::Cancel
 
-    $st.SelectAllButton.PerformClick()
-    [System.Windows.Forms.Application]::DoEvents()
-    $allSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
-    Test-Case '「すべて選択」ボタン: 全 12 件選択・複数フォルダ注意メッセージ表示・OK 有効' {
-        $allSel.Count -eq 12 -and
-        $st.OkButton.Enabled -eq $true -and
-        $st.SummaryLabel.Text -match '複数フォルダ'
-    }
+        $st.SelectAllButton.PerformClick()
+        [System.Windows.Forms.Application]::DoEvents()
+        $allSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
+        Test-Case '「すべて選択」ボタン: 全 12 件選択・複数フォルダ注意メッセージ表示・OK 有効' {
+            $allSel.Count -eq 12 -and
+            $st.OkButton.Enabled -eq $true -and
+            $st.SummaryLabel.Text -match '複数フォルダ'
+        }
 
-    # フォルダコンボで task_02 (Index 2: 0=All, 1=task_01, 2=task_02) を選択
-    $st.FolderCombo.SelectedIndex = 2
-    [System.Windows.Forms.Application]::DoEvents()
-    $t2Sel = @(Get-ZipSelectionFormSelectedItems -Form $form)
-    Test-Case '対象フォルダ切替 (task_02): task_02 の 4 件のみ表示・すべてチェック済み' {
-        $st.ListView.Items.Count -eq 4 -and
-        $t2Sel.Count -eq 4 -and
-        (@($t2Sel | Where-Object { $_.BaseDir -ne 'task_02' }).Count -eq 0) -and
-        $st.SummaryLabel.Text -notmatch '複数フォルダ'
-    }
+        # フォルダコンボで task_02 (Index 2: 0=All, 1=task_01, 2=task_02) を選択
+        $st.FolderCombo.SelectedIndex = 2
+        [System.Windows.Forms.Application]::DoEvents()
+        $t2Sel = @(Get-ZipSelectionFormSelectedItems -Form $form)
+        Test-Case '対象フォルダ切替 (task_02): task_02 の 4 件のみ表示・すべてチェック済み' {
+            $st.ListView.Items.Count -eq 4 -and
+            $t2Sel.Count -eq 4 -and
+            (@($t2Sel | Where-Object { $_.BaseDir -ne 'task_02' }).Count -eq 0) -and
+            $st.SummaryLabel.Text -notmatch '複数フォルダ'
+        }
 
-    $st.HistogramOnlyButton.PerformClick()
-    [System.Windows.Forms.Application]::DoEvents()
-    $t2HistoSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
-    Test-Case '対象フォルダ task_02 で「Histogram のみ」: task_02 の Histogram 2 件のみ返る' {
-        $t2HistoSel.Count -eq 2 -and
-        $t2HistoSel[0].Phase -eq 'Before' -and $t2HistoSel[0].SourceType -eq 'HISTOGRAM' -and
-        $t2HistoSel[1].Phase -eq 'After'  -and $t2HistoSel[1].SourceType -eq 'HISTOGRAM' -and
-        $t2HistoSel[0].BaseDir -eq 'task_02'
+        $st.HistogramOnlyButton.PerformClick()
+        [System.Windows.Forms.Application]::DoEvents()
+        $t2HistoSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
+        Test-Case '対象フォルダ task_02 で「Histogram のみ」: task_02 の Histogram 2 件のみ返る' {
+            $t2HistoSel.Count -eq 2 -and
+            $t2HistoSel[0].Phase -eq 'Before' -and $t2HistoSel[0].SourceType -eq 'HISTOGRAM' -and
+            $t2HistoSel[1].Phase -eq 'After'  -and $t2HistoSel[1].SourceType -eq 'HISTOGRAM' -and
+            $t2HistoSel[0].BaseDir -eq 'task_02'
+        }
     }
-}
-finally {
-    $form.Close()
-    if ($null -ne $form.Tag -and $null -ne $form.Tag.ToolTip) { $form.Tag.ToolTip.Dispose() }
-    $form.Dispose()
+    finally {
+        $form.Close()
+        if ($null -ne $form.Tag -and $null -ne $form.Tag.ToolTip) { $form.Tag.ToolTip.Dispose() }
+        $form.Dispose()
+    }
 }
 
 Write-Section '=== 7. Analyze-HeapDumps.ps1 -ZipPath E2E 検証 (実 HPROF + Histogram) ==='
@@ -468,11 +487,12 @@ $jSame = if (Test-Path -LiteralPath $jSamePath) { Get-Content -LiteralPath $jSam
 Test-Case 'E2E (同フォルダ構成 4 ファイル): 終了コード 0 で Excel & JSON 生成' {
     $resSame.ExitCode -eq 0 -and (Test-Path -LiteralPath $e2eSameXlsx) -and $null -ne $jSame
 }
-Test-Case 'E2E (同フォルダ構成): 4 スナップショット検出・BEFORE_AFTER・order-app.war & CRITICAL 判定' {
+Test-Case 'E2E (同フォルダ構成): メタデータなしで4件を検出し、ヒストグラム差分は比較してHPROF保持量の統合は保留' {
     $resSame.Output -match '検出された入力スナップショット:\s*4\s*件' -and
     $null -ne $jSame -and
     $jSame.comparisonMode -eq 'BEFORE_AFTER' -and
-    $jSame.overallVerdict -eq 'CRITICAL' -and
+    (@($jSame.topSuspects | Where-Object { $_.ClassName -eq 'com.example.orderapp.WarOrderDto' -and
+        $_.NetGrowthBytes -gt 0 -and $null -eq $_.LatestRetainedBytes }).Count -eq 1) -and
     (@($jSame.detectedWars) -contains 'order-app.war')
 }
 

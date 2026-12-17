@@ -192,19 +192,62 @@ function Prepare-HprofForMatWorkspace {
         return $destPath
     }
 
-    # 非圧縮 .hprof: 同一ボリュームなら NTFS ハードリンクを作成して元フォルダを汚さず高速実行
-    $linkName = $Prefix + '_' + $fileName
-    $linkPath = Join-Path $WorkDir $linkName
+    # Keep report ZIPs, indexes and extracted content in the private work directory,
+    # even when the source and the temporary directory are on separate volumes.
+    $dest = Join-Path $WorkDir ($Prefix + '_' + $fileName)
     try {
-        $p = Start-Process -FilePath 'cmd.exe' -ArgumentList ('/c mklink /H "{0}" "{1}" >nul 2>&1' -f $linkPath, $SourcePath) -NoNewWindow -Wait -PassThru -ErrorAction Stop
-        if ($p.ExitCode -eq 0 -and (Test-Path -LiteralPath $linkPath)) {
-            return $linkPath
+        New-Item -ItemType HardLink -Path $dest -Target $SourcePath -ErrorAction Stop | Out-Null
+    }
+    catch {
+        [System.IO.File]::Copy($SourcePath, $dest, $false)
+    }
+    return $dest
+}
+
+function Select-EclipseMatSnapshots {
+    param($Report)
+    $all = $Report.Snapshots
+    $hprofs = @($all | Where-Object {
+        $_.SourceType -eq 'HPROF' -and $_.FilePath -and (Test-Path -LiteralPath $_.FilePath -PathType Leaf)
+    })
+    $before = $null
+    $after = $null
+    $note = ''
+    if ($hprofs.Count -eq 1) {
+        if ($hprofs[0].Phase -eq 'Before') { $before = $hprofs[0] }
+        else { $after = $hprofs[0] }
+    }
+    elseif ($hprofs.Count -gt 1) {
+        $chosenBefore = $all[$Report.BeforeSnapshotIndex]
+        $chosenAfter = $all[$Report.AfterSnapshotIndex]
+        if ($chosenBefore -in $hprofs -and $chosenAfter -in $hprofs -and $chosenBefore -ne $chosenAfter) {
+            $before = $chosenBefore
+            $after = $chosenAfter
+        }
+        else {
+            $beforeOptions = @($hprofs | Where-Object { $_.Phase -eq 'Before' })
+            $afterOptions = @($hprofs | Where-Object { $_.Phase -eq 'After' })
+            # With histogram-selected endpoints, only use an unambiguous, independently
+            # labeled HPROF pair. Do not infer a phase from an unrelated During dump.
+            if ($beforeOptions.Count -eq 1 -and $afterOptions.Count -eq 1) {
+                $before = $beforeOptions[0]
+                $after = $afterOptions[0]
+            }
+            else {
+                $note = 'Eclipse MAT: 比較に使う HPROF の Before/After を一意に特定できません。'
+            }
+        }
+        if ($null -ne $before -and $null -ne $after) {
+            if (($before.CaptureGroup -and $after.CaptureGroup -and
+                -not [string]::Equals($before.CaptureGroup, $after.CaptureGroup, [StringComparison]::Ordinal)) -or
+                ($before.HasReliableTimestamp -and $after.HasReliableTimestamp -and $before.TimestampUtc -ge $after.TimestampUtc)) {
+                $note = 'Eclipse MAT: HPROF の採取順序または captureGroup が矛盾するため、差分比較を中止しました。'
+                $before = $null
+                $after = $null
+            }
         }
     }
-    catch { }
-
-    # 異なるドライブ等でハードリンク不可の場合は元ファイルを直接参照
-    return $SourcePath
+    return [PSCustomObject]@{ Before = $before; After = $after; Warning = $note }
 }
 
 function Invoke-EclipseMatCli {
@@ -224,18 +267,17 @@ function Invoke-EclipseMatCli {
 
     $quotedArgs = @()
     foreach ($a in $MatArguments) {
-        if ($a -match '\s' -and -not ($a.StartsWith('"') -and $a.EndsWith('"'))) {
-            $quotedArgs += ('"' + $a + '"')
-        }
-        else {
-            $quotedArgs += $a
-        }
+        if ($a -match '["\r\n]') { throw 'Eclipse MAT: 引数に利用できない文字が含まれています。' }
+        $quotedArgs += ('"' + $a + '"')
     }
     $joinedArgs = [string]::Join(' ', $quotedArgs)
 
     if ($Installation.LauncherType -eq 'ParseHeapDumpBat') {
+        if ($Installation.LauncherPath -match '["%!\r\n]' -or $joinedArgs -match '[%!]') {
+            throw 'Eclipse MAT: バッチ起動で展開される可能性のある文字をパスに使用できません。'
+        }
         $psi.FileName = 'cmd.exe'
-        $psi.Arguments = ('/c ""{0}" {1}"' -f $Installation.LauncherPath, $joinedArgs)
+        $psi.Arguments = ('/d /v:off /s /c ""{0}" {1}"' -f $Installation.LauncherPath, $joinedArgs)
     }
     else {
         $psi.FileName = $Installation.LauncherPath
@@ -284,11 +326,10 @@ function Find-MatReportZip {
     $base = [System.IO.Path]::GetFileNameWithoutExtension($HprofPath)
     if ([string]::IsNullOrEmpty($dir) -or -not (Test-Path -LiteralPath $dir)) { return '' }
 
-    $exact = Join-Path $dir ($base + $SuffixPattern)
-    if (Test-Path -LiteralPath $exact) { return $exact }
-
-    $matches = @(Get-ChildItem -LiteralPath $dir -Filter ($base + '*' + $SuffixPattern) -File -ErrorAction SilentlyContinue | Sort-Object LastWriteTimeUtc -Descending)
-    if ($matches.Count -gt 0) { return $matches[0].FullName }
+    foreach ($prefix in @($base, [System.IO.Path]::GetFileName($HprofPath))) {
+        $exact = Join-Path $dir ($prefix + $SuffixPattern)
+        if (Test-Path -LiteralPath $exact -PathType Leaf) { return $exact }
+    }
     return ''
 }
 
@@ -315,45 +356,25 @@ function Invoke-EclipseMatAnalysis {
 
     $result.LauncherUsed = $resolved.LauncherType
 
-    # 2. Before / After の HPROF スナップショットを特定
-    $hprofSnaps = @()
-    if ($null -ne $Report -and $null -ne $Report.Snapshots) {
-        foreach ($s in $Report.Snapshots) {
-            if ($s.SourceType -eq 'HPROF' -and -not [string]::IsNullOrEmpty($s.FilePath) -and (Test-Path -LiteralPath $s.FilePath)) {
-                $hprofSnaps += $s
-            }
-        }
-    }
-
-    if ($hprofSnaps.Count -eq 0) {
-        $msg = 'Eclipse MAT パスが指定されていますが、入力に .hprof / .hprof.gz ファイルが含まれていないため (ヒストグラムのみ)、Eclipse MAT 詳細分析をスキップして通常の分析のみを行います。'
+    # Reuse validated analysis endpoints where they are both HPROFs.
+    $selected = Select-EclipseMatSnapshots -Report $Report
+    $beforeSnap = $selected.Before
+    $afterSnap = $selected.After
+    if ($null -eq $beforeSnap -and $null -eq $afterSnap) {
+        $msg = $selected.Warning
+        if (-not $msg) { $msg = '入力に Eclipse MAT で解析できる HPROF がありません。通常の分析のみを行います。' }
         $result.Status = 'FallbackUnavailable'
-        $result.HasData = $false
         $result.WarningMessage = $msg
         Write-Warning $msg
         return $result
     }
 
-    $beforeSnap = $null
-    $afterSnap = $null
-    if ($hprofSnaps.Count -eq 1) {
-        $afterSnap = $hprofSnaps[0]
-    }
-    else {
-        $beforeCands = @($hprofSnaps | Where-Object { $_.Phase -eq 'Before' })
-        $afterCands  = @($hprofSnaps | Where-Object { $_.Phase -eq 'After' })
-        $beforeSnap = if ($beforeCands.Count -gt 0) { $beforeCands[0] } else { $hprofSnaps[0] }
-        $afterSnap  = if ($afterCands.Count -gt 0) { $afterCands[$afterCands.Count - 1] } else { $hprofSnaps[$hprofSnaps.Count - 1] }
-        if ($beforeSnap.FilePath -eq $afterSnap.FilePath) {
-            $beforeSnap = $null
-        }
-    }
-
     $sw = [System.Diagnostics.Stopwatch]::StartNew()
     $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ('JavaHeapDumpTool_MAT_' + [Guid]::NewGuid().ToString('N').Substring(0, 10))
-    New-Item -ItemType Directory -Path $workDir -Force | Out-Null
-
     try {
+        New-Item -ItemType Directory -Path $workDir -ErrorAction Stop | Out-Null
+        $beforeOk = $false
+        $afterOk = $false
         $beforeMatHprof = ''
         $afterMatHprof  = ''
         $beforeFileName = ''
@@ -371,9 +392,12 @@ function Invoke-EclipseMatAnalysis {
             if (-not $rBefore.Success) {
                 Write-Warning ("Eclipse MAT の Before 解析が非ゼロ終了しました (ExitCode={0}): {1}" -f $rBefore.ExitCode, $rBefore.StdErr)
             }
-            $bOvZip  = Find-MatReportZip -HprofPath $beforeMatHprof -SuffixPattern '_System_Overview.zip'
-            $bSusZip = Find-MatReportZip -HprofPath $beforeMatHprof -SuffixPattern '_Leak_Suspects.zip'
-            $bTopZip = Find-MatReportZip -HprofPath $beforeMatHprof -SuffixPattern '_Top_Components.zip'
+            else {
+                $beforeOk = $true
+                $bOvZip  = Find-MatReportZip -HprofPath $beforeMatHprof -SuffixPattern '_System_Overview.zip'
+                $bSusZip = Find-MatReportZip -HprofPath $beforeMatHprof -SuffixPattern '_Leak_Suspects.zip'
+                $bTopZip = Find-MatReportZip -HprofPath $beforeMatHprof -SuffixPattern '_Top_Components.zip'
+            }
         }
 
         if ($null -ne $afterSnap) {
@@ -384,20 +408,24 @@ function Invoke-EclipseMatAnalysis {
             if (-not $rAfter.Success) {
                 Write-Warning ("Eclipse MAT の After 解析が非ゼロ終了しました (ExitCode={0}): {1}" -f $rAfter.ExitCode, $rAfter.StdErr)
             }
-            $aOvZip  = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_System_Overview.zip'
-            $aSusZip = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Leak_Suspects.zip'
-            $aTopZip = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Top_Components.zip'
+            else {
+                $afterOk = $true
+                $aOvZip  = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_System_Overview.zip'
+                $aSusZip = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Leak_Suspects.zip'
+                $aTopZip = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Top_Components.zip'
+            }
         }
 
         # Before と After の両方の HPROF がある場合は suspects2 (2スナップショット差分リーク比較) を実行
-        if (-not [string]::IsNullOrEmpty($beforeMatHprof) -and -not [string]::IsNullOrEmpty($afterMatHprof)) {
+        if ($beforeOk -and $afterOk) {
             Write-Host '  -> Eclipse MAT 前後差分比較 (suspects2) を実行中...' -ForegroundColor Cyan
             $rDiff = Invoke-EclipseMatCli -Installation $resolved -MatArguments @($afterMatHprof, ('-baseline=' + $beforeMatHprof), 'org.eclipse.mat.api:suspects2') -TimeoutMinutes $TimeoutMinutes
             if (-not $rDiff.Success) {
                 Write-Warning ("Eclipse MAT の suspects2 差分解析が非ゼロ終了しました (ExitCode={0})。単体レポートの前後比較で継続します。" -f $rDiff.ExitCode)
             }
-            $s2Zip  = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Leak_Suspects2.zip'
-            $cmpZip = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Compare.zip'
+            else {
+                $s2Zip = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Leak_Suspects_Delta.zip'
+            }
         }
 
         $sw.Stop()

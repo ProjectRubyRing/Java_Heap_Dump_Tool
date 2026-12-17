@@ -941,7 +941,7 @@ namespace JavaHeapDumpTool
         public long InstanceCount { get; set; }
         public long ShallowBytes { get; set; }
         public long RetainedBytes { get; set; }
-        public long ExtraMetricBytes { get; set; } // e.g., DirectByteBuffer native capacity
+        public long ExtraMetricBytes { get; set; } // e.g., observed DirectByteBuffer logical capacity (not native memory used)
         public string RiskLevel { get; set; }
         public string Detail { get; set; }
         public string Remediation { get; set; }
@@ -4991,11 +4991,13 @@ namespace JavaHeapDumpTool
                             ShallowBytes = cm.ShallowBytes,
                             RetainedBytes = cm.RetainedBytes,
                             ExtraMetricBytes = extra,
-                            RiskLevel = (extra >= 128L * 1024 * 1024 || cm.InstanceCount >= 2000) ? "HIGH" : "MEDIUM",
-                            Detail = extra > 0
-                                ? string.Format("DirectByteBuffer {0:N0} 件 / オフヒープ確保量 {1:N2} MB（ECSコンテナOOMKillリスク）", cm.InstanceCount, extra / (1024.0 * 1024.0))
+                            RiskLevel = n == "java.nio.DirectByteBuffer" ? "INFO" : (cm.InstanceCount >= 2000 ? "HIGH" : "MEDIUM"),
+                            Detail = n == "java.nio.DirectByteBuffer"
+                                ? string.Format("DirectByteBuffer {0:N0} 件 / 観測した論理容量の合計 {1:N2} MiB（ネイティブ実使用量は未測定）", cm.InstanceCount, extra / (1024.0 * 1024.0))
                                 : string.Format("ネイティブリソース保持クラス {0:N0} 件（ECSコンテナOOMKill/FD枯渇リスク）", cm.InstanceCount),
-                            Remediation = "Stream/Zip/Inflater/Deflaterのclose()漏れ、-XX:MaxDirectMemorySize設定、ECSタスクメモリ上限余裕度を確認してください。"
+                            Remediation = n == "java.nio.DirectByteBuffer"
+                                ? "BufferPoolMXBean の direct / mapped の MemoryUsed とコンテナ実メモリ使用量を同じ時間帯で確認してください。"
+                                : "Stream/Zip/Inflater/Deflaterのclose()漏れとECSコンテナメモリの余裕を確認してください。"
                         });
                     }
                 }

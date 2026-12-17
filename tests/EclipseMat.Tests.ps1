@@ -1,0 +1,89 @@
+#Requires -Version 5.1
+$ErrorActionPreference = 'Stop'
+$repo = Split-Path -Parent $PSScriptRoot
+$mat = Import-Module (Join-Path $repo 'src/powershell/EclipseMatRunner.psm1') -Force -PassThru
+Import-Module (Join-Path $repo 'src/powershell/EngineLoader.psm1') -Force
+Initialize-HeapDumpEngine -CoreSourceDir (Join-Path $repo 'src/core')
+
+function Assert-Case($Pass, $Description) {
+    if (-not $Pass) { throw $Description }
+    Write-Host "PASS: $Description"
+}
+
+function Write-Report($Path, $Html) {
+    $z = [IO.Compression.ZipFile]::Open($Path, [IO.Compression.ZipArchiveMode]::Create)
+    try {
+        $writer = New-Object IO.StreamWriter($z.CreateEntry('index.html').Open())
+        try { $writer.Write($Html) } finally { $writer.Dispose() }
+    } finally { $z.Dispose() }
+}
+
+Add-Type -AssemblyName System.IO.Compression
+Add-Type -AssemblyName System.IO.Compression.FileSystem
+$dir = Join-Path ([IO.Path]::GetTempPath()) ('heap-mat-tests-' + [Guid]::NewGuid().ToString('N'))
+New-Item -ItemType Directory -Path $dir | Out-Null
+try {
+    $before = Join-Path $dir 'sample before.hprof'
+    $after = Join-Path $dir 'sample after.hprof'
+    $old = Join-Path $dir 'old.hprof'
+    [IO.File]::WriteAllText($before, 'before')
+    [IO.File]::WriteAllText($after, 'after')
+    [IO.File]::WriteAllText($old, 'older')
+    $pair = & $mat {
+        param($b, $a, $o)
+        $items = @(
+            [pscustomobject]@{ SourceType='HPROF'; Phase='After'; FilePath=$o; CaptureGroup='A'; HasReliableTimestamp=$true; TimestampUtc=[datetime]'2026-01-01T01:00:00Z' }
+            [pscustomobject]@{ SourceType='HPROF'; Phase='Before'; FilePath=$b; CaptureGroup='A'; HasReliableTimestamp=$true; TimestampUtc=[datetime]'2026-01-01T00:00:00Z' }
+            [pscustomobject]@{ SourceType='HPROF'; Phase='After'; FilePath=$a; CaptureGroup='A'; HasReliableTimestamp=$true; TimestampUtc=[datetime]'2026-01-01T02:00:00Z' }
+        )
+        $r = [pscustomobject]@{ Snapshots=$items; BeforeSnapshotIndex=1; AfterSnapshotIndex=2 }
+        $valid = Select-EclipseMatSnapshots $r
+        $items[2].CaptureGroup = 'B'
+        $badGroup = Select-EclipseMatSnapshots $r
+        $items[2].CaptureGroup = 'A'
+        $items[2].TimestampUtc = $items[1].TimestampUtc
+        $badClock = Select-EclipseMatSnapshots $r
+        $items[2].CaptureGroup = ''
+        $items[1].CaptureGroup = ''
+        $items[2].HasReliableTimestamp = $false
+        $items[1].HasReliableTimestamp = $false
+        $noMeta = Select-EclipseMatSnapshots $r
+        $singleton = Select-EclipseMatSnapshots ([pscustomobject]@{ Snapshots=@($items[1]); BeforeSnapshotIndex=0; AfterSnapshotIndex=0 })
+        [pscustomobject]@{ Valid=$valid; BadGroup=$badGroup; BadClock=$badClock; NoMeta=$noMeta; Singleton=$singleton }
+    } $before $after $old
+    Assert-Case ($pair.Valid.After.FilePath -eq $after -and $pair.Valid.Before.FilePath -eq $before) 'MAT uses the validated main comparison endpoints'
+    Assert-Case ($null -eq $pair.BadGroup.Before -and $null -eq $pair.BadGroup.After) 'Do not compare a different capture group'
+    Assert-Case ($null -eq $pair.BadClock.Before -and $null -eq $pair.BadClock.After) 'Do not compare equal or reversed reliable acquisition times'
+    Assert-Case ($pair.NoMeta.Before.FilePath -eq $before -and $pair.NoMeta.After.FilePath -eq $after) 'Same-kind pairs without metadata remain usable'
+    Assert-Case ($null -ne $pair.Singleton.Before -and $null -eq $pair.Singleton.After) 'An input labeled Before is not renamed to After'
+
+    $private = Join-Path $dir 'private'
+    New-Item -ItemType Directory -Path $private | Out-Null
+    $prepared = & $mat { param($p, $w) Prepare-HprofForMatWorkspace $p $w 'before' } $before $private
+    Assert-Case ((Split-Path -Parent $prepared) -eq $private -and [IO.File]::ReadAllText($prepared) -eq 'before') 'Run MAT on a private workspace input, not on the source path'
+    $stale = Join-Path $private 'before_sample before-stale_Leak_Suspects_Delta.zip'
+    [IO.File]::WriteAllText($stale, '')
+    $none = & $mat { param($p) Find-MatReportZip $p '_Leak_Suspects_Delta.zip' } $prepared
+    Assert-Case (-not $none) 'Do not pick up an unrelated prefix-matching ZIP'
+    $delta = Join-Path $private 'before_sample before_Leak_Suspects_Delta.zip'
+    Write-Report $delta '<html><h2>Problem Suspect 1</h2><p>Retains 1024 bytes</p></html>'
+    $found = & $mat { param($p) Find-MatReportZip $p '_Leak_Suspects_Delta.zip' } $prepared
+    Assert-Case ($found -eq $delta) 'Find the official MAT suspects2 output name'
+
+    $br = Join-Path $dir 'before-components.zip'
+    $ar = Join-Path $dir 'after-components.zip'
+    $opaque = Join-Path $dir 'unrecognized.zip'
+    Write-Report $br '<table><tr><th>Class</th><th>Shallow Heap</th></tr><tr><td>example.Payload</td><td>400</td></tr><tr><td>example.Common</td><td>500</td></tr></table>'
+    Write-Report $ar '<table><tr><th>Class</th><th>Retained Heap</th></tr><tr><td>example.Payload</td><td>1600</td></tr></table><table><tr><th>Class</th><th>Shallow Heap</th></tr><tr><td>example.Common</td><td>750</td></tr></table>'
+    Write-Report $opaque '<html><p>Unexpected layout</p></html>'
+    $report = [JavaHeapDumpTool.EclipseMatReportParser]::BuildComparison('', '', 'b', 'a', '', '', $br, '', '', $ar, $delta, '', 0)
+    Assert-Case ($report.HasSuspects2Comparison -and $report.Suspects.Count -eq 1) 'Read a recognized suspects2 report'
+    $payload = @($report.Components | Where-Object { $_.ComponentName -eq 'example.Payload' })
+    $common = @($report.Components | Where-Object { $_.ComponentName -eq 'example.Common' })
+    Assert-Case ($payload.Count -eq 2 -and @($payload | Where-Object HasDelta).Count -eq 0) 'Never subtract retained and shallow heap or treat an unlisted component as zero'
+    Assert-Case ($common.Count -eq 1 -and $common[0].HasDelta -and $common[0].DeltaBytes -eq 250) 'Subtract matched measurements'
+    $unknown = [JavaHeapDumpTool.EclipseMatReportParser]::BuildComparison('', '', '', '', '', '', '', '', '', '', $opaque, '', 0)
+    Assert-Case (-not $unknown.HasData -and -not $unknown.HasSuspects2Comparison) 'Unknown report format is not proof that no leak suspects exist'
+} finally {
+    Remove-Item -LiteralPath $dir -Recurse -Force
+}

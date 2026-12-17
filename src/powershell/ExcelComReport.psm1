@@ -1574,7 +1574,7 @@ function Export-HeapAnalysisExcelCom {
             @('WAR 自動判別 (ModuleClassLoader)', 'JBoss EAP 8.1.9 の org.jboss.modules.ModuleClassLoader から deployment.<app>.war を自動解決。', 'WAR:<app.war> レイヤーの増加・高Retainedはアプリコード修正で直接解決可能。', '同一WARのModuleClassLoaderが2個以上ある場合は再デプロイ時のClassLoaderリーク(CRITICAL)。'),
             @('ThreadLocal リーク (Undertow)', 'JBoss Undertowのプールスレッド(default task-*)は常駐するため、ThreadLocal.remove()漏れが永続リークとなる。', 'Workerスレッド上のWARクラス残存・Stale Entry検出時は即修正対象。', 'Servlet Filter / JAX-RS ContainerResponseFilter / CDI Interceptor の finally で必ず remove() を呼ぶ。'),
             @('Static / Collection リーク', 'WARクラスの static Map / List / Cache や @ApplicationScoped Bean に上限・TTLなしで要素が蓄積するパターン。', '06_Static保持_コレクション分析で要素数・空きスロット率・保持元フィールドを確認。', 'Caffeine / Infinispan 等のサイズ上限・有効期限付きキャッシュへ置換する。'),
-            @('ECS コンテナ OOMKill 対策', 'ヒープ以外(DirectByteBuffer / Metaspace / Native / Thread Stack)の増大でコンテナメモリ上限を超過しSIGKILL(Exit 137)される。', '07_JBoss_WAR特化診断の DirectByteBuffer容量、Zip/Inflater/Stream残存数を確認。', '-XX:MaxRAMPercentage=60〜75% かつ -XX:MaxDirectMemorySize を明示設定し、Stream/Zipのclose漏れを排除する。')
+            @('ECS コンテナ OOMKill 対策', 'ヒープ以外(DirectByteBuffer / Metaspace / Native / Thread Stack)の増大でコンテナメモリ上限を超過しSIGKILL(Exit 137)される。', '07_JBoss_WAR特化診断の論理容量は参考値。BufferPoolMXBean の MemoryUsed とコンテナ実メモリ使用量を照合。', '固定 -Xmx を含めたメモリ配分を確認し、実測に基づき必要な場合だけ調整する。')
         )
         $guideRowCount = Get-ComSafeCount $guideRows
         $mat9 = New-Object 'object[,]' $guideRowCount, 4
@@ -1740,7 +1740,7 @@ function Export-HeapAnalysisExcelCom {
                     $mat10[$i, 2] = Protect-ExcelCellText $ci.ComponentName
                     $mat10[$i, 3] = $(if ($ci.HasBefore) { ConvertTo-MbValue $ci.BeforeBytes } else { 'N/A' })
                     $mat10[$i, 4] = $(if ($ci.HasAfter) { ConvertTo-MbValue $ci.AfterBytes } else { 'N/A' })
-                    $mat10[$i, 5] = ConvertTo-MbValue $ci.DeltaBytes
+                    $mat10[$i, 5] = $(if ($ci.HasDelta) { ConvertTo-MbValue $ci.DeltaBytes } else { 'N/A' })
                     $mat10[$i, 6] = $(if ($ci.HasAfterShare) { $ci.AfterSharePercent / 100.0 } else { 'N/A' })
                     $noteStr = if ([string]::IsNullOrEmpty($ci.DetailNote)) { $ci.Status } else { ("{0} ({1})" -f $ci.Status, $ci.DetailNote) }
                     $mat10[$i, 7] = Protect-ExcelCellText $noteStr
