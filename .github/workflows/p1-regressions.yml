@@ -42,10 +42,12 @@ jobs:
         run: |
           $ErrorActionPreference = 'Stop'
           $testHost = Join-Path $PSHOME 'powershell.exe'
+          $failures = @()
           & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1
-          if ($LASTEXITCODE -ne 0) { throw "TwoFileComparison.Tests.ps1 exited with code $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { $failures += "TwoFileComparison.Tests.ps1 exited with code $LASTEXITCODE" }
           & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tests\HeapDumpTool.Tests.ps1 -ExcelEngine OpenXml
-          if ($LASTEXITCODE -ne 0) { throw "HeapDumpTool.Tests.ps1 exited with code $LASTEXITCODE" }
+          if ($LASTEXITCODE -ne 0) { $failures += "HeapDumpTool.Tests.ps1 exited with code $LASTEXITCODE" }
+          if ($failures.Count -gt 0) { throw ($failures -join [Environment]::NewLine) }
 
   powershell-core:
     runs-on: windows-latest
