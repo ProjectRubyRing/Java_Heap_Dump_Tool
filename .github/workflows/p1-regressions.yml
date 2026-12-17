@@ -13,10 +13,14 @@ jobs:
     runs-on: windows-latest
     steps:
       - uses: actions/checkout@v4
+        id: checkout
       - name: PowerShell 5.1 leak and capture regressions
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
+          $testHost = Join-Path $PSHOME 'powershell.exe'
+          # A script invoked in-process may leave LASTEXITCODE unset or stale.
+          $failures = @()
           foreach ($test in @(
             '.\tests\LeakEvidence.Tests.ps1',
             '.\tests\GraphRetention.Tests.ps1',
@@ -27,16 +31,20 @@ jobs:
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1'
           )) {
-            & $test
-            if ($LASTEXITCODE -ne 0) { throw "$test exited with code $LASTEXITCODE" }
+            Write-Host "Running $test"
+            & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test
+            if ($LASTEXITCODE -ne 0) { $failures += "$test exited with code $LASTEXITCODE" }
           }
+          if ($failures.Count -gt 0) { throw ($failures -join [Environment]::NewLine) }
       - name: PowerShell 5.1 existing comparison suite
+        if: ${{ !cancelled() && steps.checkout.outcome == 'success' }}
         shell: powershell
         run: |
           $ErrorActionPreference = 'Stop'
-          .\tests\TwoFileComparison.Tests.ps1
+          $testHost = Join-Path $PSHOME 'powershell.exe'
+          & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1
           if ($LASTEXITCODE -ne 0) { throw "TwoFileComparison.Tests.ps1 exited with code $LASTEXITCODE" }
-          .\tests\HeapDumpTool.Tests.ps1 -ExcelEngine OpenXml
+          & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File .\tests\HeapDumpTool.Tests.ps1 -ExcelEngine OpenXml
           if ($LASTEXITCODE -ne 0) { throw "HeapDumpTool.Tests.ps1 exited with code $LASTEXITCODE" }
 
   powershell-core:
@@ -47,6 +55,9 @@ jobs:
         shell: pwsh
         run: |
           $ErrorActionPreference = 'Stop'
+          $testHost = Join-Path $PSHOME 'pwsh.exe'
+          # A script invoked in-process may leave LASTEXITCODE unset or stale.
+          $failures = @()
           foreach ($test in @(
             '.\tests\LeakEvidence.Tests.ps1',
             '.\tests\GraphRetention.Tests.ps1',
@@ -57,9 +68,11 @@ jobs:
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1'
           )) {
-            & $test
-            if ($LASTEXITCODE -ne 0) { throw "$test exited with code $LASTEXITCODE" }
+            Write-Host "Running $test"
+            & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test
+            if ($LASTEXITCODE -ne 0) { $failures += "$test exited with code $LASTEXITCODE" }
           }
+          if ($failures.Count -gt 0) { throw ($failures -join [Environment]::NewLine) }
 
   linux-capture-disk:
     runs-on: ubuntu-latest
