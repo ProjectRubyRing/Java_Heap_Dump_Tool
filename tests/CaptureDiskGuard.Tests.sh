@@ -12,8 +12,17 @@ case "$2" in
     VM.flags) printf '%s\n' "$FLAGS"; exit "${FLAGS_EXIT:-0}" ;;
     GC.heap_dump)
         touch "$DUMP_CALLED"
-        [ "${CAPTURE_STUB_MODE:-}" != nodump ] || exit 0
-        printf '%s' "${DUMP_CONTENT:-dummy}" > "$3" ;;
+        echo "123:"
+        echo "Dumping heap to $3 ..."
+        case "${CAPTURE_STUB_MODE:-}" in
+            nodump) echo "Unable to create $3: Permission denied"; exit 0 ;;
+            # Real HotSpot behaviour when the disk fills mid-write: a truncated
+            # file remains and jcmd still exits 0.
+            incomplete) printf '%s' 'partial' > "$3"; echo 'Dump file is incomplete: No space left on device'; exit 0 ;;
+            nomessage) printf '%s' "${DUMP_CONTENT:-dummy}" > "$3"; exit 0 ;;
+        esac
+        printf '%s' "${DUMP_CONTENT:-dummy}" > "$3"
+        echo "Heap dump file created [7 bytes in 0.001 secs]" ;;
     GC.class_histogram)
         if [ "${CAPTURE_STUB_MODE:-}" = nototal ]; then echo 'Incomplete histogram'; exit 0; fi
         printf '%s\n' 'num #instances #bytes class name' '1: 1 16 example.Test' 'Total 1 16' ;;
@@ -83,3 +92,14 @@ CAPTURE_STUB_MODE=nodump sh "$ROOT/scripts/ecs/capture_in_container.sh" before h
 bad=("$TMP/no-dump/"*.gz "$TMP/no-dump"/.heap-capture.*)
 [[ $rc == 1 && ${#bad[@]} == 0 ]]
 echo 'PASS jcmd success without dump publishes nothing'
+for mode in incomplete nomessage; do
+    rc=0
+    CAPTURE_STUB_MODE=$mode sh "$ROOT/scripts/ecs/capture_in_container.sh" before hprof "$TMP/$mode" >"$TMP/log" 2>&1 || rc=$?
+    bad=("$TMP/$mode/"*.gz "$TMP/$mode"/.heap-capture.*)
+    if [[ $rc != 1 || ${#bad[@]} != 0 ]]; then
+        cat "$TMP/log"
+        echo "FAIL $mode: expected rc=1 and no artifacts, got rc=$rc" >&2
+        exit 1
+    fi
+    echo "PASS jcmd exit 0 with $mode dump publishes nothing"
+done

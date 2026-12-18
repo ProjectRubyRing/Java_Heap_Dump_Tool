@@ -193,7 +193,8 @@ $taskName = $TaskId.Split('/')[-1]
 if ($taskName -notmatch '^[a-zA-Z0-9-]+$') { throw '-TaskId の末尾が有効なタスクIDではありません。' }
 if ($Label -match '[<>:"/\\|?*\x00-\x1f]') { throw '-Label にファイル名として使えない文字が含まれています。' }
 $taskShort = if ($taskName.Length -gt 8) { $taskName.Substring(0, 8) } else { $taskName }
-$ts = Get-Date -Format 'yyyyMMdd_HHmmss'
+# capture_in_container.sh (date -u) と同じく UTC で命名する。解析側はファイル名の日時を UTC として扱う。
+$ts = [DateTime]::UtcNow.ToString('yyyyMMdd_HHmmss', [Globalization.CultureInfo]::InvariantCulture)
 $phaseLower = $Phase.ToLowerInvariant()
 $suffix = if (-not [string]::IsNullOrEmpty($Label)) { "_$Label" } else { '' }
 $baseName = "{0}_{1}_{2}{3}_{4}" -f $ts, $phaseLower, $taskShort, $suffix, [Guid]::NewGuid().ToString('N').Substring(0, 12)
@@ -340,7 +341,18 @@ printf 'Free space on %s: %s bytes (estimated requirement: %s bytes)\n' "$dump_d
 if [ "$free_bytes" -lt "$required_bytes" ]; then printf '%s\n' 'ERR: Insufficient free space' >&2; exit 3; fi
 if ! command -v gzip >/dev/null 2>&1; then printf '%s\n' 'ERR: gzip not found' >&2; exit 3; fi
 printf 'Capturing heap dump from PID=%s to %s ...\n' "$PID" "$raw"
-jcmd "$PID" GC.heap_dump "$raw"
+# jcmd exits 0 even for "Unable to create" and "Dump file is incomplete"
+# (disk exhausted mid-write leaves a truncated file). Require its completion line.
+if ! dump_log=$(jcmd "$PID" GC.heap_dump "$raw" 2>&1); then
+    printf '%s\n' "$dump_log" >&2; printf '%s\n' 'ERR: GC.heap_dump failed' >&2; exit 1
+fi
+printf '%s\n' "$dump_log"
+case "$dump_log" in
+    *"Dump file is incomplete"*|*"Unable to create"*)
+        printf '%s\n' 'ERR: GC.heap_dump reported an incomplete or failed dump' >&2; exit 1 ;;
+    *"Heap dump file created"*) ;;
+    *) printf '%s\n' 'ERR: GC.heap_dump completion message not found' >&2; exit 1 ;;
+esac
 if [ ! -s "$raw" ]; then printf '%s\n' 'ERR: No nonempty heap dump was written' >&2; exit 1; fi
 gzip -1 -f "$raw"
 ls -lh "$gz"

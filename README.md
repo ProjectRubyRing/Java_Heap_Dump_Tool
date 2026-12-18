@@ -71,7 +71,7 @@ Java_Heap_Dump_Tool/
 ├── scripts/
 │   ├── ecs/
 │   │   ├── Capture-EcsHeapDump.ps1      # Windows 11 から ECS Exec でダンプ取得＆S3 回収する補助スクリプト
-│   │   └── capture_in_container.sh      # ECS コンテナ内で直接実行できる bash ダンプ取得ヘルパー
+│   │   └── capture_in_container.sh      # ECS コンテナ内で直接実行できる POSIX sh ダンプ取得ヘルパー
 │   └── test/
 │       ├── Generate-SampleData.ps1      # Windows 11 用サンプルデータ生成＆動作確認スクリプト (JDK 不要でも動作)
 │       ├── LeakSimulator.java           # OpenJDK 21 実機シミュレータ (JBoss WAR 各種リーク再現)
@@ -302,6 +302,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 同梱の `scripts\ecs\Capture-EcsHeapDump.ps1` を使うと、JBoss EAP 8.1.9 の JVM PID 自動検出・ディスク空き容量チェック・`gzip -1` 圧縮・S3 経由回収を定型化できます。
 
 ダンプの必要空き容量は、指定した最低容量と `2 × MaxHeapSize + 256 MiB` の大きいほうを目安にします（gzip 完了までは未圧縮ファイルと圧縮ファイルが同居するため）。`VM.flags -all` や `df` から値を確認できない場合はダンプを開始しません。この計算は目安であり、HPROF のサイズや取得中の空き容量を保証するものではありません。
+
+`jcmd GC.heap_dump` は作成失敗や書き込み途中の容量不足（`Dump file is incomplete`）でも終了コード 0 を返すため、両スクリプトとも jcmd の完了メッセージ `Heap dump file created` を確認できない場合は不完全なダンプを公開・アップロードせずに失敗終了します。出力ファイル名の日時（`YYYYMMDD_HHMMSS`）は、`Capture-EcsHeapDump.ps1`・`capture_in_container.sh` とも UTC です。
 
 ```powershell
 # 1) 試験前 (ベースライン): ヒストグラム + HPROF 取得
