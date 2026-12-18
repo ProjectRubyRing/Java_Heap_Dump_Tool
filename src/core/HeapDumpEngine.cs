@@ -1624,14 +1624,10 @@ namespace JavaHeapDumpTool
                                     }
                                     break;
                                 default:
-                                    // Unknown sub-record: its length is not knowable, so the
-                                    // rest of this segment cannot be parsed. Skip to the segment
-                                    // end and continue with the remaining segments (the graph
-                                    // pass does the same); the warning discloses that this
-                                    // segment's statistics are partial.
-                                    result.Warnings.Add(string.Format("Unknown heap sub-record 0x{0:X2} at offset {1}; skipped remainder of segment.", subTag, reader.Position - 1));
-                                    if (endPos > reader.Position) reader.Skip(endPos - reader.Position);
-                                    break;
+                                    // The next boundary is unknown. A partial histogram would
+                                    // misreport omitted objects as released or newly allocated.
+                                    throw new InvalidDataException(string.Format(
+                                        "Unknown heap sub-record 0x{0:X2} at offset {1}.", subTag, reader.Position - 1));
                             }
                         }
                     }

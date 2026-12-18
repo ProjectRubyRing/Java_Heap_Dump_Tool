@@ -32,7 +32,44 @@ namespace JavaHeapDumpTool
                 BuildSheet10EclipseMatAnalysis(wb, report);
             }
 
+            if (report.JhatResult != null && report.JhatResult.HasData)
+                BuildJhatSheet(wb, report.JhatResult);
+
             wb.Save(outputPath);
+        }
+
+        private static void BuildJhatSheet(OpenXmlWorkbookWriter wb, JhatComparison data)
+        {
+            XlsxSheet ws = wb.AddSheet(JhatComparison.SheetName, "35736B");
+            int columns = data.ClassHeaders.Length;
+            WriteBanner(ws, data.Title, data.Subtitle, columns);
+            WriteSectionBar(ws, 3, JhatComparison.Note, columns);
+            WriteJhatTable(ws, 4, data.SummaryHeaders, data.SummaryRows);
+            WriteSectionBar(ws, 11, data.Section, columns);
+            WriteJhatTable(ws, 12, data.ClassHeaders, data.ClassRows);
+            for (int c = 0; c < columns; c++) ws.SetColumnWidth(c + 1, JhatComparison.Widths[c]);
+            ws.FreezeRow = 12;
+            ws.FreezeCol = 1;
+            ws.AutoFilterRange = "A12:K" + (12 + data.ClassRows.GetLength(0));
+        }
+
+        private static void WriteJhatTable(XlsxSheet ws, int headerRow, string[] headers, object[,] rows)
+        {
+            ws.SetRowHeight(headerRow, 28);
+            for (int c = 0; c < headers.Length; c++)
+                ws.SetCell(headerRow, c + 1, headers[c], XlsxCellStyle.TableHeader);
+            for (int i = 0; i < rows.GetLength(0); i++)
+            {
+                bool zebra = (i % 2) == 1;
+                for (int c = 0; c < headers.Length; c++)
+                {
+                    object value = rows[i, c];
+                    XlsxCellStyle style = zebra ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt;
+                    if (value is string) style = zebra ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText;
+                    else if (c == 8) style = zebra ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent;
+                    ws.SetCell(headerRow + i + 1, c + 1, value, style);
+                }
+            }
         }
 
         private static double ToMb(long bytes)

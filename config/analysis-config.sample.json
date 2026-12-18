@@ -67,7 +67,8 @@
     "criticalLeakScoreThreshold": 75,
     "highLeakScoreThreshold": 55,
     "mediumLeakScoreThreshold": 35,
-    "eclipseMatPath": ""
+    "eclipseMatPath": "",
+    "java8Path": ""
   },
   "report": {
     "excelEngine": "Com",

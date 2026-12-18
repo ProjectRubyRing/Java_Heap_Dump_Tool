@@ -164,6 +164,7 @@ namespace JavaHeapDumpTool
         public List<ExecutiveFinding> Findings { get; set; }
         public List<TimeSeriesClassRow> LeakSuspects { get; set; }
         public List<TimeSeriesClassRow> TimeSeriesRows { get; set; }
+        public JhatComparison JhatResult { get; set; }
         public EclipseMatComparisonResult EclipseMatResult { get; set; }
 
         public CombinedAnalysisReport()

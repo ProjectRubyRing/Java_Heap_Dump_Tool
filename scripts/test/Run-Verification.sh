@@ -52,6 +52,7 @@ cat > "${WORK_DIR}/harness/VerifyHarness.csproj" <<EOF
     <Compile Include="${REPO_ROOT}/src/core/OpenXmlWorkbookWriter.cs" />
     <Compile Include="${REPO_ROOT}/src/core/OpenXmlReportBuilder.cs" />
     <Compile Include="${REPO_ROOT}/src/core/EclipseMatParser.cs" />
+    <Compile Include="${REPO_ROOT}/src/core/JhatComparison.cs" />
   </ItemGroup>
 </Project>
 EOF
@@ -273,8 +274,14 @@ with zipfile.ZipFile(xlsx_path, 'r') as z:
     print(f"  [PASS] All 9 worksheets present: {sheets}")
 
     charts = [n for n in names if n.startswith('xl/charts/chart')]
-    assert len(charts) == 2, f"Expected 2 charts, got {len(charts)}"
-    print(f"  [PASS] Embedded native charts present: {charts}")
+    # The mixed histogram / HPROF series must not join unlike measurements.
+    assert len(charts) == 1 and b'<c:barChart>' in z.read(charts[0]), charts
+    print("  [PASS] Mixed sources show the suspect chart only")
+
+with zipfile.ZipFile(os.path.join(os.path.dirname(xlsx_path), "TwoFile_HeapLeakReport.xlsx")) as z:
+    charts = [z.read(n) for n in z.namelist() if n.startswith('xl/charts/chart')]
+    assert len(charts) == 2 and any(b'<c:lineChart>' in x for x in charts) and any(b'<c:barChart>' in x for x in charts)
+    print("  [PASS] Comparable HPROFs show both trend and suspect charts")
 
 # 2. Verify all .ps1 / .psm1 files have UTF-8 BOM, CRLF, and no PS7-only syntax
 ps_files = []

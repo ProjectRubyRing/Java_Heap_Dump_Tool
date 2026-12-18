@@ -780,6 +780,8 @@ function Invoke-OnStaThread {
         $rs.Open()
         $ps = [powershell]::Create()
         $ps.Runspace = $rs
+        # A fresh STA runspace has no access to the caller's form builders.
+        [void]$ps.AddCommand('Import-Module').AddParameter('Name', $PSCommandPath).AddStatement()
         [void]$ps.AddScript($ScriptBlock.ToString())
         foreach ($arg in @($ArgumentList)) {
             [void]$ps.AddArgument($arg)

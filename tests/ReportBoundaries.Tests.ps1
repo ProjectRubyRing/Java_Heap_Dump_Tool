@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
@@ -53,6 +53,17 @@ try {
     $many = $same + @([pscustomobject]@{ BaseDir = 'back/taskB/perf' })
     Expect-Rejection { Assert-ZipSingleCaptureGroup -SelectedTargets $many } '*ZIP*' 'different ZIP source groups cannot be combined'
     Expect-Rejection { & $entry @common -ZipPath (Join-Path $root 'capture.zip') -AfterFiles $after -OutputPath $out } '*ZIP*' 'ZIP and direct files cannot be merged implicitly'
+
+    $com = Import-Module (Join-Path $repo 'src/powershell/ExcelComReport.psm1') -PassThru -Force
+    & $com {
+        $cell = [pscustomobject]@{ Value2 = $null }
+        $wrapped = [psobject]::AsPSObject([long]1234)
+        Set-ExcelCellValueSafe -TargetRange $cell -Value $wrapped
+        if ($cell.Value2 -ne 1234) { throw 'Wrapped numeric COM value was lost' }
+        foreach ($name in '=formula', '+formula', '-formula', '@formula') {
+            if (-not (Protect-ExcelCellText $name).StartsWith("'")) { throw 'Unsafe Excel text' }
+        }
+    }
 
     $w = New-Object JavaHeapDumpTool.OpenXmlWorkbookWriter('Arial')
     $sheet = $w.AddSheet('Report', 'FF556677')

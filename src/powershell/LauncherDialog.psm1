@@ -1,5 +1,6 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
+Import-Module (Join-Path $PSScriptRoot 'Java8JhatRunner.psm1') -Scope Local
 
 function Get-LauncherSafeCount {
     param($Value)
@@ -188,6 +189,12 @@ function Format-AnalyzerCommandPreview {
         $tokens.Add((Format-PowerShellSingleQuoted $eclipseMatPath))
     }
 
+    $java8Path = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $Parameters -Name 'Java8Path' -Default ''))
+    if (-not [string]::IsNullOrEmpty($java8Path)) {
+        $tokens.Add('-Java8Path')
+        $tokens.Add((Format-PowerShellSingleQuoted $java8Path))
+    }
+
     $outputPath = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $Parameters -Name 'OutputPath' -Default ''))
     if (-not [string]::IsNullOrEmpty($outputPath)) {
         $tokens.Add('-OutputPath')
@@ -372,6 +379,8 @@ function Invoke-LauncherOnStaThread {
         $rs.Open()
         $ps = [powershell]::Create()
         $ps.Runspace = $rs
+        # A fresh STA runspace has no access to the caller's form builders.
+        [void]$ps.AddCommand('Import-Module').AddParameter('Name', $PSCommandPath).AddStatement()
         [void]$ps.AddScript($ScriptBlock.ToString())
         foreach ($arg in @($ArgumentList)) {
             [void]$ps.AddArgument($arg)
@@ -867,13 +876,28 @@ function New-AnalyzerLauncherForm {
     $lblEclipseMatHint.AutoSize = $true
     $lblEclipseMatHint.Anchor = $anchorLeft
 
+    $lblJava8 = New-Object System.Windows.Forms.Label
+    $lblJava8.Text = 'Java 8 パス (任意):'
+    $lblJava8.AutoSize = $true
+    $lblJava8.Anchor = $anchorLeft
+    $txtJava8Path = New-Object System.Windows.Forms.TextBox
+    $txtJava8Path.Anchor = $anchorLR
+    $toolTip.SetToolTip($txtJava8Path, 'Eclipse 同梱の JDK 8 のフルパス (-Java8Path)。例 C:\pleiades\java\8\bin\java.exe。JRE 単体は対象外です。')
+    $btnBrowseJava8 = New-Object System.Windows.Forms.Button
+    $btnBrowseJava8.Text = '参照...'
+    $btnBrowseJava8.Size = New-Object System.Drawing.Size(92, 26)
+    $btnBrowseJava8.Anchor = $anchorLeft
+    $lblJava8Hint = New-Object System.Windows.Forms.Label
+    $lblJava8Hint.AutoSize = $true
+    $lblJava8Hint.Anchor = $anchorLeft
+
     $chkForceRecompile = New-Object System.Windows.Forms.CheckBox
     $chkForceRecompile.Text = 'C# 解析エンジンを強制再コンパイルする (-ForceRecompile)'
     $chkForceRecompile.AutoSize = $true
     $chkForceRecompile.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkForceRecompile, 'キャッシュ DLL を無視して src\core\*.cs を再コンパイルします (-ForceRecompile)。')
 
-    $tlpAnalysis = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', 'A', 'A', 'A', 'A', 'A')
+    $tlpAnalysis = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A')
     $tlpAnalysis.Dock = [System.Windows.Forms.DockStyle]::Top
     $tlpAnalysis.AutoSize = $true
     $tlpAnalysis.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
@@ -893,7 +917,12 @@ function New-AnalyzerLauncherForm {
     $tlpAnalysis.Controls.Add($btnBrowseEclipseMat, 2, 4)
     $tlpAnalysis.Controls.Add($lblEclipseMatHint, 1, 5)
     $tlpAnalysis.SetColumnSpan($lblEclipseMatHint, 2)
-    $tlpAnalysis.Controls.Add($chkForceRecompile, 1, 6)
+    $tlpAnalysis.Controls.Add($lblJava8, 0, 6)
+    $tlpAnalysis.Controls.Add($txtJava8Path, 1, 6)
+    $tlpAnalysis.Controls.Add($btnBrowseJava8, 2, 6)
+    $tlpAnalysis.Controls.Add($lblJava8Hint, 1, 7)
+    $tlpAnalysis.SetColumnSpan($lblJava8Hint, 2)
+    $tlpAnalysis.Controls.Add($chkForceRecompile, 1, 8)
     $tlpAnalysis.SetColumnSpan($chkForceRecompile, 2)
     $grpAnalysis.Controls.Add($tlpAnalysis)
 
@@ -1115,6 +1144,9 @@ function New-AnalyzerLauncherForm {
         EclipseMatPathTextBox   = $txtEclipseMatPath
         BrowseEclipseMatButton  = $btnBrowseEclipseMat
         EclipseMatHintLabel     = $lblEclipseMatHint
+        Java8PathTextBox        = $txtJava8Path
+        BrowseJava8Button       = $btnBrowseJava8
+        Java8HintLabel          = $lblJava8Hint
         ForceRecompileCheckBox  = $chkForceRecompile
         OutputPathTextBox       = $txtOutputPath
         BrowseOutputButton      = $btnBrowseOutput
@@ -1162,19 +1194,23 @@ function New-AnalyzerLauncherForm {
         $st.PreviewTextBox.Text = Format-AnalyzerCommandPreview -Parameters $params
         $validation = Test-LauncherParameters -Parameters $params
         $matCheck = Test-LauncherEclipseMatPath -PathValue $params.EclipseMatPath
-        $st.EclipseMatHintLabel.Text = $matCheck.Message
-        if ($matCheck.State -eq 'Available') {
-            $st.EclipseMatHintLabel.ForeColor = [System.Drawing.Color]::FromArgb(20, 108, 67)
-        }
-        elseif ($matCheck.State -eq 'Missing') {
-            $st.EclipseMatHintLabel.ForeColor = [System.Drawing.Color]::FromArgb(180, 83, 9)
-        }
-        else {
-            $st.EclipseMatHintLabel.ForeColor = [System.Drawing.Color]::DimGray
+        $javaCheck = Resolve-Java8JhatInstallation -Path $params.Java8Path
+        foreach ($pair in @(@($matCheck, $st.EclipseMatHintLabel), @($javaCheck, $st.Java8HintLabel))) {
+            $check, $label = $pair
+            $label.Text = $check.Message
+            $label.ForeColor = switch ($check.State) {
+                'Available' { [System.Drawing.Color]::FromArgb(20, 108, 67) }
+                'Missing'   { [System.Drawing.Color]::FromArgb(180, 83, 9) }
+                default     { [System.Drawing.Color]::DimGray }
+            }
+            $st.ToolTip.SetToolTip($label, $label.Text)
         }
         if ($validation.IsValid) {
-            if ($matCheck.State -eq 'Missing') {
-                $st.StatusLabel.Text = ($validation.InfoMessage + ' (⚠ Eclipse MAT 未検出: 通常分析のみへフォールバック)')
+            $missing = @()
+            if ($matCheck.State -eq 'Missing') { $missing += 'Eclipse MAT' }
+            if ($javaCheck.State -eq 'Missing') { $missing += 'Java 8 jhat' }
+            if ($missing.Count -gt 0) {
+                $st.StatusLabel.Text = ('⚠ ' + ($missing -join ' / ') + ' 未検出。通常分析へフォールバックします。 ' + $validation.InfoMessage)
                 $st.StatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(180, 83, 9)
             }
             else {
@@ -1218,6 +1254,7 @@ function New-AnalyzerLauncherForm {
             $st.MaxGraphObjectsNumeric.Value = [decimal]22000000
             $st.MaxGraphObjectsNumeric.Enabled = $false
             $st.EclipseMatPathTextBox.Text = ''
+            $st.Java8PathTextBox.Text = ''
             $st.ForceRecompileCheckBox.Checked = $false
             $st.OutputPathTextBox.Text = ''
             $st.ExcelEngineCombo.SelectedIndex = 0
@@ -1267,7 +1304,9 @@ function New-AnalyzerLauncherForm {
     $chkMaxGraphObjects.Tag = $state
     $nudMaxGraphObjects.Tag = $state
     $txtEclipseMatPath.Tag = $state
+    $txtJava8Path.Tag = $state
     $btnBrowseEclipseMat.Tag = $state
+    $btnBrowseJava8.Tag = $state
     $chkForceRecompile.Tag = $state
     $txtOutputPath.Tag = $state
     $btnBrowseOutput.Tag = $state
@@ -1296,6 +1335,7 @@ function New-AnalyzerLauncherForm {
     $cmbAnalysisMode.Add_SelectedIndexChanged($onRefresh)
     $nudMaxGraphObjects.Add_ValueChanged($onRefresh)
     $txtEclipseMatPath.Add_TextChanged($onRefresh)
+    $txtJava8Path.Add_TextChanged($onRefresh)
     $chkForceRecompile.Add_CheckedChanged($onRefresh)
     $txtOutputPath.Add_TextChanged($onRefresh)
     $cmbExcelEngine.Add_SelectedIndexChanged($onRefresh)
@@ -1353,6 +1393,23 @@ function New-AnalyzerLauncherForm {
             }
             if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
                 $st.EclipseMatPathTextBox.Text = $dlg.SelectedPath
+            }
+        }
+        finally { $dlg.Dispose() }
+    })
+
+    $btnBrowseJava8.Add_Click({
+        param($sender, $e)
+        $st = $sender.Tag
+        $dlg = New-Object System.Windows.Forms.OpenFileDialog
+        try {
+            $dlg.Title = 'Eclipse 同梱の JDK 8 から java.exe を選択してください'
+            $dlg.Filter = 'Java 8 (java.exe, javaw.exe, jhat.exe)|java.exe;javaw.exe;jhat.exe|実行ファイル (*.exe)|*.exe'
+            $dlg.CheckFileExists = $true
+            $dir = Get-SafeParentDirectory (ConvertTo-TrimmedPath $st.Java8PathTextBox.Text)
+            $dlg.InitialDirectory = if ($dir) { $dir } else { $st.LastBrowseDir }
+            if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
+                $st.Java8PathTextBox.Text = $dlg.FileName
             }
         }
         finally { $dlg.Dispose() }
@@ -1592,6 +1649,7 @@ function New-AnalyzerLauncherForm {
             $initJson     = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'ExportJsonSummary' -Default $false)
             $initOpen     = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'OpenReport' -Default $false)
             $initMatPath  = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $InitialOptions -Name 'EclipseMatPath' -Default ''))
+            $initJava8Path = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $InitialOptions -Name 'Java8Path' -Default ''))
             $initRecomp   = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'ForceRecompile' -Default $false)
 
             $txtZipPath.Text = $initZip
@@ -1620,6 +1678,7 @@ function New-AnalyzerLauncherForm {
                 $nudMaxGraphObjects.Value = $clamped
             }
             $txtEclipseMatPath.Text = $initMatPath
+            $txtJava8Path.Text = $initJava8Path
             $chkForceRecompile.Checked = $initRecomp
 
             for ($i = 0; $i -lt $excelEngineKeys.Length; $i++) {
@@ -1722,6 +1781,7 @@ function Get-AnalyzerLauncherParameters {
         AnalysisMode       = $analysisMode
         MaxGraphObjects    = $maxGraphObjects
         EclipseMatPath     = (ConvertTo-TrimmedPath $st.EclipseMatPathTextBox.Text)
+        Java8Path          = (ConvertTo-TrimmedPath $st.Java8PathTextBox.Text)
         ForceRecompile     = [bool]$st.ForceRecompileCheckBox.Checked
         OutputPath         = (ConvertTo-TrimmedPath $st.OutputPathTextBox.Text)
         ExcelEngine        = $excelEngine
