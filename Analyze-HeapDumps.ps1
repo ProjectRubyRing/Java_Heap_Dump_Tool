@@ -19,15 +19,18 @@
 .PARAMETER InputDir
     .hprof / .hprof.gz / GC.class_histogram .txt を格納したフォルダパス。
     ファイル名から Before / During / After フェーズを自動判別します。
+    同種の 2 件が Before 同士または After 同士なら、ファイル名の日時が古い方を比較基準にします。
 
 .PARAMETER BeforeFiles
     試験前 (ベースライン) の .hprof または .txt ファイルパス (複数指定可)。
+    Before 同士の 2 時点比較では、この引数に両方のファイルを指定できます。
 
 .PARAMETER DuringFiles
     試験中 (ピーク/負荷中) の .hprof または .txt ファイルパス (複数指定可)。
 
 .PARAMETER AfterFiles
     試験後 (クールダウン/GC後) の .hprof または .txt ファイルパス (複数指定可)。
+    After 同士の 2 時点比較では、この引数に両方のファイルを指定できます。
 
 .PARAMETER ManifestPath
     スナップショット順序・フェーズを明示定義する JSON マニフェストのパス。
@@ -305,7 +308,7 @@ try {
     }
 
     $zipInputByPath = @{}
-    $isCrossFolderAfterPair = $false
+    $isCrossFolderPair = $false
     if (-not [string]::IsNullOrEmpty($effectiveZipPath)) {
         if ($effectiveInputDir -or $effectiveManifestPath -or (Get-SafeCount $effectiveBeforeFiles) -gt 0 -or
             (Get-SafeCount $effectiveDuringFiles) -gt 0 -or (Get-SafeCount $effectiveAfterFiles) -gt 0) {
@@ -338,7 +341,7 @@ try {
         }
 
         Assert-ZipSingleCaptureGroup -SelectedTargets $selectedZipItems
-        $isCrossFolderAfterPair = @($selectedZipItems | ForEach-Object { $_.BaseDir } | Sort-Object -Unique).Count -gt 1
+        $isCrossFolderPair = @($selectedZipItems | ForEach-Object { $_.BaseDir } | Sort-Object -Unique).Count -gt 1
         $didStartWork = $true
         Write-Host ("選択された {0} 件を ZIP から一時展開しています..." -f (Get-SafeCount $selectedZipItems)) -ForegroundColor Cyan
         $zipExtract = Expand-ZipSelectedTargets -ZipPath $zipDiscovery.ZipPath -SelectedTargets @($selectedZipItems)
@@ -418,7 +421,7 @@ foreach ($path in $explicitFiles) {
 Write-Host ("検出された入力スナップショット: {0} 件" -f $inputCount) -ForegroundColor Green
 for ($i = 0; $i -lt $inputCount; $i++) {
     $it = $inputs[$i]
-    $role = if ($it.IsAfterPair) { 'After (元ラベル)' } else { $it.Phase }
+    $role = if ($it.PairPhase) { "$($it.PairPhase) (元ラベル)" } else { $it.Phase }
     Write-Host ("  [{0}] ({1,-6}) [{2,-9}] {3}" -f ($i + 1), $role, $it.SourceType, $it.FileName)
 }
 
@@ -489,7 +492,7 @@ for ($i = 0; $i -lt $inputCount; $i++) {
     $pct = [int](100.0 * $i / $inputCount)
     Write-Progress -Activity 'Java ヒープダンプ解析中' -Status ("[{0}/{1}] {2} ({3})" -f ($i + 1), $inputCount, $it.FileName, $it.SourceType) -PercentComplete $pct
 
-    $inputPhase = if ($it.IsAfterPair) { 'After' } else { $it.Phase }
+    $inputPhase = if ($it.PairPhase) { $it.PairPhase } else { $it.Phase }
     if ($it.SourceType -eq 'HPROF') {
         Write-Host ("  -> HPROF解析開始: {0} (Phase={1}, Mode={2})..." -f $it.FileName, $inputPhase, $aOpts.Mode)
         try {
@@ -497,7 +500,7 @@ for ($i = 0; $i -lt $inputCount; $i++) {
         }
         catch {
             # 元の例外 (スタックトレース・型) を InnerException として保持する
-            throw (New-Object System.Exception(("HPROF の解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message), $_.Exception))
+            throw (New-Object System.Exception(("HPROF の解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $inputPhase, $_.Exception.Message), $_.Exception))
         }
         $snap = [JavaHeapDumpTool.HistogramParser]::FromHprofResult($hRes)
         $snap.CaptureGroup = [string]$it.CaptureGroup
@@ -517,7 +520,7 @@ for ($i = 0; $i -lt $inputCount; $i++) {
             $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $inputPhase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
         }
         catch {
-            throw (New-Object System.Exception(("ヒストグラムの解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $it.Phase, $_.Exception.Message), $_.Exception))
+            throw (New-Object System.Exception(("ヒストグラムの解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $inputPhase, $_.Exception.Message), $_.Exception))
         }
         $snap.CaptureGroup = [string]$it.CaptureGroup
         $snap.HasReliableTimestamp = [bool]$it.HasManifestTimestamp
@@ -529,35 +532,48 @@ for ($i = 0; $i -lt $inputCount; $i++) {
 }
 Write-Progress -Activity 'Java ヒープダンプ解析中' -Completed
 
-$afterPairNote = ''
-if ($inputCount -eq 2 -and $inputs[0].IsAfterPair -and $inputs[1].IsAfterPair) {
-    if ($snapshotList[0].SourceType -eq 'HPROF') {
+$pairNote = ''
+if ($inputCount -eq 2 -and $inputs[0].PairPhase) {
+    $pairPhase = $inputs[0].PairPhase
+    $conflict = ''
+    if ($inputs[0].HasFileNameTimestamp -and $inputs[1].HasFileNameTimestamp) {
+        # Discovery already ordered both files by name. Preserve corroborating
+        # acquisition times in the audit sheet; never mix clocks between rows.
+        $orderEvidence = 'ファイル名の日時'
+        $bothVerified = $snapshotList[0].HasReliableTimestamp -and $snapshotList[1].HasReliableTimestamp
+        if ($bothVerified -and $snapshotList[0].TimestampUtc -ge $snapshotList[1].TimestampUtc) {
+            $source = if ($inputs[0].SourceType -eq 'HPROF') { 'HPROF ヘッダー' } else { 'マニフェスト' }
+            $conflict = ("{0}の採取時刻（{1:o} → {2:o}）と順序が一致しないため、ファイル名の日時を優先しました。" -f $source, $snapshotList[0].TimestampUtc, $snapshotList[1].TimestampUtc)
+            Write-Warning $conflict
+        }
+        if (-not $bothVerified -or $conflict) {
+            for ($j = 0; $j -lt 2; $j++) {
+                $snapshotList[$j].TimestampUtc = $inputs[$j].FileNameTimestampUtc
+                $snapshotList[$j].HasReliableTimestamp = $false
+            }
+        }
+    }
+    elseif ($inputs[0].SourceType -eq 'HPROF') {
         if (-not ($snapshotList[0].HasReliableTimestamp -and $snapshotList[1].HasReliableTimestamp)) {
-            throw 'After 同士の HPROF ヘッダーから比較順を確認できません。採取時刻を確認してください。'
+            throw "$pairPhase 同士の HPROF ヘッダーから比較順を確認できません。採取時刻を確認してください。"
         }
         $orderEvidence = 'HPROF ヘッダー'
     }
     elseif ($inputs[0].HasManifestTimestamp -and $inputs[1].HasManifestTimestamp) {
         $orderEvidence = 'マニフェストの採取時刻'
     }
-    elseif ($inputs[0].HasFileNameTimestamp -and $inputs[1].HasFileNameTimestamp -and
-            -not ($inputs[0].HasManifestTimestamp -or $inputs[1].HasManifestTimestamp)) {
-        $orderEvidence = 'ファイル名の日時（同じ時刻基準が前提）'
-    }
-    elseif ($isCrossFolderAfterPair -or $inputs[0].HasManifestTimestamp -or $inputs[1].HasManifestTimestamp -or
+    elseif ($isCrossFolderPair -or $inputs[0].HasManifestTimestamp -or $inputs[1].HasManifestTimestamp -or
             $inputs[0].HasFileNameTimestamp -or $inputs[1].HasFileNameTimestamp) {
-        throw 'After 同士の比較順を同じ基準で確認できません。両方のファイル名の日時、または両方の timestampUtc を確認してください。'
+        throw "$pairPhase 同士の比較順を同じ基準で確認できません。両方のファイル名の日時、または両方の timestampUtc を確認してください。"
     }
     else {
         $orderEvidence = 'ファイル更新日時（コピー時刻の可能性があるため要確認）'
     }
     if ($snapshotList[0].TimestampUtc -eq $snapshotList[1].TimestampUtc) {
-        throw 'After 同士の採取時刻が同時刻のため比較順を決められません。時刻を確認してください。'
+        throw "$pairPhase 同士の採取時刻が同時刻のため比較順を決められません。時刻を確認してください。"
     }
     if ($snapshotList[0].TimestampUtc -gt $snapshotList[1].TimestampUtc) {
-        $tmpSnapshot = $snapshotList[0]
-        $snapshotList[0] = $snapshotList[1]
-        $snapshotList[1] = $tmpSnapshot
+        $snapshotList.Reverse()
     }
     $pairNames = @()
     for ($j = 0; $j -lt 2; $j++) {
@@ -569,8 +585,7 @@ if ($inputCount -eq 2 -and $inputs[0].IsAfterPair -and $inputs[1].IsAfterPair) {
             $zipInputByPath[$pairSnapshot.FilePath]
         } else { $pairSnapshot.FileName })
     }
-    $afterPairNote = "元ラベルは両方 After です。${orderEvidence}で確認し、古い方を比較基準 Before ($($pairNames[0]))、新しい方を After ($($pairNames[1])) としました。同じ JVM・負荷条件での比較か確認してください。"
-    Write-Warning $afterPairNote
+    $pairNote = "元ラベルは両方 $pairPhase です。${orderEvidence}で確認し、古い方を比較基準 Before ($($pairNames[0]))、新しい方を After ($($pairNames[1])) としました。${conflict}同じ JVM・負荷条件での比較か確認してください。"
 }
 
 # 時系列比較＆リークスコアリング
@@ -597,9 +612,9 @@ if ($null -ne $cfgAnalysis) {
     if ($vMed -gt 0) { $sOpts.MediumThreshold = [int]$vMed }
 }
 
-$sOpts.IndependentCapturePair = $isCrossFolderAfterPair
+$sOpts.IndependentCapturePair = $isCrossFolderPair
 $report = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshotList, $sOpts)
-if ($afterPairNote) { $report.AnalysisNotes.Insert(0, $afterPairNote) }
+if ($pairNote) { $report.AnalysisNotes.Insert(0, $pairNote) }
 
 # 比較の基準 (Before) と比較対象 (After) にクラス行が 1 件もない場合は、比較結果が無意味 (全クラス解放/全クラス新規) になるため中止する
 if ((Get-SafeCount $report.Snapshots) -ge 2) {
@@ -618,7 +633,7 @@ if ([string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
         $effectiveEclipseMatPath = [string]$vMat
     }
 }
-if ($isCrossFolderAfterPair -and -not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
+if ($isCrossFolderPair -and -not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
     $report.AnalysisNotes.Add('異なる ZIP フォルダの参考比較では Eclipse MAT のリーク差分判定も実行しません。')
 }
 elseif (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {

@@ -60,6 +60,7 @@ Java_Heap_Dump_Tool/
 │   │   └── QueryListener.java           # jhat の解析モデルから HTTP を介さず集計値を出力
 │   └── powershell/
 │       ├── EngineLoader.psm1            # Add-Type コンパイル & SHA-256 DLL キャッシュローダー
+│       ├── SnapshotFileName.ps1         # 通常ファイル・ZIP 共通のフェーズ判定と日時の読み取り
 │       ├── InputDiscovery.psm1          # フォルダ自動探索・フェーズ推定・タイムスタンプ整列
 │       ├── ZipInputDiscovery.psm1       # ZIP 内ダンプ自動認識・Windows Forms 選択ダイアログ・一時展開
 │       ├── LauncherDialog.psm1          # 全 CLI 機能を選択・起動できる Windows Forms 実行設定ランチャーダイアログ
@@ -79,6 +80,7 @@ Java_Heap_Dump_Tool/
 │       └── Run-Verification.sh          # Linux/CI 向け OpenJDK 21 + C# 5.0 + XLSX 整合性検証スクリプト
 └── tests/
     ├── HeapDumpTool.Tests.ps1           # Windows PowerShell 5.1 向け統合テストスイート
+    ├── Chronology.Tests.ps1             # 同一フェーズの日時順と採取時刻の整合性チェック
     ├── TwoFileComparison.Tests.ps1      # 2ファイル (Before / After) 比較モードの回帰テスト (JDK・Excel 不要)
     ├── ZipInputDiscovery.Tests.ps1      # ZIP 自動認識・選択ダイアログ・E2E 検証テスト (JDK・Excel 不要)
     ├── Java8Jhat.Tests.ps1              # jhat の集計・警告・実行・Excel 出力の確認
@@ -157,7 +159,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 #### パターン C: 設定ファイル / マニフェスト JSON 利用
 
-採取時刻を照合できる場合、Before が After より新しいか同時刻の入力は停止し、範囲外の During はピーク集計から除外します。マニフェストの並び順と採取時刻が異なる場合は、明示されたフェーズと採取時刻で比較します。HPROF はヘッダーの採取時刻、ヒストグラムはマニフェストの `timestampUtc` を使用します。ファイル名や更新日時は推定用であり、確定時刻ではありません。
+通常の Before と After の比較では、HPROF のヘッダーまたはヒストグラムの `timestampUtc` で採取時刻を照合します。Before が After より新しいか同時刻なら停止し、範囲外の During はピーク集計から除外します。**Before 同士・After 同士の 2 件**には、下記のファイル名の日時による判定を適用します。
 
 メタ情報がなくても、Before / After を指定すれば同種ファイル同士を比較できます。ヒストグラムに別ファイルの HPROF の構造診断を追加するときだけ、同じタスク・JVM・試験で採取したことを確認し、両エントリーに同じ任意の `captureGroup`（文字列）と採取UTCを指定してください。同じフェーズで採取時刻が5分以内のものに限ります。未照合の HPROF はヒストグラムの Retained Size・GC Root の根拠に使用しません。
 
@@ -179,7 +181,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 **対応する ZIP 内フォルダ構成**
 
-- 1レポートにつき、取得元フォルダは1つです。同じ ZIP に複数タスク／コンテナのデータがある場合は、フォルダごとに分けて実行してください。ZIP と外部ファイルの混在は受け付けません。
+- 原則として取得元フォルダごとに分析します。同じ形式の Before 同士または After 同士を 2 件選んだ場合は、別フォルダ間の参考比較もできます。ZIP と外部ファイルは混在できません。
 
 - perf/ がある ZIP では、入れ子 ZIP も含め、最寄りの perf/ 単位で配下の対象をグループ化します。以下は perf/ がない場合のフォールバックです。
 
@@ -217,30 +219,33 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 .\Analyze-HeapDumps.ps1 -InputDir .\dumps\run01
 ```
 
-**どちらが Before / After になるか**
+**Before 同士・After 同士を日時順に比較する**
+
+同じ形式の 2 ファイルにどちらも `before`、またはどちらも `after` が含まれる場合、**ファイル名の日時が古い方を Before、新しい方を After** とし、純増を「新しい方 − 古い方」で計算します。大文字と小文字は区別しません。HPROF 同士、またはヒストグラム同士で利用でき、gzip 圧縮の有無は問いません。
+
+```powershell
+# 新しい方を先に指定しても、12月14日 23:59:59 → 12月15日 00:00:00 の順で比較
+.\Analyze-HeapDumps.ps1 -BeforeFiles .\heap_before_20261215_000000.hprof.gz,.\heap_before_20261214_235959.hprof
+
+# 同日の試験後ヒストグラムを比較
+.\Analyze-HeapDumps.ps1 -AfterFiles .\heap_histogram_after_20261215_153000.txt,.\heap_histogram_after_20261215_103000.txt
+```
+
+- GUI では同じ欄に 2 件追加できます。フォルダ自動認識では対象の 2 件だけを入れたフォルダを指定します。日時付きの同じラベルがファイル名にある場合は、Before 欄と After 欄に分けても、マニフェストの並び順が逆でも、ファイル名の日時を優先します。
+- `20261214_103045`、`2026-12-14_10-30-45`、`20261214T103045` や秒を省いた `20261214_1030` などを読み取ります。両ファイルの時刻基準をそろえてください。同時刻なら比較を中止します。
+- ファイル名から決めた順序と HPROF ヘッダーまたはマニフェストの採取順が食い違う場合は警告します。比較の根拠とファイル名は Excel のシート 01 と JSON の `analysisNotes` に記録します。HPROF ヘッダーとマニフェスト自体の矛盾や、異なる `captureGroup` の検査も引き続き行います。
+- ファイル名の日時がそろわない場合は、HPROF では両方のヘッダー、ヒストグラムでは両方の `timestampUtc` を使います。ヒストグラムでどちらにも日時情報がなく、ZIP の別フォルダ間の比較でもない場合に限り、更新日時を参考にします。不正な日時を含むヒストグラムは更新日時で代用しません。共通の時刻基準がない場合や同時刻の場合は中止します。
+- 別フォルダの ZIP エントリを比較するには、選択画面の「すべてのフォルダ」から 2 件を選ぶか、PowerShell で `-ZipPath .\captures.zip -NoDialog -ZipEntryPaths 'run1/perf/heap_before_20261214_103000.hprof','run2/perf/heap_before_20261215_103000.hprof'` のように指定します。採取元が異なる場合は参考差分（`INDEPENDENT_PAIR`）を出力し、リーク判定と MAT・jhat の追加分析は行いません。JSON の `beforeSnapshot.zipEntry` と `afterSnapshot.zipEntry` に元のパスが残ります。
+
+**それ以外の 2 ファイルでの判定**
 
 | 入力方法 | 判定ルール |
 |---|---|
-| `-BeforeFiles` / `-AfterFiles` | 指定したとおり（推奨） |
-| `-InputDir` | ファイル名の `before` / `after` 等のキーワード → ファイル名の日時 (`20261214_103045` 等) → 更新日時 の順に判定し、古い方が Before |
-| `-ManifestPath` | `phase` の指定に従う。After → Before の順に書かれていても Before → After に並べ替えます。片方だけに `Before` / `After` が指定されている場合（もう片方は `phase` 省略・`During` 等）は、指定された側のラベルを優先し、もう片方を反対側として扱います |
+| `-BeforeFiles` / `-AfterFiles` | 指定したフェーズを使います。 |
+| `-InputDir` | ファイル名のキーワードから判定します。判定できない場合はファイル名の日時、次に更新日時を使います。 |
+| `-ManifestPath` | `phase` の指定を優先し、After → Before の順に書かれていても Before → After に並べます。 |
 
-入力が 2 件のときは、次の順で Before / After を決めます。ラベルを付け替えたり順序を入れ替えたりした場合は、必ず警告を表示します。
-
-1. 片方だけが `Before` / `After` と判定できる（明示指定またはファイル名から判定）場合は、そのラベルを優先し、もう片方を反対側にします（例: `[phase なし, Before]` → phase なしの方が After）。
-2. どちらも `Before` / `After` と判定できない（`during` / `t1` / 判定不能など）、または同じフェーズが 2 件の場合は、**古い方（並び順で先の方）を Before、新しい方を After** として比較します。
-
-実行時のコンソールと JSON サマリーに、比較に使ったファイル名 (`Before :` / `After :`) が表示されます。
-
-**after 同士の比較もできます（同一日の別時刻／別日）**
-
-`before` がなくても、`after` を含むファイル同士を 2 件選べば比較分析できます（例: 試験後にもう一度取得したダンプとの比較、別日の試験後ダンプ同士の比較）。この場合も上記のルールどおり、**古い方が Before（比較の基準）、新しい方が After** として扱われ、付け替えの警告が表示されます。レポートに表示される Before / After は、この役割を指します。
-
-- ZIP 選択ダイアログ: 「すべてのフォルダ」表示で選びます。別フォルダをまたげるのは同じ形式の After 同士 2 件だけです。採取元の JVM や負荷条件が同じか確認できないため、クラスごとの分量と差分は表示し、リーク判定と Eclipse MAT の差分解析は行いません。JSON の `beforeSnapshot.zipEntry`／`afterSnapshot.zipEntry` に ZIP 内の元のパスが残ります。
-- ZIP の無人実行: `-ZipPath .\captures.zip -NoDialog -ZipEntryPaths 'run1/perf/heap_after_20261214_103000.hprof','run2/perf/heap_after_20261215_103000.hprof'` のように、ZIP 内でのパスを PowerShell の配列で指定できます。
-- 比較順: HPROF はヘッダーの採取時刻、ヒストグラムは両方のマニフェスト時刻または両方のファイル名の日時を使います。同じフォルダ等で日時の手がかりが両方にない場合だけ、更新日時を参考に並べます。同時刻で順番が決められない場合は中止します。
-- フォルダ自動認識: 比較したい 2 ファイルだけをフォルダに置いて `-InputDir` を指定してください
-- フェーズ別指定: 2 ファイルとも `-AfterFiles` に指定しても構いません（古い方が Before として扱われます）
+片方だけが Before または After の場合は、そのラベルを優先し、もう片方を反対側にします。どちらにも該当しない場合は先頭を Before、次を After とします。
 
 **2時点比較モードで出力される指標**
 
@@ -252,7 +257,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 | 試験後残存率・During Peak・Before→During / During→After 差分・単調増加率 | **N/A**（試験中を含む 3 時点以上が必要なため。0 除算や擬似的な 100% は出しません） |
 
 - Excel の `01_エグゼクティブサマリー` 6 行目に「分析モード注記」を表示し、`02` / `03` シートの該当列は `N/A` になります。
-- JSON サマリー (`-ExportJsonSummary`) には `comparisonMode` (`BEFORE_AFTER` / `TIME_SERIES` / `SINGLE` / `REFERENCE_ONLY`)、`hasDuringPhase`、`hasTrendMetrics`、`beforeSnapshot` / `afterSnapshot`（ファイル名・フェーズ・種別）、`analysisNotes` を追加しています。2時点比較では `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は `null` です。
+- JSON サマリー (`-ExportJsonSummary`) には `comparisonMode` (`BEFORE_AFTER` / `TIME_SERIES` / `SINGLE` / `REFERENCE_ONLY` / `INDEPENDENT_PAIR`)、`hasDuringPhase`、`hasTrendMetrics`、`beforeSnapshot` / `afterSnapshot`（ファイル名・フェーズ・種別）、`analysisNotes` を追加しています。2時点比較では `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は `null` です。
 - Before / After をそれぞれ HPROF とヒストグラムの両方で取得した場合 (4 ファイル・2 フェーズ) も、During がないため 2時点比較モードになります（従来は After 側のファイルを During と誤って扱い、残存率を算出していました）。
 - 一過性の負荷とリークを確実に分離したい場合は、試験中のヒストグラム (`-DuringFiles`) を 1 点以上追加してください。同じ測定方式で、Before と After の間にある During だけをピーク・残存率の計算に使います。
 - 両フェーズにヒストグラムがそろう場合は実測値を優先し、そろわず両フェーズに HPROF がある場合は推定値同士を比較します。異種の前後ファイルしかない場合は `REFERENCE_ONLY` とし、測定モデルの違いを純増と誤認しないよう、純増・増加率・残存率は Excel で `N/A`、JSON で対応する項目は `null` になります。同種の前後比較にマニフェストは必須ではありません。
@@ -419,7 +424,7 @@ JDK のルート、`bin`、`bin\javaw.exe`、`bin\jhat.exe`、JDK 内の `jre\bi
 **動作条件と失敗時の扱い**
 - `java.exe`、`jhat.exe`、`javac.exe`、`lib\tools.jar` が揃った JDK 8 が必要です。Eclipse 同梱の JRE 単体や JDK 9 以降では利用できません。ダイアログではファイルの有無を確認し、実行時に `java -version` と `jhat -version` を確認します。
 - Before と After の HPROF を順番に処理します。jhat 2.0 の HTTP リスナーを子 JVM 内でのみ集計用の `QueryListener` に差し替え、待ち受けポートを開きません。JDK 自体は書き換えません。`.hprof.gz` は一時展開するため、非圧縮ファイル 1 件分のディスク空き容量が必要です。
-- HPROF がない、比較対象の採取順や採取元が矛盾する、別フォルダの After 同士を参考比較する、jhat が失敗する、ダンプ 1 件につき 30 分を超える、通常分析と総オブジェクト数が一致しない、などの場合は jhat シートを追加しません。警告と通常分析への切り替え理由をコンソールとシート 01 の注記に表示します。`-ExportJsonSummary` では `java8Jhat` に実行状態と集計結果を記録します。
+- HPROF がない、比較対象の採取順や採取元が矛盾する、別フォルダの Before 同士または After 同士を参考比較する、jhat が失敗する、ダンプ 1 件につき 30 分を超える、通常分析と総オブジェクト数が一致しない、などの場合は jhat シートを追加しません。警告と通常分析への切り替え理由をコンソールとシート 01 の注記に表示します。`-ExportJsonSummary` では `java8Jhat` に実行状態と集計結果を記録します。
 - 通常分析の入力自体が破損している場合は、不完全な差分を出さないよう処理を停止します。
 
 検証には `.\tests\Java8Jhat.Tests.ps1 -Java8Path 'C:\pleiades\java\8\bin\java.exe'` を使用できます。パスを省略すると JDK 不要のテストだけを実行します。

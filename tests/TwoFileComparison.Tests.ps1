@@ -668,6 +668,25 @@ $repPairDays = Invoke-Core -Inputs $inPairDays
 Test-Case 'after 同士 (別日): 日付の古い方が Before、新しい方が After として比較される' { $inPairDays.Count -eq 2 -and $inPairDays[0].Phase -eq 'Before' -and $inPairDays[0].FileName -eq 'heap_histogram_after_20261214_103000.txt' -and $inPairDays[1].Phase -eq 'After' -and $inPairDays[1].FileName -eq 'heap_histogram_after_20261215_103000.txt' }
 Test-Case 'after 同士 (別日): 純増 = After - Before (正の値)' { $repPairDays.NetTotalHeapGrowthBytes -eq 8985000 }
 
+Write-Section '=== 13. before 同士の比較でヒープが減少した場合の Excel・JSON ==='
+$oldBefore = Join-Path $tmpRoot 'z_before_20261214_100000.txt'
+$newBefore = Join-Path $tmpRoot 'a_BEFORE_20261214_100001.txt'
+New-HistogramFile -Path $oldBefore -Rows $afterRows
+New-HistogramFile -Path $newBefore -Rows $beforeRows
+$pairOut = Join-Path $tmpRoot 'pair_decrease.xlsx'
+& $mainScript -BeforeFiles @($newBefore,$oldBefore) -OutputPath $pairOut -NoDialog -ExcelEngine OpenXml -ExportJsonSummary -NoCharts | Out-Null
+$audit = Get-XlsxSheetXml $pairOut 8
+$pairSummary = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($pairOut, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+Test-Case 'before 同士: 1 秒差の日時順と比較フェーズが Excel・JSON で一致する' {
+    (Get-XlsxCellText $audit 'C5') -eq 'Before' -and (Get-XlsxCellText $audit 'E5') -eq $pairSummary.beforeSnapshot.fileName -and
+    (Get-XlsxCellText $audit 'C6') -eq 'After' -and (Get-XlsxCellText $audit 'E6') -eq $pairSummary.afterSnapshot.fileName -and
+    $pairSummary.beforeSnapshot.fileName -eq [IO.Path]::GetFileName($oldBefore) -and $pairSummary.afterSnapshot.fileName -eq [IO.Path]::GetFileName($newBefore)
+}
+Test-Case 'before 同士: ヒープ減少時は純増が負の値になる' {
+    $pairSummary.netHeapGrowthMB -eq [Math]::Round(-8985000 / 1MB, 2) -and
+    (Get-XlsxCellText (Get-XlsxSheetXml $pairOut 1) 'C5') -match '^-'
+}
+
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" 2ファイル比較テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })

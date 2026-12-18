@@ -1,5 +1,6 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'SnapshotFileName.ps1')
 
 function Get-ZipSafeCount {
     param($Value)
@@ -232,37 +233,14 @@ function Resolve-ZipHeapDumpFileNameFallback {
     }
 
     # フェーズ推定: ファイル名を優先し、不明なら親フォルダ階層から推定
-    $resolvePhase = {
-        param([string]$Text)
-        if ([string]::IsNullOrEmpty($Text)) { return $null }
-        if ($Text -match '(?i)(^|[_\-./\\])(before|pre|baseline|init|start|t0|00|01_before|mae)([_\-./\\]|$)') { return 'Before' }
-        if ($Text -match '(?i)(^|[_\-./\\])(after|post|end|final|soak|cooldown|postgc|ato)([_\-./\\]|$)') { return 'After' }
-        if ($Text -match '(?i)(^|[_\-./\\])(during|mid|load|peak|run|stress|perf|chu|t[1-9])([_\-./\\]|$)') { return 'During' }
-        return $null
+    $phase = Resolve-SnapshotPhase -FileName $FileName
+    if ($phase -eq 'Unknown' -and $NormalizedDirPath) {
+        $phase = Resolve-SnapshotPhase -FileName $NormalizedDirPath
     }
-
-    $phase = & $resolvePhase $FileName
-    if ($null -eq $phase) { $phase = & $resolvePhase $NormalizedDirPath }
-    if ($null -eq $phase) { $phase = 'Unknown' }
-
-    $phaseRank = switch ($phase) {
-        'Before' { 1 }
-        'During' { 2 }
-        'After'  { 3 }
-        default  { 2 }
-    }
+    $phaseRank = Get-PhaseSortRank -Phase $phase
     $sourceTypeRank = if ($srcType -eq 'HPROF') { 1 } else { 2 }
-
-    $tsUtc = $null
-    $tsRaw = ''
-    foreach ($m in [regex]::Matches($FileName, '(?:^|[^0-9])(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[T_\-]?(\d{2})[-_:]?(\d{2})[-_:]?(\d{2})(?![0-9])')) {
-        try {
-            $tsUtc = New-Object DateTime([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, [int]$m.Groups[4].Value, [int]$m.Groups[5].Value, [int]$m.Groups[6].Value, [System.DateTimeKind]::Utc)
-            $tsRaw = $tsUtc.ToString('yyyyMMdd_HHmmss', [System.Globalization.CultureInfo]::InvariantCulture)
-            break
-        }
-        catch {}
-    }
+    $tsUtc = Resolve-TimestampFromName -FileName $FileName
+    $tsRaw = if ($null -ne $tsUtc) { $tsUtc.ToString('yyyyMMdd_HHmmss', [Globalization.CultureInfo]::InvariantCulture) } else { '' }
 
     return [PSCustomObject]@{
         FileName       = $FileName
@@ -441,59 +419,39 @@ function Invoke-ZipArchiveScan {
         $fullNormPath = if ([string]::IsNullOrEmpty($PathPrefix)) { $norm } else { $PathPrefix + '/' + $norm }
         $uniqueEntryKey = if ((Get-ZipSafeCount $NestedZipChain) -eq 0) { $entry.FullName } else { (($NestedZipChain -join '!') + '!' + $entry.FullName) }
 
-        $mStrict = Resolve-ZipHeapDumpFileName -FileName $fileName
-        if ($null -ne $mStrict) {
-            $tsUtc = if ($null -ne $mStrict.TimestampUtc) { [DateTime]$mStrict.TimestampUtc } else { $entry.LastWriteTime.UtcDateTime }
-            $itemObj = [PSCustomObject]@{
-                EntryFullName       = $entry.FullName
-                UniqueEntryKey      = $uniqueEntryKey
-                NestedZipChain      = @($NestedZipChain)
-                NormalizedEntryPath = $fullNormPath
-                EntryDir            = $fullDir
-                FileName            = $fileName
-                Phase               = $mStrict.Phase
-                PhaseRank           = $mStrict.PhaseRank
-                SourceType          = $mStrict.SourceType
-                SourceTypeRank      = $mStrict.SourceTypeRank
-                TimestampRaw        = $mStrict.TimestampRaw
-                TimestampUtc        = $tsUtc
-                UncompressedBytes   = [long]$entry.Length
-                CompressedBytes     = [long]$entry.CompressedLength
-            }
-            if ($mStrict.SourceType -eq 'HPROF') {
-                & $addToMap $StrictHprofByDir $fullDir $itemObj
-            }
-            else {
-                & $addToMap $StrictHistoByDir $fullDir $itemObj
-            }
-            continue
+        $metadata = Resolve-ZipHeapDumpFileName -FileName $fileName
+        $preferred = $null -ne $metadata
+        if (-not $preferred) {
+            $metadata = Resolve-ZipHeapDumpFileNameFallback -FileName $fileName -NormalizedDirPath $localDir
+            if ($null -eq $metadata) { continue }
+            # A dated Before/After with separators is selectable alongside a
+            # standard name, even when the archive has at least one strict match.
+            $preferred = $null -ne $metadata.TimestampUtc -and $fileName -match '(before|after)'
         }
 
-        $mFallback = Resolve-ZipHeapDumpFileNameFallback -FileName $fileName -NormalizedDirPath $localDir
-        if ($null -ne $mFallback) {
-            $tsUtc = if ($null -ne $mFallback.TimestampUtc) { [DateTime]$mFallback.TimestampUtc } else { $entry.LastWriteTime.UtcDateTime }
-            $itemObj = [PSCustomObject]@{
-                EntryFullName       = $entry.FullName
-                UniqueEntryKey      = $uniqueEntryKey
-                NestedZipChain      = @($NestedZipChain)
-                NormalizedEntryPath = $fullNormPath
-                EntryDir            = $fullDir
-                FileName            = $fileName
-                Phase               = $mFallback.Phase
-                PhaseRank           = $mFallback.PhaseRank
-                SourceType          = $mFallback.SourceType
-                SourceTypeRank      = $mFallback.SourceTypeRank
-                TimestampRaw        = $mFallback.TimestampRaw
-                TimestampUtc        = $tsUtc
-                UncompressedBytes   = [long]$entry.Length
-                CompressedBytes     = [long]$entry.CompressedLength
-            }
-            if ($mFallback.SourceType -eq 'HPROF') {
-                & $addToMap $FallbackHprofByDir $fullDir $itemObj
-            }
-            else {
-                & $addToMap $FallbackHistoByDir $fullDir $itemObj
-            }
+        $itemObj = [PSCustomObject]@{
+            EntryFullName       = $entry.FullName
+            UniqueEntryKey      = $uniqueEntryKey
+            NestedZipChain      = @($NestedZipChain)
+            NormalizedEntryPath = $fullNormPath
+            EntryDir            = $fullDir
+            FileName            = $fileName
+            Phase               = $metadata.Phase
+            PhaseRank           = $metadata.PhaseRank
+            SourceType          = $metadata.SourceType
+            SourceTypeRank      = $metadata.SourceTypeRank
+            TimestampRaw        = $metadata.TimestampRaw
+            TimestampUtc        = if ($null -ne $metadata.TimestampUtc) { $metadata.TimestampUtc } else { $entry.LastWriteTime.UtcDateTime }
+            UncompressedBytes   = [long]$entry.Length
+            CompressedBytes     = [long]$entry.CompressedLength
+        }
+        if ($metadata.SourceType -eq 'HPROF') {
+            if ($preferred) { & $addToMap $StrictHprofByDir $fullDir $itemObj }
+            else { & $addToMap $FallbackHprofByDir $fullDir $itemObj }
+        }
+        else {
+            if ($preferred) { & $addToMap $StrictHistoByDir $fullDir $itemObj }
+            else { & $addToMap $FallbackHistoByDir $fullDir $itemObj }
         }
     }
 }
@@ -596,6 +554,16 @@ function Find-ZipHeapDumpTargets {
                     foreach ($tDir in $HistoMap.Keys) {
                         if ((Get-ZipSafeCount $HistoMap[$tDir]) -ge 2) {
                             & $ensureAnchor $tDir $tDir $false
+                        }
+                    }
+                    # If there is only one histogram per directory, expose the
+                    # separate groups for an explicit cross-folder pair selection.
+                    if ($anchors.Count -eq 0) {
+                        foreach ($phase in 'Before', 'After') {
+                            $dirs = @($HistoMap.Keys | Where-Object { $HistoMap[$_][0].Phase -eq $phase })
+                            if ($dirs.Count -ge 2) {
+                                foreach ($dir in $dirs) { & $ensureAnchor $dir $dir $false }
+                            }
                         }
                     }
                 }
@@ -725,9 +693,9 @@ function Assert-ZipSingleCaptureGroup {
     foreach ($item in $SelectedTargets) { [void]$folders.Add([string]$item.BaseDir) }
     if ($folders.Count -le 1) { return }
     if ((Get-ZipSafeCount $SelectedTargets) -ne 2 -or
-        $SelectedTargets[0].Phase -ne 'After' -or $SelectedTargets[1].Phase -ne 'After' -or
+        $SelectedTargets[0].Phase -notin @('Before', 'After') -or $SelectedTargets[0].Phase -ne $SelectedTargets[1].Phase -or
         $SelectedTargets[0].SourceType -ne $SelectedTargets[1].SourceType) {
-        throw 'ZIP の複数フォルダをまたげるのは同じ形式の After 2 件の参考比較だけです。それ以外は1フォルダ内で選択してください。'
+        throw 'ZIP の複数フォルダをまたげるのは同じ形式の After 同士または Before 同士の 2 件の参考比較だけです。それ以外は1フォルダ内で選択してください。'
     }
 }
 
@@ -1099,7 +1067,7 @@ function New-ZipTargetSelectionForm {
         if ((Get-ZipSafeCount $folderSet) -gt 1) {
             try {
                 Assert-ZipSingleCaptureGroup -SelectedTargets @($checked | ForEach-Object { $_.Tag })
-                $msg += '  ※ フォルダをまたぐ After 同士は参考差分のみです。リーク判定は保留します。'
+                $msg += '  ※ フォルダをまたぐ同じフェーズの 2 件は参考差分のみです。リーク判定は保留します。'
                 $st.SummaryLabel.ForeColor = [System.Drawing.Color]::DarkOrange
             }
             catch {

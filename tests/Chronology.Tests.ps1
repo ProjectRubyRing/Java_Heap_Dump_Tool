@@ -29,7 +29,7 @@ function Invoke-Case([string]$name, [object[]]$entries, [bool]$shouldFail = $fal
         & $cli -ManifestPath $manifest -NoDialog -OutputPath $out -ExcelEngine OpenXml -ExportJsonSummary -NoCharts | Out-Host
     } catch {
         if (-not $shouldFail -or $_.Exception.Message -notlike $errorPattern) { throw }
-        Check (-not (Test-Path -LiteralPath $out)) "$name rejected without report"
+        Check (-not (Test-Path -LiteralPath $out) -and -not (Test-Path -LiteralPath ([IO.Path]::ChangeExtension($out, '.summary.json')))) "$name rejected without report"
         return
     }
     if ($shouldFail) { throw "$name unexpectedly produced a report" }
@@ -43,6 +43,9 @@ try {
     $phase = Resolve-SnapshotPhase $ecsName $rules.beforePatterns $rules.duringPatterns $rules.afterPatterns
     Check ($phase -eq 'After') 'sample config preserves ECS phase ahead of conflicting label'
     Check ((Resolve-SnapshotPhase $ecsName @('taskB')) -eq 'Before') 'custom phase rules still take priority'
+
+    Check ((Resolve-SnapshotPhase 'during_2026-12-15_00-00-12.txt') -eq 'During') 'midnight is not a Before alias'
+    Check ((Resolve-SnapshotPhase 'heap_2026-12-15_10-00-30.txt') -eq 'Unknown') 'zero minutes are not a Before alias'
 
     foreach ($pair in @(@('before.txt',16),@('during.txt',1600),@('after.txt',160),@('same.txt',16))) {
         [IO.File]::WriteAllLines((Join-Path $root $pair[0]), @('123:', 'num  #instances  #bytes  class name (module)', "1: 1 $($pair[1]) example.Payload", "Total 1 $($pair[1])"))
@@ -64,6 +67,40 @@ try {
     Check ($r.beforeSnapshot.fileName -eq 'before.txt' -and $r.afterSnapshot.fileName -eq 'after.txt' -and ($r.analysisNotes -join ' ') -like '*元ラベルは両方 After*') 'After pair uses manifest time, not row order'
     Invoke-Case 'after-pair-tie' @((New-Entry 'before.txt' After $before),(New-Entry 'after.txt' After $before)) $true '*同時刻*'
     Invoke-Case 'after-pair-different-clock-sources' @((New-Entry 'before.txt' After $before),@{path='after.txt';phase='After'}) $true '*同じ基準*'
+
+    # Reverse the selection, manifest rows, lexical order and file modification times.
+    foreach ($phase in 'Before', 'After') {
+        $dir = [IO.Directory]::CreateDirectory((Join-Path $root $phase)).FullName
+        $oldName = "z_heap$($phase.ToUpperInvariant())_20261231T235959.txt"
+        $newName = "a_heap_${phase}_2027-01-01_00-00-00.txt"
+        $old = Join-Path $dir $oldName
+        $new = Join-Path $dir $newName
+        Copy-Item -LiteralPath (Join-Path $root 'before.txt') -Destination $old
+        [IO.File]::WriteAllLines($new, @('num #instances #bytes class name', '1: 1 1048592 example.Payload', 'Total 1 1048592'))
+        [IO.File]::SetLastWriteTimeUtc($old, $after)
+        [IO.File]::SetLastWriteTimeUtc($new, $before)
+        $params = @{ ("${phase}Files") = @($new,$old) }
+        foreach ($argsForPair in @(@{InputDir=$dir}, $params, @{BeforeFiles=$new;AfterFiles=$old})) {
+            $pair = @(Get-SnapshotInputs @argsForPair)
+            Check ($pair.Count -eq 2 -and $pair[0].FileName -eq $oldName -and $pair[0].Phase -eq 'Before' -and
+                $pair[0].PhaseRank -eq 1 -and $pair[1].FileName -eq $newName -and $pair[1].Phase -eq 'After' -and
+                $pair[1].PhaseRank -eq 3 -and $pair[0].PairPhase -eq $phase) "$phase filename order via $($argsForPair.Keys -join '/')"
+        }
+        $r = Invoke-Case "$phase-dated" @(@{path=$new},@{path=$old})
+        Check ($r.comparisonMode -eq 'BEFORE_AFTER' -and -not $r.hasDuringPhase -and $r.netHeapGrowthMB -eq 1 -and
+            $r.beforeSnapshot.fileName -eq $oldName -and $r.afterSnapshot.fileName -eq $newName -and
+            ($r.analysisNotes -join ' ') -like "*元ラベルは両方 $phase*ファイル名の日時*") "$phase year boundary and delta"
+        $r = Invoke-Case "$phase-conflict" @((New-Entry $new $phase $before),(New-Entry $old $phase $after))
+        Check ($r.netHeapGrowthMB -eq 1 -and ($r.analysisNotes -join ' ') -like '*マニフェスト*順序が一致しない*') "$phase conflicting metadata is disclosed"
+        $tie = Join-Path $dir "tie_${phase}_20270101_0000.txt"
+        $invalid = Join-Path $dir "invalid_${phase}_2026-12-31_23-59-99.txt"
+        Copy-Item -LiteralPath $old -Destination $tie
+        Copy-Item -LiteralPath $old -Destination $invalid
+        Invoke-Case "$phase-tie" @(@{path=$new},@{path=$tie}) $true '*同時刻*'
+        Invoke-Case "$phase-invalid" @(@{path=$new},@{path=$invalid}) $true '*日時が不正*'
+    }
+    $r = Invoke-Case 'before-pair-reverse-manifest' @((New-Entry 'after.txt' Before $after),(New-Entry 'before.txt' Before $before))
+    Check ($r.beforeSnapshot.fileName -eq 'before.txt' -and ($r.analysisNotes -join ' ') -like '*元ラベルは両方 Before*マニフェスト*') 'undated Before pair falls back to manifest timestamps'
 
     $fixture = Join-Path $root 'synthetic'
     & (Join-Path $repo 'scripts/test/Generate-SampleData.ps1') -SyntheticOnly -OutputDir $fixture | Out-Host
@@ -92,8 +129,22 @@ try {
     if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($oldHeader) }
     [Array]::Copy($oldHeader, 0, $raw, $pos, 8)
     [IO.File]::WriteAllBytes((Join-Path $root $olderAsNewName), $raw)
-    $r = Invoke-Case 'after-pair-hprof-use-header' @(@{path=$newerAsOldName;phase='After'},@{path=$olderAsNewName;phase='After'})
-    Check ($r.beforeSnapshot.fileName -eq $olderAsNewName -and $r.afterSnapshot.fileName -eq $newerAsOldName -and $r.retentionEvidenceSnapshot.fileName -eq $newerAsOldName -and ($r.analysisNotes -join ' ') -like '*HPROF ヘッダーで確認*') 'After HPROF pair uses header even when filenames and manifest order disagree'
+    $r = Invoke-Case 'after-pair-hprof-dated' @(@{path=$olderAsNewName;phase='After'},@{path=$newerAsOldName;phase='After'})
+    Check ($r.beforeSnapshot.fileName -eq $newerAsOldName -and $r.afterSnapshot.fileName -eq $olderAsNewName -and
+        $r.retentionEvidenceSnapshot.fileName -eq $olderAsNewName -and $r.retentionEvidenceSnapshot.phase -eq 'After' -and
+        ($r.analysisNotes -join ' ') -like '*HPROF ヘッダー*順序が一致しない*') 'After HPROFs use filename order and disclose reversed headers'
+    [IO.File]::WriteAllBytes((Join-Path $root 'old_after.hprof'), $raw)
+    $r = Invoke-Case 'after-pair-hprof-use-header' @(@{path='after.hprof'},@{path='old_after.hprof'})
+    Check ($r.beforeSnapshot.fileName -eq 'old_after.hprof' -and $r.retentionEvidenceSnapshot.fileName -eq 'after.hprof' -and
+        ($r.analysisNotes -join ' ') -like '*HPROF ヘッダーで確認*') 'undated After HPROFs still use the header, independent of manifest order'
+    $earlyDump = 'heap_before_20261214_105900.hprof'
+    $lateDump = 'heap_before_20261214_110000.hprof'
+    Copy-Item -LiteralPath (Join-Path $fixture '01_before.hprof') -Destination (Join-Path $root $earlyDump)
+    Copy-Item -LiteralPath (Join-Path $fixture '03_after.hprof') -Destination (Join-Path $root $lateDump)
+    $r = Invoke-Case 'before-pair-hprof' @(@{path=$lateDump},@{path=$earlyDump})
+    Check ($r.beforeSnapshot.fileName -eq $earlyDump -and $r.afterSnapshot.fileName -eq $lateDump -and
+        $r.netHeapGrowthMB -gt 0 -and $r.retentionEvidenceSnapshot.fileName -eq $lateDump -and
+        $r.retentionEvidenceSnapshot.phase -eq 'After') 'Before HPROFs compare old to new and use the newer graph for retention'
     $r = Invoke-Case 'different-group-hprof' @((New-Entry 'before.txt' Before $before 'same-jvm'),(New-Entry 'same.txt' After $after 'same-jvm'),(New-Entry 'after.hprof' After $after 'another-jvm'))
     Check ($null -eq $r.retentionEvidenceSnapshot) 'same time alone does not associate an unrelated JVM'
 }

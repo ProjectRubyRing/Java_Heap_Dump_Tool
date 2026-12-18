@@ -297,12 +297,17 @@ function Test-LauncherParameters {
 
             $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
             foreach ($fp in $allFiles) {
-                if (-not (Test-LauncherPathSyntax -PathValue $fp) -or (-not (Test-Path -LiteralPath $fp -PathType Leaf))) {
-                    return [PSCustomObject]@{ IsValid = $false; ErrorMessage = ('指定されたファイルが見つかりません: {0}' -f $fp); InfoMessage = '' }
+                if (-not (Test-LauncherPathSyntax -PathValue $fp)) {
+                    return [PSCustomObject]@{ IsValid = $false; ErrorMessage = ('ファイルパスが不正です: {0}' -f $fp); InfoMessage = '' }
                 }
                 $full = [System.IO.Path]::GetFullPath($fp)
                 if (-not $seen.Add($full)) {
                     return [PSCustomObject]@{ IsValid = $false; ErrorMessage = ('同一のファイルが重複指定されています: {0}' -f $full); InfoMessage = '' }
+                }
+            }
+            foreach ($fp in $allFiles) {
+                if (-not (Test-Path -LiteralPath $fp -PathType Leaf)) {
+                    return [PSCustomObject]@{ IsValid = $false; ErrorMessage = ('指定されたファイルが見つかりません: {0}' -f $fp); InfoMessage = '' }
                 }
             }
 
@@ -665,7 +670,7 @@ function New-AnalyzerLauncherForm {
     $toolTip.SetToolTip($chkRecurse, '配下のサブディレクトリも含めて .hprof / .txt ファイルを探索します (-Recurse)。')
 
     $lblInputDirHint = New-Object System.Windows.Forms.Label
-    $lblInputDirHint.Text = "※ フォルダ内の .hprof / .hprof.gz / .txt / .txt.gz / .histo を自動探索し、ファイル名の before / during / after 等からフェーズを判別します。`r`n※ Before / After の 2 ファイルのみの場合は自動的に「2時点比較モード」で分析します。"
+    $lblInputDirHint.Text = "※ フォルダ内の .hprof / .hprof.gz / .txt / .txt.gz / .histo を自動探索し、ファイル名の before / during / after 等からフェーズを判別します。`r`n※ 同じ形式の Before 同士・After 同士も、2 件ならファイル名の日時順に比較します。"
     $lblInputDirHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblInputDirHint.AutoSize = $false
     $lblInputDirHint.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -723,7 +728,7 @@ function New-AnalyzerLauncherForm {
     $lblAfter  = $rowAfter[0];  $lstAfter  = $rowAfter[1];  $btnAfterAdd  = $rowAfter[2];  $btnAfterRemove  = $rowAfter[3];  $btnAfterClear  = $rowAfter[4]
 
     $lblPhaseHint = New-Object System.Windows.Forms.Label
-    $lblPhaseHint.Text = '※ HPROF (.hprof / .hprof.gz) とヒストグラム (.txt / .txt.gz) を複数指定可。Before + After のみで 2時点比較になります。'
+    $lblPhaseHint.Text = '※ Before 同士・After 同士は同じ欄に 2 件追加できます。同じ形式ならファイル名の日時順に比較します。'
     $lblPhaseHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblPhaseHint.AutoSize = $true
     $lblPhaseHint.Anchor = $anchorLeft
