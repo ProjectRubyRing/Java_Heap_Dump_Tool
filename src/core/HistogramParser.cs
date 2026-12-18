@@ -601,7 +601,7 @@ namespace JavaHeapDumpTool
                     "採取時刻が逆順または同時刻のため前後比較を中止しました: Before {0:o} / After {1:o}。",
                     beforeTime.TimestampUtc, afterTime.TimestampUtc));
             if (ordered.Count >= 2 && (!beforeTime.HasReliableTimestamp || !afterTime.HasReliableTimestamp))
-                report.AnalysisNotes.Add("採取時刻を照合できない端点があるため、同種ファイルの比較順はフェーズ指定・入力順の前提です。");
+                report.AnalysisNotes.Add("採取時刻を照合できない端点があります。比較順と実際の採取順が合っているか確認してください。");
             for (int i = 0; i < ordered.Count; i++)
             {
                 if (string.Equals(ordered[i].Phase, "During", StringComparison.OrdinalIgnoreCase))

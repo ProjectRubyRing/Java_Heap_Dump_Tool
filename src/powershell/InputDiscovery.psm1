@@ -1,5 +1,6 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'SnapshotFileName.ps1')
 
 function Get-InputSafeCount {
     param($Value)
@@ -46,67 +47,6 @@ function Test-IsHistogramTextFile {
         if ($null -ne $stream -and $stream -ne $fs) { $stream.Dispose() }
         if ($null -ne $fs) { $fs.Dispose() }
     }
-}
-
-function Resolve-SnapshotPhase {
-    param(
-        [Parameter(Mandatory = $true)][string]$FileName,
-        [string[]]$BeforePatterns,
-        [string[]]$DuringPatterns,
-        [string[]]$AfterPatterns
-    )
-    $defaultBefore = '(?i)(^|[_\-./\\])(before|pre|baseline|init|start|t0|00|01_before|mae)([_\-./\\.]|$)'
-    if (-not $BeforePatterns) { $BeforePatterns = @($defaultBefore) }
-    $defaultDuring = '(?i)(^|[_\-./\\])(during|mid|load|peak|run|stress|perf|chu|t[1-9])([_\-./\\.]|$)'
-    if (-not $DuringPatterns) { $DuringPatterns = @($defaultDuring) }
-    $defaultAfter = '(?i)(^|[_\-./\\])(after|post|end|final|soak|cooldown|postgc|ato)([_\-./\\.]|$)'
-    if (-not $AfterPatterns) { $AfterPatterns = @($defaultAfter) }
-
-    # The sample JSON explicitly supplies the defaults. Only custom rules
-    # should disable the collector-specific phase precedence.
-    $usesDefaultPatterns = ($BeforePatterns.Length -eq 1 -and $BeforePatterns[0] -ceq $defaultBefore -and
-        $DuringPatterns.Length -eq 1 -and $DuringPatterns[0] -ceq $defaultDuring -and
-        $AfterPatterns.Length -eq 1 -and $AfterPatterns[0] -ceq $defaultAfter)
-
-    # The ECS collectors encode the role before the host/task and optional label.
-    # A label such as "before" or "00" must not replace that role.
-    if ($usesDefaultPatterns -and $FileName -match '(?i)^\d{8}_\d{6}_(before|during|after)_') {
-        return [Globalization.CultureInfo]::InvariantCulture.TextInfo.ToTitleCase($Matches[1].ToLowerInvariant())
-    }
-    foreach ($p in $BeforePatterns) { if ($FileName -match $p) { return 'Before' } }
-    foreach ($p in $AfterPatterns)  { if ($FileName -match $p) { return 'After' } }
-    foreach ($p in $DuringPatterns) { if ($FileName -match $p) { return 'During' } }
-    return 'Unknown'
-}
-
-function Get-PhaseSortRank {
-    param([string]$Phase)
-    switch ($Phase) {
-        'Before'  { return 1 }
-        'During'  { return 2 }
-        'After'   { return 3 }
-        default   { return 2 }
-    }
-}
-
-function Resolve-TimestampFromName {
-    param([string]$FilePath, [switch]$NameOnly)
-    $name = [System.IO.Path]::GetFileName($FilePath)
-    # 20261214_103045 / 2026-12-14_10-30-45 / 20261214T103045
-    foreach ($m in [regex]::Matches($name, '(?:^|[^0-9])(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[T_\-]?(\d{2})[-_:]?(\d{2})[-_:]?(\d{2})(?![0-9])')) {
-        try {
-            return (New-Object DateTime([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, [int]$m.Groups[4].Value, [int]$m.Groups[5].Value, [int]$m.Groups[6].Value, [System.DateTimeKind]::Utc))
-        }
-        catch {}
-    }
-    foreach ($m in [regex]::Matches($name, '(?:^|[^0-9])(20\d{2})[-_]?(\d{2})[-_]?(\d{2})[T_\-]?(\d{2})[-_:]?(\d{2})(?![0-9])')) {
-        try {
-            return (New-Object DateTime([int]$m.Groups[1].Value, [int]$m.Groups[2].Value, [int]$m.Groups[3].Value, [int]$m.Groups[4].Value, [int]$m.Groups[5].Value, 0, [System.DateTimeKind]::Utc))
-        }
-        catch {}
-    }
-    if ($NameOnly) { return $null }
-    return ([System.IO.File]::GetLastWriteTimeUtc($FilePath))
 }
 
 function Resolve-InputFileType {
@@ -297,9 +237,8 @@ function Get-SnapshotInputs {
         }
 
         $fname = [System.IO.Path]::GetFileName($full)
-        $phase = if (-not [string]::IsNullOrEmpty($ExplicitPhase)) { $ExplicitPhase } else {
-            Resolve-SnapshotPhase -FileName $fname -BeforePatterns $beforePats -DuringPatterns $duringPats -AfterPatterns $afterPats
-        }
+        $namePhase = Resolve-SnapshotPhase -FileName $fname -BeforePatterns $beforePats -DuringPatterns $duringPats -AfterPatterns $afterPats
+        $phase = if ($ExplicitPhase) { $ExplicitPhase } else { $namePhase }
         $id = if (-not [string]::IsNullOrEmpty($ExplicitId)) { $ExplicitId } else {
             $base = [System.IO.Path]::GetFileNameWithoutExtension($fname)
             if ($base.EndsWith('.hprof', [System.StringComparison]::OrdinalIgnoreCase) -or $base.EndsWith('.txt', [System.StringComparison]::OrdinalIgnoreCase)) {
@@ -307,7 +246,7 @@ function Get-SnapshotInputs {
             }
             $base
         }
-        $nameTs = Resolve-TimestampFromName -FilePath $full -NameOnly
+        $nameTs = Resolve-TimestampFromName -FileName $fname
         $ts = if ($null -ne $ExplicitTs) { [DateTime]$ExplicitTs } elseif ($null -ne $nameTs) { $nameTs } else { [IO.File]::GetLastWriteTimeUtc($full) }
 
         [void]$items.Add([PSCustomObject]@{
@@ -320,7 +259,10 @@ function Get-SnapshotInputs {
             TimestampUtc  = $ts
             HasManifestTimestamp = ($null -ne $ExplicitTs)
             HasFileNameTimestamp = ($null -ne $nameTs)
-            IsAfterPair   = $false
+            FileNameTimestampUtc = $nameTs
+            FileNamePhase = $namePhase
+            PairPhase     = ''
+            IsAfterPair   = $false  # Compatibility for callers of Get-SnapshotInputs
             CaptureGroup = $CaptureGroup
             ManualOrder   = $ManualOrder
             ManifestOrder = if ($IsFromManifest) { $ManualOrder } else { [int]::MaxValue }
@@ -418,7 +360,45 @@ function Get-SnapshotInputs {
         $p1 = [string]$sorted[1].Phase
         $isBA0 = ($p0 -eq 'Before' -or $p0 -eq 'After')
         $isBA1 = ($p1 -eq 'Before' -or $p1 -eq 'After')
-        if ($p0 -eq 'After' -and $p1 -eq 'Before') {
+        # Both paths can be passed in the same list or in separate Before/After fields.
+        # Only a dated pair bearing the same filename label overrides distinct roles.
+        $pairPhase = ''
+        $bothDated = $sorted[0].HasFileNameTimestamp -and $sorted[1].HasFileNameTimestamp
+        if ($sorted[0].SourceType -eq $sorted[1].SourceType) {
+            $label = $sorted[0].FileNamePhase
+            if ($bothDated -and $label -in @('Before', 'After') -and $label -eq $sorted[1].FileNamePhase -and
+                $sorted[0].FileName -match $label -and $sorted[1].FileName -match $label) {
+                $pairPhase = $label
+            }
+            elseif ($isBA0 -and $p0 -eq $p1) {
+                $pairPhase = $p0
+            }
+        }
+        if ($pairPhase) {
+            if ($bothDated -and $sorted[0].FileNameTimestampUtc -eq $sorted[1].FileNameTimestampUtc) {
+                throw "$pairPhase 同士のファイル名の日時が同時刻のため比較順を決められません。ファイル名を確認してください。"
+            }
+            # Invalid dates must not turn a copied histogram's mtime into its capture date.
+            if (-not $bothDated -and $sorted[0].SourceType -eq 'HISTOGRAM' -and
+                -not ($sorted[0].HasManifestTimestamp -and $sorted[1].HasManifestTimestamp)) {
+                foreach ($item in $sorted) {
+                    if (-not $item.HasFileNameTimestamp -and $item.FileName -match $script:SnapshotTimestampPattern) {
+                        throw "$pairPhase 同士の比較に使うファイル名の日時が不正です: $($item.FileName)。両方の日時を確認してください。"
+                    }
+                }
+            }
+            # Without two filename times the HPROF order is provisional until parsing.
+            $orderKey = if ($bothDated) { 'FileNameTimestampUtc' } else { 'TimestampUtc' }
+            if ($sorted[0].$orderKey -gt $sorted[1].$orderKey) { [array]::Reverse($sorted) }
+            foreach ($item in $sorted) {
+                $item.PairPhase = $pairPhase
+                $item.IsAfterPair = $pairPhase -eq 'After'
+            }
+            $sorted[0].Phase = 'Before'
+            $sorted[1].Phase = 'After'
+            Write-Warning "元ラベルは両方 $pairPhase です。日時で前後を判定し、古い方を Before、新しい方を After として比較します。"
+        }
+        elseif ($p0 -eq 'After' -and $p1 -eq 'Before') {
             Write-Warning ("入力順序が After → Before になっているため、フェーズラベルに従って Before={0} / After={1} の順に並べ替えます。" -f $sorted[1].FileName, $sorted[0].FileName)
             $tmpItem = $sorted[0]
             $sorted[0] = $sorted[1]
@@ -443,17 +423,6 @@ function Get-SnapshotInputs {
             }
             Write-Warning ("入力が 2 件のため、フェーズ {0} が指定された {1} を優先し、{2} (判定フェーズ: {3}) を {4} として比較します (Before={5} / After={6})。" -f $labeled.Phase, $labeled.FileName, $other.FileName, $otherPhase, $other.Phase, $sorted[0].FileName, $sorted[1].FileName)
         }
-        elseif ($p0 -eq 'After' -and $p1 -eq 'After' -and $sorted[0].SourceType -eq $sorted[1].SourceType) {
-            # A preliminary order for discovery clients. The CLI re-evaluates it
-            # against the HPROF headers after parsing, not against manifest order.
-            if ($sorted[0].TimestampUtc -gt $sorted[1].TimestampUtc) {
-                $tmpItem = $sorted[0]; $sorted[0] = $sorted[1]; $sorted[1] = $tmpItem
-            }
-            $sorted[0].IsAfterPair = $true
-            $sorted[1].IsAfterPair = $true
-            $sorted[0].Phase = 'Before'
-            $sorted[1].Phase = 'After'
-        }
         elseif (-not ($p0 -eq 'Before' -and $p1 -eq 'After')) {
             if ($p0 -ne 'Unknown' -or $p1 -ne 'Unknown') {
                 Write-Warning ("入力が 2 件のため、{0} を Before (試験前)、{1} を After (試験後) として比較します (判定フェーズ: {2} / {3})。" -f $sorted[0].FileName, $sorted[1].FileName, $p0, $p1)
@@ -473,7 +442,9 @@ function Get-SnapshotInputs {
         }
         if (-not $anyKnown) {
             $sorted[0].Phase = 'Before'
+            $sorted[0].PhaseRank = Get-PhaseSortRank 'Before'
             $sorted[$sortedCount - 1].Phase = 'After'
+            $sorted[$sortedCount - 1].PhaseRank = Get-PhaseSortRank 'After'
             for ($i = 1; $i -lt ($sortedCount - 1); $i++) {
                 $sorted[$i].Phase = 'During'
             }

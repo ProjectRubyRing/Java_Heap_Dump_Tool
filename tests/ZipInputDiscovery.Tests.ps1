@@ -574,18 +574,20 @@ $zipPair = Join-Path $tmpRoot 'independent-pair.zip'
 $pathOld = 'back/taskA/perf/heap_histogram_after_20261214_100000.txt'
 $pathNew = 'front/taskB/perf/20261215_110000_after_taskB_before_12345678_histogram.txt'
 $pathBefore = 'back/taskA/perf/heap_histogram_before_20261214_090000.txt'
+$pathBeforeNew = 'front/taskB/perf/heap_histogram_BEFORE_2026-12-15_00-00-01.txt'
 $pathDump = 'front/taskB/perf/heap_after_20261215_110000.hprof'
 $pathTie = 'front/taskB/perf/heap_histogram_after_20261214_100000.txt'
 $histSmall = "num #instances #bytes class name`n1: 1 16 com.example.Payload`nTotal 1 16`n"
 $histLarge = "num #instances #bytes class name`n1: 1 16000000 com.example.Payload`nTotal 1 16000000`n"
 New-TestZip -ZipPath $zipPair -Entries @(
     @{Name=$pathNew;Text=$histLarge}, @{Name=$pathOld;Text=$histSmall},
-    @{Name=$pathBefore;Text=$histSmall}, @{Name=$pathDump;Text='dummy'}, @{Name=$pathTie;Text=$histSmall}
+    @{Name=$pathBefore;Text=$histSmall}, @{Name=$pathBeforeNew;Text=$histLarge},
+    @{Name=$pathDump;Text='dummy'}, @{Name=$pathTie;Text=$histSmall}
 )
 $foundPair = Find-ZipHeapDumpTargets -ZipPath $zipPair
 Test-Case 'ECS collector names coexist with classic matches; a Before label cannot change the After phase' {
     $fromEcs = Select-ZipTargetsByPath -DiscoveryResult $foundPair -EntryPaths $pathNew
-    $fromEcs.SourceType -eq 'HISTOGRAM' -and $fromEcs.Phase -eq 'After' -and $foundPair.AllItems.Count -eq 5
+    $fromEcs.SourceType -eq 'HISTOGRAM' -and $fromEcs.Phase -eq 'After' -and $foundPair.AllItems.Count -eq 6
 }
 $cmdPair = @{ ZipPath=$zipPair; NoDialog=$true; ExcelEngine='OpenXml'; ExportJsonSummary=$true; NoCharts=$true; AppPackagePrefixes=@('com.example.') }
 $pairOut = Join-Path $tmpRoot 'independent.xlsx'
@@ -596,6 +598,25 @@ Test-Case 'independent ZIP pair preserves positive delta and exact source paths 
     $pairReport.beforeSnapshot.zipEntry -eq $pathOld -and $pairReport.afterSnapshot.zipEntry -eq $pathNew -and
     $pairReport.netHeapGrowthMB -eq 15.26 -and $pairReport.overallVerdict -eq 'INFO' -and
     $pairReport.findingsCount -eq 0 -and @($pairReport.topSuspects).Count -eq 0
+}
+$beforeOut = Join-Path $tmpRoot 'independent-before.xlsx'
+& $mainScript @cmdPair -ZipEntryPaths @($pathBeforeNew,$pathBefore) -OutputPath $beforeOut | Out-Null
+$beforeReport = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($beforeOut, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+Test-Case 'Before pair across ZIP folders uses both filename formats and preserves the independent comparison safeguards' {
+    $beforeReport.comparisonMode -eq 'INDEPENDENT_PAIR' -and $beforeReport.netHeapGrowthMB -eq 15.26 -and
+    $beforeReport.beforeSnapshot.zipEntry -eq $pathBefore -and $beforeReport.afterSnapshot.zipEntry -eq $pathBeforeNew -and
+    $beforeReport.overallVerdict -eq 'INFO' -and $beforeReport.findingsCount -eq 0 -and
+    ($beforeReport.analysisNotes -join ' ') -like '*元ラベルは両方 Before*ファイル名の日時*'
+}
+$zipHistOnly = Join-Path $tmpRoot 'before-only.zip'
+New-TestZip -ZipPath $zipHistOnly -Entries @(
+    @{Name='a/heap_histogram_before_20261215_000001.txt';Text=$histLarge},
+    @{Name='z/heap_histogram_before_20261214_235959.txt';Text=$histSmall}
+)
+$beforeOnly = Find-ZipHeapDumpTargets -ZipPath $zipHistOnly
+Test-Case 'two single-histogram folders can be selected separately without merging their sources' {
+    $beforeOnly.Groups.Count -eq 2 -and $beforeOnly.AllItems.Count -eq 2 -and
+    @(Get-DefaultZipSelectedItems -DiscoveryResult $beforeOnly).Count -eq 1
 }
 foreach ($rejection in @(
     @{ paths=@($pathNew,$pathBefore); pattern='*同じ形式の After*'; label='cross-folder Before/After' },
