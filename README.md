@@ -52,14 +52,21 @@ Java_Heap_Dump_Tool/
 │   ├── core/
 │   │   ├── HeapDumpEngine.cs            # C# 5.0 HPROF バイナリ解析・Dominator Tree・GC Root BFS・JBoss/WAR 診断
 │   │   ├── HistogramParser.cs           # C# 5.0 GC.class_histogram 解析・時系列比較・リークスコアリング
+│   │   ├── JhatComparison.cs            # jhat 集計の検証、クラス別差分、両 Excel 出力方式の共通データ
+│   │   ├── EclipseMatParser.cs          # Eclipse MAT のレポート ZIP 解析
 │   │   ├── OpenXmlWorkbookWriter.cs     # C# 5.0 純粋 .NET OpenXML (.xlsx) + グラフ生成エンジン
-│   │   └── OpenXmlReportBuilder.cs      # OpenXML バックエンド用 9 シートレポートビルダー
+│   │   └── OpenXmlReportBuilder.cs      # OpenXML レポート生成
+│   ├── java/
+│   │   └── QueryListener.java           # jhat の解析モデルから HTTP を介さず集計値を出力
 │   └── powershell/
 │       ├── EngineLoader.psm1            # Add-Type コンパイル & SHA-256 DLL キャッシュローダー
 │       ├── InputDiscovery.psm1          # フォルダ自動探索・フェーズ推定・タイムスタンプ整列
 │       ├── ZipInputDiscovery.psm1       # ZIP 内ダンプ自動認識・Windows Forms 選択ダイアログ・一時展開
 │       ├── LauncherDialog.psm1          # 全 CLI 機能を選択・起動できる Windows Forms 実行設定ランチャーダイアログ
-│       ├── ExcelComReport.psm1          # Microsoft Excel COM 9 シートレポート出力モジュール (既定)
+│       ├── HprofComparison.ps1          # 補助解析用の HPROF 選択・gzip 展開
+│       ├── Java8JhatRunner.psm1         # JDK 8 の検出、jhat の実行、一時ファイルの削除
+│       ├── EclipseMatRunner.psm1        # Eclipse MAT の実行とレポート収集
+│       ├── ExcelComReport.psm1          # Microsoft Excel COM レポート出力 (既定)
 │       └── OpenXmlReport.psm1           # OpenXML フォールバック出力モジュール
 ├── scripts/
 │   ├── ecs/
@@ -74,6 +81,7 @@ Java_Heap_Dump_Tool/
     ├── HeapDumpTool.Tests.ps1           # Windows PowerShell 5.1 向け統合テストスイート
     ├── TwoFileComparison.Tests.ps1      # 2ファイル (Before / After) 比較モードの回帰テスト (JDK・Excel 不要)
     ├── ZipInputDiscovery.Tests.ps1      # ZIP 自動認識・選択ダイアログ・E2E 検証テスト (JDK・Excel 不要)
+    ├── Java8Jhat.Tests.ps1              # jhat の集計・警告・実行・Excel 出力の確認
     └── LauncherDialog.Tests.ps1         # .bat 起動・GUI 実行設定ランチャーダイアログ検証テスト (JDK・Excel 不要)
 ```
 
@@ -114,7 +122,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
   - **フォルダ自動認識 (`-InputDir` / `-Recurse`)**: ダンプ格納フォルダを指定して自動探索
   - **フェーズ別ファイル指定 (`-BeforeFiles` / `-DuringFiles` / `-AfterFiles`)**: 各フェーズのファイルを複数指定（Before/After の2ファイル比較にも対応）
   - **マニフェスト JSON (`-ManifestPath`)**: JSON マニフェストを指定
-- **解析オプション**: `-AppPackagePrefixes`、`-ConfigPath`、`-AnalysisMode`、`-MaxGraphObjects`、`-ForceRecompile`
+- **解析オプション**: `-AppPackagePrefixes`、`-ConfigPath`、`-AnalysisMode`、`-MaxGraphObjects`、`-Java8Path`、`-EclipseMatPath`、`-ForceRecompile`
 - **レポート出力オプション**: `-OutputPath`、`-ExcelEngine`、`-OpenReport`、`-ExportJsonSummary`、`-NoCharts`
 - **実行コマンドプレビュー**: 選択内容に対応する PowerShell コマンドラインをリアルタイム表示＆クリップボードへコピー可能
 - **「解析実行」ボタン (処理開始)**: ダイアログ下部に常時表示される紺色のボタンです。クリックすると入力内容を検証し、問題がなければそのまま解析を開始します。入力が不足している場合は、ステータス欄に不足内容を表示してダイアログを開いたままにします (従来は検証が通るまでボタンが無効化され、開始手段が見えませんでした)。ZIP 内対象選択ダイアログの「解析開始」ボタンも同じ動作で、未選択のままクリックしても閉じずに注意を表示します。
@@ -331,7 +339,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 ---
 
-## 出力 Excel レポートの構成 (全 9 シート)
+## 出力 Excel レポートの構成（基本 9 シートと任意の追加シート）
 
 | # | シート名 | 内容・リーク特定での見方 |
 |---|---|---|
@@ -344,6 +352,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 | 7 | `07_JBoss_WAR特化診断` | Undertow ワーカースレッド (`default task-*`) 上の ThreadLocal 残存、HTTP Session、Weld CDI、Hibernate JPA、JDBC/JCA、ECS OOMKill 要因の `DirectByteBuffer` オフヒープ診断 |
 | 8 | `08_スナップショット比較一覧` | 入力ファイル一覧・サイズ・日時・総オブジェクト数・解析モード・所要時間（性能試験エビデンス監査ログ） |
 | 9 | `09_分析ガイド・凡例` | Shallow/Retained Size・残存率・JBoss EAP 8.1.9 / ECS OOMKill 調査プレイブック |
+| 任意 | `10_Eclipse_MAT分析結果` | Eclipse MAT の概要・リーク容疑・上位コンポーネント比較 |
+| 任意 | `java8_jhat分析結果` | Java 8 jhat のオブジェクト数、サイズ、GC Root 数、クラスごとの前後差分 |
 
 ---
 
@@ -360,6 +370,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 | `-AppPackagePrefixes` | 設定 JSON 準拠 | 対象 WAR アプリのパッケージプレフィックス配列 |
 | `-AnalysisMode` | `Auto` | `Auto` / `Full` / `Pruned` / `Streaming` |
 | `-MaxGraphObjects` | `22000000` | Dominator Tree フル構築の上限オブジェクト数 (RAM 32GB 機なら `35000000` 等へ拡張可) |
+| `-Java8Path` | 空欄 | ローカルの JDK 8 の `bin\java.exe`。設定 JSON では `analysis.java8Path` |
+| `-EclipseMatPath` | 空欄 | Eclipse MAT の展開先。設定 JSON では `analysis.eclipseMatPath` |
 | `-ExcelEngine` | `Com` | `Com` (Microsoft Excel COM) / `Auto` (COM→OpenXml 自動切替) / `OpenXml` (Excel 不要) |
 | `-OutputPath` | `.\output\HeapLeakReport_<日時>.xlsx` | 出力 Excel パス |
 | `-ExportJsonSummary` | `false` | CI/自動連携向けに `.summary.json` も出力 |
@@ -380,6 +392,36 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
   - `GC.heap_dump` はヒープ使用量と同程度のディスク空き容量を一時消費し、数秒〜数十秒の STW が発生します。本番トラフィックのない性能試験環境・またはターゲットグループから切り離したタスクで実行し、`ephemeralStorage` の余裕を確保してください。
 - **`.hprof.gz` の読み込みで "heap dump end record (0x2C) is missing" 等の EOF エラーになる場合:**
   - `jcmd GC.heap_dump -gz` の出力は複数の gzip メンバーを連結した形式（マルチメンバー）になることがあり、Windows PowerShell 5.1（.NET Framework）の `GZipStream` は先頭メンバーしか展開できません。末尾メンバーの CRC / サイズ検証で弾かれるか、途中で EOF になります。採取は `-gz` なし（非圧縮）にするか、外部で展開してから `.hprof` を渡してください。
+
+## Java 8 jhat による試験前後比較
+
+1. `Analyze-HeapDumps.bat` を開き、同じ試験の Before と After の HPROF を選択します。フォルダ、ZIP、マニフェストからも読み込めます。
+2. 「解析オプション」の「Java 8 パス (任意)」で「参照...」を押し、Eclipse に同梱された **JDK 8** の `java.exe` を指定します。配置例は `C:\pleiades\java\8\bin\java.exe` です。
+3. 「解析実行」を押します。成功すると Excel COM と OpenXML のどちらでも、通常シートの後に **`java8_jhat分析結果`** が追加されます。Eclipse MAT も指定した場合は両方の結果を別シートに出力します。
+
+```powershell
+.\Analyze-HeapDumps.ps1 -BeforeFiles .\before.hprof -AfterFiles .\after.hprof.gz `
+  -Java8Path 'C:\pleiades\java\8\bin\java.exe' -ExcelEngine OpenXml `
+  -OutputPath .\output\comparison.xlsx -ExportJsonSummary
+```
+
+**パスの扱い**
+
+JDK のルート、`bin`、`bin\javaw.exe`、`bin\jhat.exe`、JDK 内の `jre\bin\java.exe` も指定できます。GUI または CLI の指定を優先し、空欄なら設定 JSON の `analysis.java8Path` を参照します。どちらも空なら Java は起動しません。指定先の実行ファイルを起動するため、信頼できる JDK と設定ファイルを使用してください。`PATH` や `JAVA_HOME` の変更は不要です。
+
+**結果の読み方**
+- 全体のオブジェクト数、合計サイズ、インスタンスのあるクラス名数、クラス定義数、GC Root 数を比較します。同名クラスは ClassLoader をまたいで合算します。サイズは jhat の `getSize()` による推定値で、通常分析や `GC.class_histogram` とは算出方法が異なります。
+- クラスごとに件数、合計サイズ、最大オブジェクトサイズ、件数差、サイズ差、サイズ増減率を表示します。差分は After から Before を引き、サイズ差の絶対値の大きい順に `analysis.topHistogramClasses` 件（既定 500 件）まで表示します。集計は順位で絞る前に行います。
+- 両方の解析が完了した場合に限り、片側で観測されなかったクラスの件数と合計サイズを 0 とします。新規出現時の増減率や、単一 HPROF 入力時の差分は `N/A` です。個体の追跡やリークの確定には使わず、通常のリークスコアも変更しません。
+
+**動作条件と失敗時の扱い**
+- `java.exe`、`jhat.exe`、`javac.exe`、`lib\tools.jar` が揃った JDK 8 が必要です。Eclipse 同梱の JRE 単体や JDK 9 以降では利用できません。ダイアログではファイルの有無を確認し、実行時に `java -version` と `jhat -version` を確認します。
+- Before と After の HPROF を順番に処理します。jhat 2.0 の HTTP リスナーを子 JVM 内でのみ集計用の `QueryListener` に差し替え、待ち受けポートを開きません。JDK 自体は書き換えません。`.hprof.gz` は一時展開するため、非圧縮ファイル 1 件分のディスク空き容量が必要です。
+- HPROF がない、比較対象の採取順や採取元が矛盾する、別フォルダの After 同士を参考比較する、jhat が失敗する、ダンプ 1 件につき 30 分を超える、通常分析と総オブジェクト数が一致しない、などの場合は jhat シートを追加しません。警告と通常分析への切り替え理由をコンソールとシート 01 の注記に表示します。`-ExportJsonSummary` では `java8Jhat` に実行状態と集計結果を記録します。
+- 通常分析の入力自体が破損している場合は、不完全な差分を出さないよう処理を停止します。
+
+検証には `.\tests\Java8Jhat.Tests.ps1 -Java8Path 'C:\pleiades\java\8\bin\java.exe'` を使用できます。パスを省略すると JDK 不要のテストだけを実行します。
+
 ## プラスアルファ機能: Eclipse MAT 連携詳細解析 (`-EclipseMatPath`)
 
 Windows 11 環境に展開した **Eclipse MAT (Memory Analyzer Tool 1.17.0)** のフルパスを GUI ダイアログの「Eclipse MAT パス (任意)」または CLI オプション `-EclipseMatPath`（あるいは設定 JSON の `analysis.eclipseMatPath`）で指定すると、通常の 9 シート解析に加えて Eclipse MAT による詳細解析を実行し、試験前後の詳細比較をまとめた **`10_Eclipse_MAT分析結果`** シートを追加出力します。
@@ -390,4 +432,4 @@ Windows 11 環境に展開した **Eclipse MAT (Memory Analyzer Tool 1.17.0)** �
 - **差分の扱い**: MAT の一覧に片側しか出ていない項目は、ゼロ・新規・解消とはせず、差分を N/A と表示します。MAT の前後差分と標準分析は別の根拠であり、同じ JVM・同じ採取条件だったことを確認してください。
 - **入力の確認**: 明示指定したファイルが解析できない場合、別フェーズのファイルで代用しません。マニフェストは省略できますが、記載した採取時刻が不正、または HPROF ヘッダーと矛盾する場合は確認を求めます。
 - **作業領域**: MAT のインデックスなどは一時領域に出力します。元の HPROF と一時領域が別ドライブの場合はコピーを作るため、一時領域の空き容量を確認してください。
-- **フォールバック動作**: 指定パスに Eclipse MAT が配置されていない場合や実行に失敗した場合は、GUI ステータス・コンソール警告・Excel シート 01 の分析モード注記に利用不可である旨を明示したうえで、通常の 9 シート分析のみへ自動フォールバックして完了します。
+- **フォールバック動作**: 指定パスに Eclipse MAT が配置されていない場合や実行に失敗した場合は、GUI ステータス・コンソール警告・Excel シート 01 の分析モード注記に利用不可である旨を明示したうえで、通常分析を続行します。Java 8 jhat の指定は独立して処理します。

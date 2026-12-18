@@ -55,16 +55,18 @@ function Resolve-SnapshotPhase {
         [string[]]$DuringPatterns,
         [string[]]$AfterPatterns
     )
-    $usesDefaultPatterns = -not ($BeforePatterns -or $DuringPatterns -or $AfterPatterns)
-    if ($null -eq $BeforePatterns -or $BeforePatterns.Length -eq 0) {
-        $BeforePatterns = @('(?i)(^|[_\-./\\])(before|pre|baseline|init|start|t0|00|01_before|mae)([_\-./\\.]|$)')
-    }
-    if ($null -eq $DuringPatterns -or $DuringPatterns.Length -eq 0) {
-        $DuringPatterns = @('(?i)(^|[_\-./\\])(during|mid|load|peak|run|stress|perf|chu|t[1-9])([_\-./\\.]|$)')
-    }
-    if ($null -eq $AfterPatterns -or $AfterPatterns.Length -eq 0) {
-        $AfterPatterns = @('(?i)(^|[_\-./\\])(after|post|end|final|soak|cooldown|postgc|ato)([_\-./\\.]|$)')
-    }
+    $defaultBefore = '(?i)(^|[_\-./\\])(before|pre|baseline|init|start|t0|00|01_before|mae)([_\-./\\.]|$)'
+    if (-not $BeforePatterns) { $BeforePatterns = @($defaultBefore) }
+    $defaultDuring = '(?i)(^|[_\-./\\])(during|mid|load|peak|run|stress|perf|chu|t[1-9])([_\-./\\.]|$)'
+    if (-not $DuringPatterns) { $DuringPatterns = @($defaultDuring) }
+    $defaultAfter = '(?i)(^|[_\-./\\])(after|post|end|final|soak|cooldown|postgc|ato)([_\-./\\.]|$)'
+    if (-not $AfterPatterns) { $AfterPatterns = @($defaultAfter) }
+
+    # The sample JSON explicitly supplies the defaults. Only custom rules
+    # should disable the collector-specific phase precedence.
+    $usesDefaultPatterns = ($BeforePatterns.Length -eq 1 -and $BeforePatterns[0] -ceq $defaultBefore -and
+        $DuringPatterns.Length -eq 1 -and $DuringPatterns[0] -ceq $defaultDuring -and
+        $AfterPatterns.Length -eq 1 -and $AfterPatterns[0] -ceq $defaultAfter)
 
     # The ECS collectors encode the role before the host/task and optional label.
     # A label such as "before" or "00" must not replace that role.

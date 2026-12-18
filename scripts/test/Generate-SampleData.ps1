@@ -326,6 +326,20 @@ $hasJdk = (-not $SyntheticOnly) -and
           ($null -ne (Get-Command java -ErrorAction SilentlyContinue)) -and
           ($null -ne (Get-Command jcmd -ErrorAction SilentlyContinue))
 
+# ProcessHandle and InputStream.readAllBytes in LeakSimulator require Java 9+.
+# A PC configured with JDK 8 for jhat may also have javac 8 on PATH.
+if ($hasJdk) {
+    $versions = & {
+        $ErrorActionPreference = 'Continue' # Java 8 prints version information on stderr.
+        & javac -version 2>&1
+        & java -version 2>&1
+    } | Out-String
+    if ($versions -match '(?m)^(?:javac |(?:java|openjdk) version ")1\.') {
+        Write-Warning 'Java 8 以前の環境では LeakSimulator を実行できないため、合成サンプルを生成します。'
+        $hasJdk = $false
+    }
+}
+
 if ($hasJdk) {
     Write-Host 'JDK (javac / java / jcmd) を検出しました。実物の OpenJDK ヒープダンプを生成します...' -ForegroundColor Cyan
     $buildDir = Join-Path $absOutDir '_sim_classes'

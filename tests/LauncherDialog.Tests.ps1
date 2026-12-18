@@ -185,6 +185,7 @@ $cmdZip = Format-AnalyzerCommandPreview -Parameters @{
     ConfigPath         = 'C:\cfg\my.json'
     AnalysisMode       = 'Pruned'
     MaxGraphObjects    = 15000000
+    Java8Path          = "C:\O'Reilly Java\8\bin\java.exe"
     OutputPath         = 'C:\out\rep.xlsx'
     ExcelEngine        = 'OpenXml'
     NoCharts           = $true
@@ -199,6 +200,7 @@ Test-Case 'Format-AnalyzerCommandPreview: ZIP モード＋全オプション＋�
     $cmdZip -match "-ConfigPath 'C:\\cfg\\my\.json'" -and
     $cmdZip -match '-AnalysisMode Pruned' -and
     $cmdZip -match '-MaxGraphObjects 15000000' -and
+    $cmdZip.Contains("-Java8Path 'C:\O''Reilly Java\8\bin\java.exe'") -and
     $cmdZip -match "-OutputPath 'C:\\out\\rep\.xlsx'" -and
     $cmdZip -match '-ExcelEngine OpenXml' -and
     $cmdZip -match '-NoCharts' -and
@@ -425,6 +427,15 @@ try {
         $pAll.OpenReport -eq $true
     }
 
+    $missingJava = Join-Path $tmpRoot 'missing Java 8\bin\java.exe'
+    $st.Java8PathTextBox.Text = '"' + $missingJava + '"'
+    [System.Windows.Forms.Application]::DoEvents()
+    Test-Case 'Java 8 未検出でも警告を表示し、通常分析を開始できる' {
+        $st.RunButton.Enabled -and $st.Java8HintLabel.Text -match 'フォールバック' -and
+        $st.StatusLabel.Text -match 'jhat' -and $st.PreviewTextBox.Text.Contains('-Java8Path') -and
+        (Get-AnalyzerLauncherParameters -Form $form).Java8Path -eq $missingJava
+    }
+
     # リセットボタン
     $st.ResetButton.PerformClick()
     [System.Windows.Forms.Application]::DoEvents()
@@ -434,6 +445,7 @@ try {
         $st.RunButton.Enabled -eq $true -and
         [string]::IsNullOrEmpty($pReset.ZipPath) -and
         [string]::IsNullOrEmpty($pReset.ConfigPath) -and
+        [string]::IsNullOrEmpty($pReset.Java8Path) -and
         [string]::IsNullOrEmpty($pReset.AnalysisMode) -and
         $pReset.MaxGraphObjects -eq 0 -and
         $st.MaxGraphObjectsNumeric.Enabled -eq $false -and

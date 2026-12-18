@@ -1,4 +1,4 @@
-#Requires -Version 5.1
+﻿#Requires -Version 5.1
 $ErrorActionPreference = 'Stop'
 $repo = Split-Path -Parent $PSScriptRoot
 $mat = Import-Module (Join-Path $repo 'src/powershell/EclipseMatRunner.psm1') -Force -PassThru
@@ -49,6 +49,9 @@ try {
         $items[1].HasReliableTimestamp = $false
         $noMeta = Select-EclipseMatSnapshots $r
         $singleton = Select-EclipseMatSnapshots ([pscustomobject]@{ Snapshots=@($items[1]); BeforeSnapshotIndex=0; AfterSnapshotIndex=0 })
+        $items[2].Phase = 'During'
+        $invalid = Select-EclipseMatSnapshots $r
+        if ($invalid.After -or $invalid.Before) { throw 'During must not replace the missing After dump' }
         [pscustomobject]@{ Valid=$valid; BadGroup=$badGroup; BadClock=$badClock; NoMeta=$noMeta; Singleton=$singleton }
     } $before $after $old
     Assert-Case ($pair.Valid.After.FilePath -eq $after -and $pair.Valid.Before.FilePath -eq $before) 'MAT uses the validated main comparison endpoints'

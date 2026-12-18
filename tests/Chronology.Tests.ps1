@@ -37,6 +37,13 @@ function Invoke-Case([string]$name, [object[]]$entries, [bool]$shouldFail = $fal
     return (Get-Content -LiteralPath ([IO.Path]::ChangeExtension($out, '.summary.json')) -Raw | ConvertFrom-Json)
 }
 try {
+    Import-Module (Join-Path $repo 'src/powershell/InputDiscovery.psm1') -Force
+    $rules = (Get-Content -Raw -Encoding UTF8 (Join-Path $repo 'config/analysis-config.sample.json') | ConvertFrom-Json).phaseDetection
+    $ecsName = '20261215_110000_after_taskB_before_12345678_histogram.txt'
+    $phase = Resolve-SnapshotPhase $ecsName $rules.beforePatterns $rules.duringPatterns $rules.afterPatterns
+    Check ($phase -eq 'After') 'sample config preserves ECS phase ahead of conflicting label'
+    Check ((Resolve-SnapshotPhase $ecsName @('taskB')) -eq 'Before') 'custom phase rules still take priority'
+
     foreach ($pair in @(@('before.txt',16),@('during.txt',1600),@('after.txt',160),@('same.txt',16))) {
         [IO.File]::WriteAllLines((Join-Path $root $pair[0]), @('123:', 'num  #instances  #bytes  class name (module)', "1: 1 $($pair[1]) example.Payload", "Total 1 $($pair[1])"))
     }

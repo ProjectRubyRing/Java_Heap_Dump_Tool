@@ -36,6 +36,7 @@ function Initialize-HeapDumpEngine {
         (Join-Path $CoreSourceDir 'HeapDumpEngine.cs'),
         (Join-Path $CoreSourceDir 'HistogramParser.cs'),
         (Join-Path $CoreSourceDir 'EclipseMatParser.cs'),
+        (Join-Path $CoreSourceDir 'JhatComparison.cs'),
         (Join-Path $CoreSourceDir 'OpenXmlWorkbookWriter.cs'),
         (Join-Path $CoreSourceDir 'OpenXmlReportBuilder.cs')
     )

@@ -27,6 +27,7 @@ function New-Dump([string]$Case) {
         $mem.Write([byte[]](0,0,0,4,0,0,0,0,0,0,0,0), 0, 12)
         # One primitive byte[]: tag, object ID, stack serial, count, type, value.
         [byte[]]$item = 0x23,0,0,0,1,0,0,0,0,0,0,0,1,8,42
+        if ($Case -eq 'UnknownAfterObject') { $item += 0x99 }
         if ($Case -eq 'UnknownSubrecord') { $item[0] = 0x99 }
         if ($Case -eq 'Overrun') { $item[12] = 2 }
         if ($Case -eq 'InvalidLength') { $item[9] = 255 }
@@ -71,7 +72,7 @@ try {
     $valid = New-Dump 'Segmented'
     Assert-Case 'Complete' $valid $true
     Assert-Case 'Monolithic' (New-Dump 'Monolithic') $true
-    foreach ($case in 'MissingEnd','NonzeroEnd','UnknownSubrecord','Overrun','InvalidLength','TrailingData','NoHeap','BadHeader') {
+    foreach ($case in 'MissingEnd','NonzeroEnd','UnknownSubrecord','UnknownAfterObject','Overrun','InvalidLength','TrailingData','NoHeap','BadHeader') {
         Assert-Case $case (New-Dump $case) $false
     }
     Assert-Case 'TruncatedRawRecord' ([byte[]]$valid[0..($valid.Length - 5)]) $false

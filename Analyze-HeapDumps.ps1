@@ -69,6 +69,10 @@
     Eclipse MAT による詳細解析を実行して「10_Eclipse_MAT分析結果」シートを追加します。
     指定パスに Eclipse MAT が配置されていない場合は警告を出力し、通常分析のみへフォールバックします。
 
+.PARAMETER Java8Path
+    Eclipse 同梱の JDK 8 の bin\java.exe のフルパス (任意)。JDK ルート、bin、jhat.exe も指定可。
+    jhat の集計結果を「java8_jhat分析結果」シートに追加します。利用できない場合は警告して通常分析を続行します。
+
 .PARAMETER ExcelEngine
     Excel 出力エンジン: Com (既定・Microsoft Excel COM), Auto (COM試行→OpenXml自動切替), OpenXml (Excel不要)。
 
@@ -114,7 +118,8 @@ param(
     [switch]$NoCharts,
     [switch]$ExportJsonSummary,
     [switch]$OpenReport,
-    [switch]$ForceRecompile
+    [switch]$ForceRecompile,
+    [string]$Java8Path = ''
 )
 
 Set-StrictMode -Version Latest
@@ -150,6 +155,7 @@ $cacheDir   = Join-Path $scriptRoot '.cache'
 Import-Module (Join-Path $psModDir 'EngineLoader.psm1')      -Force
 Import-Module (Join-Path $psModDir 'InputDiscovery.psm1')    -Force
 Import-Module (Join-Path $psModDir 'ZipInputDiscovery.psm1') -Force
+Import-Module (Join-Path $psModDir 'Java8JhatRunner.psm1')  -Force
 Import-Module (Join-Path $psModDir 'LauncherDialog.psm1')    -Force
 Import-Module (Join-Path $psModDir 'ExcelComReport.psm1')    -Force
 Import-Module (Join-Path $psModDir 'OpenXmlReport.psm1')     -Force
@@ -173,6 +179,7 @@ $effectiveAppPackagePrefixes = @($AppPackagePrefixes)
 $effectiveAnalysisMode       = $AnalysisMode
 $effectiveMaxGraphObjects    = $MaxGraphObjects
 $effectiveEclipseMatPath     = $EclipseMatPath
+$effectiveJava8Path          = $Java8Path
 $effectiveExcelEngine        = $ExcelEngine
 $effectiveNoCharts           = [bool]$NoCharts.IsPresent
 $effectiveExportJsonSummary  = [bool]$ExportJsonSummary.IsPresent
@@ -217,6 +224,7 @@ try {
                 AnalysisMode       = $effectiveAnalysisMode
                 MaxGraphObjects    = $effectiveMaxGraphObjects
                 EclipseMatPath     = $effectiveEclipseMatPath
+                Java8Path          = $effectiveJava8Path
                 ExcelEngine        = $effectiveExcelEngine
                 NoCharts           = $effectiveNoCharts
                 ExportJsonSummary  = $effectiveExportJsonSummary
@@ -243,6 +251,7 @@ try {
             $effectiveAnalysisMode       = [string]$launcherParams.AnalysisMode
             $effectiveMaxGraphObjects    = [int]$launcherParams.MaxGraphObjects
             $effectiveEclipseMatPath     = [string](Get-OptionalProp -Object $launcherParams -Name 'EclipseMatPath' -Default '')
+            $effectiveJava8Path          = [string]$launcherParams.Java8Path
             $effectiveExcelEngine        = [string]$launcherParams.ExcelEngine
             $effectiveNoCharts           = [bool]$launcherParams.NoCharts
             $effectiveExportJsonSummary  = [bool]$launcherParams.ExportJsonSummary
@@ -277,7 +286,7 @@ try {
         $cfgSchema = [ordered]@{
             target         = @('environmentName', 'appPackagePrefixes', 'warNames', 'jbossPackagePrefixes', 'thirdPartyPackagePrefixes')
             phaseDetection = @('beforePatterns', 'duringPatterns', 'afterPatterns')
-            analysis       = @('mode', 'maxGraphObjects', 'topSuspects', 'topHistogramClasses', 'topDominators', 'topStaticHolders', 'topCollections', 'minCollectionElements', 'minGrowthBytesForAlert', 'highUnreclaimedRatioThreshold', 'criticalLeakScoreThreshold', 'highLeakScoreThreshold', 'mediumLeakScoreThreshold', 'eclipseMatPath')
+            analysis       = @('mode', 'maxGraphObjects', 'topSuspects', 'topHistogramClasses', 'topDominators', 'topStaticHolders', 'topCollections', 'minCollectionElements', 'minGrowthBytesForAlert', 'highUnreclaimedRatioThreshold', 'criticalLeakScoreThreshold', 'highLeakScoreThreshold', 'mediumLeakScoreThreshold', 'eclipseMatPath', 'java8Path')
             report         = @('excelEngine', 'includeCharts', 'fontName', 'maxGcRootPathDepth')
         }
         if ($null -eq $cfg -or $cfg -isnot [System.Management.Automation.PSCustomObject]) {
@@ -625,6 +634,23 @@ elseif (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
     }
 }
 
+# Run against the validated HPROF endpoints, before ZIP cleanup. jhat is
+# supplemental evidence and must never change the normal leak score.
+if ([string]::IsNullOrWhiteSpace($effectiveJava8Path)) {
+    $effectiveJava8Path = [string](Get-OptionalProp -Object $cfgAnalysis -Name 'java8Path')
+}
+if (-not [string]::IsNullOrWhiteSpace($effectiveJava8Path)) {
+    Write-Host 'Java 8 jhat の追加分析を実行しています...' -ForegroundColor Yellow
+    $jhat = Invoke-Java8JhatAnalysis -Java8Path $effectiveJava8Path -Report $report -TopClasses $sOpts.TopHistogramClasses
+    $report.JhatResult = $jhat
+    if ($jhat.HasData) {
+        $report.AnalysisNotes.Add(('java8_jhat分析結果 シートを追加しました。' + $jhat.Subtitle))
+        Write-Host ("  -> jhat 完了  {0}" -f $jhat.Section) -ForegroundColor Green
+    } else {
+        $report.AnalysisNotes.Insert(0, $jhat.WarningMessage)
+    }
+}
+
 $effectiveEngine = $effectiveExcelEngine
 if ([string]::IsNullOrEmpty($effectiveEngine)) {
     $vEng = Get-OptionalProp -Object $cfgReport -Name 'excelEngine'
@@ -689,6 +715,16 @@ if ($effectiveExportJsonSummary) {
         beforeSnapshot     = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $bs = $report.Snapshots[$report.BeforeSnapshotIndex]; [PSCustomObject]@{ fileName = $bs.FileName; phase = $bs.Phase; sourceType = $bs.SourceType; zipEntry = $zipInputByPath[$bs.FilePath] } } else { $null })
         afterSnapshot      = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $as = $report.Snapshots[$report.AfterSnapshotIndex]; [PSCustomObject]@{ fileName = $as.FileName; phase = $as.Phase; sourceType = $as.SourceType; zipEntry = $zipInputByPath[$as.FilePath] } } else { $null })
         analysisNotes      = @($report.AnalysisNotes)
+        java8Jhat          = $(if ($null -ne $report.JhatResult) {
+            [PSCustomObject]@{
+                status         = $jhat.Status
+                hasData        = $jhat.HasData
+                version        = $jhat.Version
+                before         = $jhat.Before
+                after          = $jhat.After
+                warningMessage = $jhat.WarningMessage
+            }
+        } else { $null })
         eclipseMat         = $(if ($null -ne $report.EclipseMatResult) {
             [PSCustomObject]@{
                 status             = $report.EclipseMatResult.Status

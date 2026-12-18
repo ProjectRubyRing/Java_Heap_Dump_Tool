@@ -65,7 +65,7 @@ function Protect-ExcelCellText {
         $s = $s.Substring(0, 32000) + "..."
     }
     # 先頭が数式記号の文字列が意図せず数式評価されるのを防ぐ (明示的Formula以外)
-    if ($s.StartsWith("=") -or $s.StartsWith("@")) {
+    if ($s -match '^\s*[=+@-]') {
         $s = "'" + $s
     }
     return $s
@@ -187,7 +187,7 @@ function Set-ExcelCellValueSafe {
     )
     $v = $Value
     if ($null -ne $v -and $v -is [psobject]) {
-        $v = $v.BaseObject
+        $v = $v.PSObject.BaseObject
     }
     if ($v -is [long] -or $v -is [uint64] -or $v -is [float] -or $v -is [decimal] -or $v -is [uint32]) {
         $v = [double]$v
@@ -195,7 +195,7 @@ function Set-ExcelCellValueSafe {
     elseif ($v -is [int16] -or $v -is [uint16] -or $v -is [byte] -or $v -is [sbyte]) {
         $v = [int]$v
     }
-    $target = if ($null -ne $TargetRange -and $TargetRange -is [psobject]) { $TargetRange.BaseObject } else { $TargetRange }
+    $target = $TargetRange.PSObject.BaseObject
     try {
         $invokeArgs = New-Object 'object[]' 1
         $invokeArgs[0] = $v
@@ -266,7 +266,7 @@ function Set-ExcelRangeMatrixSafe {
         for ($c = 0; $c -lt $cols; $c++) {
             $v = $Matrix[$r, $c]
             if ($null -ne $v -and $v -is [psobject]) {
-                $v = $v.BaseObject
+                $v = $v.PSObject.BaseObject
             }
             if ($v -is [long] -or $v -is [uint64] -or $v -is [float] -or $v -is [decimal] -or $v -is [uint32]) {
                 $v = [double]$v
@@ -285,7 +285,7 @@ function Set-ExcelRangeMatrixSafe {
 
     # PowerShell 5.1 の COM プロパティバインダが object[,] を string に誤キャストする不具合を回避するため、
     # BaseObject をアンラップした上で Reflection.InvokeMember (IDispatch SetProperty) で直接 Value2 を設定する
-    $target = if ($null -ne $Range -and $Range -is [psobject]) { $Range.BaseObject } else { $Range }
+    $target = $Range.PSObject.BaseObject
     try {
         $invokeArgs = New-Object 'object[]' 1
         $invokeArgs[0] = $clean
@@ -1758,6 +1758,36 @@ function Export-HeapAnalysisExcelCom {
 
             Set-ExcelColumnWidths -Sheet $ws10 -Widths @(30, 14, 36, 15, 16, 24, 22, 34)
             Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws10 -TabColorHex '#D4D4D4'
+        }
+
+        if ($null -ne $Report.JhatResult -and $Report.JhatResult.HasData) {
+            $jhat = $Report.JhatResult
+            $lastSheet = $ws09
+            if ($hasMatSheet) { $lastSheet = $ws10 }
+            $wsJhat = & $addSheet ([JavaHeapDumpTool.JhatComparison]::SheetName) $lastSheet
+            Write-Host '  -> java8_jhat分析結果 作成中...' -ForegroundColor Gray
+            Set-ExcelBanner -Sheet $wsJhat -Title $jhat.Title -Subtitle $jhat.Subtitle -SpanCols 11 -FontName $FontName
+            Set-ExcelSectionBar -Sheet $wsJhat -Row 3 -Title ([JavaHeapDumpTool.JhatComparison]::Note) -SpanCols 11 -FontName $FontName
+            Set-ExcelTableHeader -Sheet $wsJhat -Row 4 -Headers $jhat.SummaryHeaders -FontName $FontName -RowHeight 28
+            $summaryRange = Write-ExcelBulkMatrix -Sheet $wsJhat -StartRow 5 -StartCol 1 -Matrix $jhat.SummaryRows -FontName $FontName
+            Release-ComObjectSafe $summaryRange
+            $wsJhat.Range('B5:D9').NumberFormat = '#,##0'
+            Set-ExcelZebraShading -Sheet $wsJhat -StartRow 5 -EndRow 9 -LastCol 4
+
+            Set-ExcelSectionBar -Sheet $wsJhat -Row 11 -Title $jhat.Section -SpanCols 11 -FontName $FontName
+            Set-ExcelTableHeader -Sheet $wsJhat -Row 12 -Headers $jhat.ClassHeaders -FontName $FontName -RowHeight 28
+            $classes = $jhat.ClassRows.Clone()
+            for ($i = 0; $i -lt $classes.GetLength(0); $i++) {
+                $classes[$i, 0] = Protect-ExcelCellText $classes[$i, 0]
+            }
+            $lastRow = 12 + $classes.GetLength(0)
+            $classRange = Write-ExcelBulkMatrix -Sheet $wsJhat -StartRow 13 -StartCol 1 -Matrix $classes -FontName $FontName
+            Release-ComObjectSafe $classRange
+            $wsJhat.Range("C13:K$lastRow").NumberFormat = '#,##0'
+            $wsJhat.Range("I13:I$lastRow").NumberFormat = '0.0%'
+            Set-ExcelZebraShading -Sheet $wsJhat -StartRow 13 -EndRow $lastRow -LastCol 11
+            Set-ExcelColumnWidths -Sheet $wsJhat -Widths ([JavaHeapDumpTool.JhatComparison]::Widths)
+            Set-ExcelSheetPrintAndView -Excel $excel -Sheet $wsJhat -TabColorHex '#35736B' -FreezeRow 12 -FreezeCol 1 -FilterHeaderRow 12 -FilterLastCol 11 -FilterLastRow $lastRow
         }
 
         # 先頭シートをアクティブ化して保存
