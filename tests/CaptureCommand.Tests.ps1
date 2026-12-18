@@ -53,6 +53,10 @@ try {
     & $entry @common -Action Both -RunGcBeforeDump -KeepContainerFile -IncludeUnreachableInHistogram -LocalOutputDir $local -ContainerDumpDir $remote -S3Bucket 'test-bucket' -S3Prefix "result's 日本語"
     Assert-True ($mock.Calls.Count -eq 4) 'three execute-command calls and one S3 download'
     Assert-True (@(Get-ChildItem -LiteralPath $local -Filter '*01234567_*_histogram.txt').Count -eq 1) 'full task ARN yields a safe local basename'
+    # The analyzer reads YYYYMMDD_HHMMSS in collector names as UTC, like capture_in_container.sh (date -u).
+    $histoName = (Get-ChildItem -LiteralPath $local -Filter '*_histogram.txt' | Select-Object -First 1).Name
+    $nameUtc = [DateTime]::ParseExact($histoName.Substring(0, 15), 'yyyyMMdd_HHmmss', [Globalization.CultureInfo]::InvariantCulture)
+    Assert-True ([Math]::Abs(([DateTime]::UtcNow - $nameUtc).TotalMinutes) -lt 5) 'collector file name timestamp is UTC'
     $commands = @(0..2 | ForEach-Object {
         $argv = $mock.Calls[$_]
         [string]$argv[[Array]::IndexOf($argv, '--command') + 1]
@@ -102,7 +106,12 @@ case "$2" in
     VM.flags)
         printf '%s\n' '   size_t MaxHeapSize = 5725224960 {product} {command line}'
         if [ "$MODE" = duplicate ]; then printf '%s\n' 'size_t MaxHeapSize := 10'; fi ;;
-    GC.heap_dump) if [ "$MODE" = empty-dump ]; then : > "$3"; else printf 'stub dump' > "$3"; fi ;;
+    GC.heap_dump)
+        case "$MODE" in
+            empty-dump) : > "$3"; printf '%s\n' 'Heap dump file created [0 bytes in 0.001 secs]' ;;
+            incomplete-dump) printf 'partial' > "$3"; printf '%s\n' 'Dump file is incomplete: No space left on device' ;;
+            *) printf 'stub dump' > "$3"; printf '%s\n' 'Heap dump file created [9 bytes in 0.001 secs]' ;;
+        esac ;;
     *) exit 98 ;;
 esac
 '@
@@ -170,6 +179,11 @@ printf '<%s>\n' "$@" >> "$TRACE_FILE"
             $result = @(& /bin/sh -c $commands[2] 2>&1)
             Assert-True ($LASTEXITCODE -eq 1 -and $result -contains '__CAPTURE_EXIT__=1' -and
                 @(Get-ChildItem -LiteralPath $remote -Filter '*.hprof*').Count -eq 0) 'exit zero from jcmd with empty dump cannot gzip or publish'
+
+            $env:MODE = 'incomplete-dump'
+            $result = @(& /bin/sh -c $commands[2] 2>&1)
+            Assert-True ($LASTEXITCODE -eq 1 -and $result -contains '__CAPTURE_EXIT__=1' -and
+                @(Get-ChildItem -LiteralPath $remote -Filter '*.hprof*').Count -eq 0) 'exit zero from jcmd with a truncated (incomplete) dump cannot gzip or publish'
 
         }
         finally {

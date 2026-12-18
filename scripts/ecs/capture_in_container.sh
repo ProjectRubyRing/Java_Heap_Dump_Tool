@@ -183,7 +183,26 @@ if [ "${MODE}" = "hprof" ] || [ "${MODE}" = "both" ]; then
     HPROF_RAW="${WORK_DIR}/capture.hprof"
     HPROF_GZ="${OUT_DIR}/${BASE}.hprof.gz"
     echo "[INFO] GC.heap_dump 取得中 -> ${HPROF_RAW} (一時的に STW が発生します)"
-    jcmd "${PID}" GC.heap_dump "${HPROF_RAW}"
+    # jcmd は「Unable to create ...」や「Dump file is incomplete: No space left on device」
+    # (書き込み途中のディスク枯渇) でも終了コード 0 を返す。後者は途中までの .hprof が
+    # 残るため、ファイルの有無だけでは判定できない。jcmd 自身の完了行も必須にする。
+    if ! DUMP_LOG="$(jcmd "${PID}" GC.heap_dump "${HPROF_RAW}" 2>&1)"; then
+        printf '%s\n' "${DUMP_LOG}" >&2
+        echo "[ERROR] GC.heap_dump の実行に失敗しました。" >&2
+        exit 1
+    fi
+    printf '%s\n' "${DUMP_LOG}"
+    case "${DUMP_LOG}" in
+        *"Dump file is incomplete"*|*"Unable to create"*)
+            echo "[ERROR] GC.heap_dump が不完全または失敗と報告しました。不完全なダンプは公開しません。" >&2
+            exit 1
+            ;;
+        *"Heap dump file created"*) ;;
+        *)
+            echo "[ERROR] GC.heap_dump の完了メッセージ (Heap dump file created) を確認できません。不完全なダンプは公開しません。" >&2
+            exit 1
+            ;;
+    esac
     if [ ! -s "${HPROF_RAW}" ]; then
         echo "[ERROR] GC.heap_dump が有効な出力ファイルを作成しませんでした。" >&2
         exit 1

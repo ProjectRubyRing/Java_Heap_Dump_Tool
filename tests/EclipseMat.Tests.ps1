@@ -87,6 +87,32 @@ try {
     Assert-Case ($common.Count -eq 1 -and $common[0].HasDelta -and $common[0].DeltaBytes -eq 250) 'Subtract matched measurements'
     $unknown = [JavaHeapDumpTool.EclipseMatReportParser]::BuildComparison('', '', '', '', '', '', '', '', '', '', $opaque, '', 0)
     Assert-Case (-not $unknown.HasData -and -not $unknown.HasSuspects2Comparison) 'Unknown report format is not proof that no leak suspects exist'
+
+    # A timed-out ParseHeapDump.bat must not leave MemoryAnalyzer.exe (a child of cmd.exe) running.
+    if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
+        $pidFile = Join-Path $dir 'child.pid'
+        $psi = New-Object Diagnostics.ProcessStartInfo
+        $psi.FileName = '/bin/sh'
+        $psi.Arguments = ('-c "sleep 300 & echo $! > ''{0}''; wait"' -f $pidFile)
+        $psi.UseShellExecute = $false
+        $launcher = [Diagnostics.Process]::Start($psi)
+        try {
+            for ($i = 0; $i -lt 50 -and -not (Test-Path -LiteralPath $pidFile); $i++) { Start-Sleep -Milliseconds 100 }
+            $childId = [int]([IO.File]::ReadAllText($pidFile).Trim())
+            & $mat { param($p) Stop-EclipseMatProcessTree -Process $p } $launcher
+            Start-Sleep -Milliseconds 300
+            # 親 (sh) が先に終了すると子は init に引き取られる。init が回収しないコンテナでは
+            # ゾンビ (State: Z) として残るが、実行は止まっているので終了扱いにする。
+            $statusPath = "/proc/$childId/status"
+            $childAlive = (Test-Path -LiteralPath $statusPath) -and
+                -not ((Get-Content -LiteralPath $statusPath -ErrorAction SilentlyContinue) -match '^State:\s+Z')
+            if ($childAlive) { Stop-Process -Id $childId -Force -ErrorAction SilentlyContinue }
+            Assert-Case ($launcher.HasExited -and -not $childAlive) 'MAT timeout stops the launcher and its child processes'
+        } finally {
+            if (-not $launcher.HasExited) { $launcher.Kill() }
+            $launcher.Dispose()
+        }
+    }
 } finally {
     Remove-Item -LiteralPath $dir -Recurse -Force
 }

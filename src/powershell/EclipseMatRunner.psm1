@@ -191,6 +191,27 @@ function Select-EclipseMatSnapshots {
     return Select-ComparisonHprofs -Report $Report
 }
 
+function Stop-EclipseMatProcessTree {
+    # ParseHeapDump.bat は cmd.exe -> MemoryAnalyzer.exe と子プロセスを起動する。
+    # Process.Kill() は cmd.exe しか終了しないため、タイムアウト後も MAT が動き続け、
+    # 作業フォルダ (数 GB のインデックス) をロックして削除できなくなる。子孫ごと終了する。
+    param([System.Diagnostics.Process]$Process)
+    if ($null -eq $Process) { return }
+    try { if ($Process.HasExited) { return } } catch { return }
+    $treeKill = $Process.GetType().GetMethod('Kill', [Type[]]@([bool]))
+    if ($null -ne $treeKill) {
+        # .NET Core 3.0 以降 (PowerShell 7)
+        try { [void]$treeKill.Invoke($Process, @($true)) } catch {}
+    }
+    elseif ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
+        # Windows PowerShell 5.1 (.NET Framework) には子孫を終了する API がない
+        $taskkill = Join-Path ([Environment]::SystemDirectory) 'taskkill.exe'
+        try { & $taskkill /PID $Process.Id /T /F 2>&1 | Out-Null } catch {}
+    }
+    try { if (-not $Process.HasExited) { $Process.Kill() } } catch {}
+    try { [void]$Process.WaitForExit(10000) } catch {}
+}
+
 function Invoke-EclipseMatCli {
     param(
         [Parameter(Mandatory = $true)]$Installation,
@@ -233,7 +254,7 @@ function Invoke-EclipseMatCli {
         $stdErrTask = $proc.StandardError.ReadToEndAsync()
         $exited = $proc.WaitForExit($timeoutMs)
         if (-not $exited) {
-            try { $proc.Kill() } catch {}
+            Stop-EclipseMatProcessTree -Process $proc
             return [PSCustomObject]@{
                 Success  = $false
                 ExitCode = -1
@@ -408,7 +429,14 @@ function Invoke-EclipseMatAnalysis {
     }
     finally {
         if (-not [string]::IsNullOrEmpty($workDir) -and (Test-Path -LiteralPath $workDir)) {
-            try { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+            for ($attempt = 0; $attempt -lt 3 -and (Test-Path -LiteralPath $workDir); $attempt++) {
+                if ($attempt -gt 0) { Start-Sleep -Seconds 2 }
+                try { Remove-Item -LiteralPath $workDir -Recurse -Force -ErrorAction SilentlyContinue } catch {}
+            }
+            if (Test-Path -LiteralPath $workDir) {
+                # 展開した HPROF や MAT インデックスは数 GB になるため、残った場合は場所を知らせる
+                Write-Warning ("Eclipse MAT の一時フォルダを削除できませんでした。不要であれば手動で削除してください: {0}" -f $workDir)
+            }
         }
     }
 }
