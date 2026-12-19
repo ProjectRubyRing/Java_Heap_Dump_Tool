@@ -915,12 +915,20 @@ namespace JavaHeapDumpTool
         public long ObjectId { get; set; }
         public string ObjectIdHex { get; set; }
         public string CollectionClassName { get; set; }
+        // Only collections with a known element count are listed.
         public int ElementCount { get; set; }
+        // Read BackingCapacity / EmptySlotRatio / RetainedBytes only when the matching flag is
+        // set. The values are 0 otherwise and must be shown as N/A, not as a measured 0:
+        // a LinkedList has no slot array, an array length may not have been recorded, and
+        // Streaming mode does not compute retained sizes.
         public int BackingCapacity { get; set; }
+        public bool HasBackingCapacity { get; set; }
         public double EmptySlotRatio { get; set; }
+        public bool HasEmptySlotRatio { get; set; }
         public long ShallowBytes { get; set; }
         public long RetainedBytes { get; set; }
         public double RetainedPercent { get; set; }
+        public bool HasRetainedBytes { get; set; }
         public string OwnerClassName { get; set; }
         public string OwnerLayer { get; set; }
         public string OwnerGcRootPath { get; set; }
@@ -1086,10 +1094,11 @@ namespace JavaHeapDumpTool
         public int FieldOffFirst; // LinkedList.first
         public int FieldOffHead; // ArrayDeque.head
         public int FieldOffTail; // ArrayDeque.tail
+        public int FieldOffCounterCells; // ConcurrentHashMap.counterCells
 
         // Precomputed Pass 2A/2B hot-path caches (eliminates per-instance superclass walks & linear field scans)
-        public byte SpecialKind;      // 0=None, 1=String, 2=ModuleCl, 3=Module, 4=ModuleId, 5=Thread, 6=ThreadLocalMap, 7=ThreadLocalEntry, 8=DirectByteBuffer, 9=HttpSession, 10=HashMapNode, 11=ChmNode, 12=Collection
-        public byte ArraySpecialKind; // 0=None, 1=ThreadLocalMap$Entry[], 2=Object[]/MapNode[]
+        public byte SpecialKind;      // 0=None, 1=String, 2=ModuleCl, 3=Module, 4=ModuleId, 5=Thread, 6=ThreadLocalMap, 7=ThreadLocalEntry, 8=DirectByteBuffer, 9=HttpSession, 10=HashMapNode, 11=ChmNode, 12=Collection, 13=ChmCounterCell
+        public byte ArraySpecialKind; // 0=None, 1=ThreadLocalMap$Entry[], 2=Object[]/MapNode[], 3=ConcurrentHashMap$CounterCell[]
         public int ClassNodeIdx;      // Graph node index of this class object (cached in Pass 2A for Pass 2B)
         public int SpOff1 = -1;       // Primary special field offset
         public int SpOff2 = -1;       // Secondary special field offset
@@ -1139,12 +1148,319 @@ namespace JavaHeapDumpTool
         public int NodeIdx;
         public long ObjectId;
         public int ClassIdx;
-        public int Size;
+        public int Kind;              // ClassMeta.CollectionKind
+        public int Size;              // element count; -1 while unknown
         public int Head;
         public int Tail;
         public bool IsMapDelegate;
-        public long BackingArrayId;
+        public long BackingArrayId;   // table / elementData / elements / array, or a HashSet's map
         public long ShallowBytes;
+        // ConcurrentHashMap: size() is baseCount plus the CounterCell values.
+        public bool HasBaseCount;
+        public long BaseCount;
+        public long CounterCellsId;
+        public bool CounterCellsAdded;
+        // HashSet: the backing map's table, taken when the map is read so that the set does not
+        // depend on the map itself staying among the candidates.
+        public long DelegateTableId;
+        // Length of the backing array when it was read while resolving the size (ArrayDeque, CopyOnWriteArrayList).
+        public int KnownCapacity;
+        // Selection among the candidates: the best element count known so far, and the
+        // encounter order (earlier wins a tie, as before).
+        public long RankSize;
+        public int Order;
+        public CollectionCandidate PendingNext;
+    }
+
+    // What is known about a collection's size. Reports read ElementCount / Capacity only when
+    // the matching flag is set; an unknown value is never shown as 0.
+    internal struct CollectionSizeInfo
+    {
+        public bool HasElementCount;
+        public int ElementCount;
+        public bool HasCapacity;
+        public int Capacity;
+        public long BackingArrayId;
+    }
+
+    // Keeps at most Capacity collection candidates, the ones with the most elements, instead of
+    // the first ones in heap-dump order (small collections dumped first used to fill the limit and
+    // hide a large cache dumped later). A size that depends on an object not read yet (a HashSet's
+    // map, a CopyOnWriteArrayList / ArrayDeque array) is resolved when that object is read.
+    internal sealed class CollectionCandidateCollector
+    {
+        public const int Capacity = 50000;
+        private const int PendingCapacity = 100000;
+        private const int MinElements = 100; // same admission size as before for sized collections
+
+        private readonly List<CollectionCandidate> _heap = new List<CollectionCandidate>(4096);
+        private readonly Dictionary<long, CollectionCandidate> _pending = new Dictionary<long, CollectionCandidate>();
+        private Queue<long> _pendingOrder = new Queue<long>();
+        // HashMaps with at least MinElements entries: id -> (size, table), for a HashSet read after its map.
+        private readonly Dictionary<long, KeyValuePair<int, long>> _largeMaps = new Dictionary<long, KeyValuePair<int, long>>();
+        private readonly Dictionary<long, int> _arrayLengths;
+        private int _order;
+
+        public readonly Dictionary<long, long> CounterCellValues = new Dictionary<long, long>();
+        public readonly Dictionary<long, long[]> CounterCellArrays = new Dictionary<long, long[]>();
+        public long DroppedBySize;
+        public long DroppedPending;
+
+        public CollectionCandidateCollector(Dictionary<long, int> arrayLengths)
+        {
+            _arrayLengths = arrayLengths;
+        }
+
+        public bool HasPending { get { return _pending.Count > 0; } }
+
+        public void Offer(CollectionCandidate cc)
+        {
+            cc.Order = _order++;
+            switch (cc.Kind)
+            {
+                case 2: // ConcurrentHashMap
+                    cc.Size = cc.HasBaseCount ? ClampCount(cc.BaseCount) : -1;
+                    if (cc.CounterCellsId != 0)
+                    {
+                        // Contended maps are few; keep them all and add the cells after the pass.
+                        cc.RankSize = long.MaxValue;
+                        Rank(cc);
+                    }
+                    else if (cc.BackingArrayId != 0 || cc.Size >= MinElements)
+                    {
+                        if (cc.Size < 0) return; // no baseCount: the element count is unknown
+                        cc.RankSize = cc.Size;
+                        Rank(cc);
+                    }
+                    return;
+                case 5: // HashSet / LinkedHashSet: the size of the backing map
+                    if (cc.BackingArrayId == 0) return;
+                    KeyValuePair<int, long> map;
+                    if (_largeMaps.TryGetValue(cc.BackingArrayId, out map)) { ResolveSet(cc, map.Key, map.Value); return; }
+                    AddPending(cc.BackingArrayId, cc);
+                    return;
+                case 7: // ArrayDeque
+                    if (cc.Head >= 0 && cc.Tail >= cc.Head)
+                    {
+                        cc.Size = cc.Tail - cc.Head; // no wrap-around: the array length is not needed
+                        cc.RankSize = cc.Size;
+                        Rank(cc);
+                        return;
+                    }
+                    ResolveOrWaitForArray(cc);
+                    return;
+                case 8: // CopyOnWriteArrayList: the array length is the size
+                    if (cc.BackingArrayId == 0) { cc.Size = 0; cc.RankSize = 0; Rank(cc); return; }
+                    ResolveOrWaitForArray(cc);
+                    return;
+                default:
+                    if (cc.Size < MinElements) return;
+                    cc.RankSize = cc.Size;
+                    Rank(cc);
+                    if (cc.Kind == 1)
+                        _largeMaps[cc.ObjectId] = new KeyValuePair<int, long>(cc.Size, cc.BackingArrayId);
+                    return;
+            }
+        }
+
+        // Called for every HashMap / LinkedHashMap / WeakHashMap instance (also small ones):
+        // a HashSet read earlier may be waiting for its size.
+        public void OnMapInstance(long objId, int size, long tableId)
+        {
+            CollectionCandidate waiting = TakePending(objId);
+            for (CollectionCandidate cc = waiting; cc != null; )
+            {
+                CollectionCandidate next = cc.PendingNext;
+                cc.PendingNext = null;
+                if (size >= 0) ResolveSet(cc, size, tableId);
+                cc = next;
+            }
+        }
+
+        public void OnObjectArray(long arrId, int length)
+        {
+            CollectionCandidate waiting = TakePending(arrId);
+            for (CollectionCandidate cc = waiting; cc != null; )
+            {
+                CollectionCandidate next = cc.PendingNext;
+                cc.PendingNext = null;
+                ResolveFromArray(cc, length);
+                cc = next;
+            }
+        }
+
+        // Adds the CounterCell values to the contended ConcurrentHashMaps and returns the
+        // selected candidates in heap-dump order. Collections whose size could not be resolved
+        // are left out (they used to be listed with the array length or -1 as their size).
+        public List<CollectionCandidate> Finish(List<string> warnings)
+        {
+            int baseCountOnly = 0;
+            for (int i = 0; i < _heap.Count; i++)
+            {
+                CollectionCandidate cc = _heap[i];
+                if (cc.Kind != 2 || cc.CounterCellsId == 0) continue;
+                long[] cells;
+                bool complete = CounterCellArrays.TryGetValue(cc.CounterCellsId, out cells);
+                long sum = cc.BaseCount;
+                for (int c = 0; complete && c < cells.Length; c++)
+                {
+                    if (cells[c] == 0) continue;
+                    long value;
+                    if (CounterCellValues.TryGetValue(cells[c], out value)) sum += value;
+                    else complete = false;
+                }
+                if (complete && cc.HasBaseCount)
+                {
+                    cc.Size = ClampCount(sum);
+                    cc.CounterCellsAdded = true;
+                }
+                else if (cc.HasBaseCount) baseCountOnly++;
+            }
+            List<CollectionCandidate> result = new List<CollectionCandidate>(_heap);
+            result.Sort(delegate(CollectionCandidate a, CollectionCandidate b) { return a.Order.CompareTo(b.Order); });
+
+            if (DroppedBySize > 0)
+                warnings.Add(string.Format(
+                    "肥大化コレクションの候補が上限 {0:N0} 件を超えたため、要素数の少ない {1:N0} 件を集計から除外しました (要素数の多い順に {0:N0} 件を残しています)。",
+                    Capacity, DroppedBySize));
+            if (DroppedPending > 0)
+                warnings.Add(string.Format(
+                    "格納先の配列または Map を読み取る前に保留数の上限に達したため、要素数を確認できないコレクション {0:N0} 件を集計から除外しました。",
+                    DroppedPending));
+            if (baseCountOnly > 0)
+                warnings.Add(string.Format(
+                    "ConcurrentHashMap {0:N0} 件は CounterCell を読み取れなかったため、要素数が baseCount だけの値です (実際より少ない可能性があります)。",
+                    baseCountOnly));
+            return result;
+        }
+
+        private void ResolveOrWaitForArray(CollectionCandidate cc)
+        {
+            int length;
+            if (cc.BackingArrayId != 0 && _arrayLengths.TryGetValue(cc.BackingArrayId, out length))
+            {
+                ResolveFromArray(cc, length);
+                return;
+            }
+            if (cc.BackingArrayId == 0) return;
+            AddPending(cc.BackingArrayId, cc);
+        }
+
+        private void ResolveFromArray(CollectionCandidate cc, int length)
+        {
+            if (length < 0) return;
+            cc.KnownCapacity = length;
+            if (cc.Kind == 8)
+            {
+                cc.Size = length;
+            }
+            else if (cc.Kind == 7)
+            {
+                // ArrayDeque keeps head (first element) and tail (next free slot) within the array.
+                if (cc.Head < 0 || cc.Tail < 0 || cc.Head >= length || cc.Tail >= length) return;
+                int diff = cc.Tail - cc.Head;
+                cc.Size = diff >= 0 ? diff : diff + length;
+            }
+            else return;
+            cc.RankSize = cc.Size;
+            Rank(cc);
+        }
+
+        private void ResolveSet(CollectionCandidate cc, int mapSize, long tableId)
+        {
+            // As before, a set is listed when its backing map has at least MinElements entries.
+            if (mapSize < MinElements) return;
+            cc.Size = mapSize;
+            cc.DelegateTableId = tableId;
+            cc.RankSize = mapSize;
+            Rank(cc);
+        }
+
+        private void AddPending(long key, CollectionCandidate cc)
+        {
+            CollectionCandidate existing;
+            if (_pending.TryGetValue(key, out existing))
+            {
+                cc.PendingNext = existing; // shared backing object (e.g. a cloned CopyOnWriteArrayList)
+                _pending[key] = cc;
+                return;
+            }
+            _pending[key] = cc;
+            _pendingOrder.Enqueue(key);
+            // Keys resolved since they were queued are skipped; drop them before the queue grows.
+            if (_pendingOrder.Count > 2 * PendingCapacity)
+            {
+                Queue<long> kept = new Queue<long>(_pending.Count + 16);
+                foreach (long k in _pendingOrder) if (_pending.ContainsKey(k)) kept.Enqueue(k);
+                _pendingOrder = kept;
+            }
+            // A backing object normally follows its owner closely in the dump. The oldest waiting
+            // entries are the ones whose object was read before them (a small map or array).
+            while (_pending.Count > PendingCapacity && _pendingOrder.Count > 0)
+            {
+                CollectionCandidate dropped = TakePending(_pendingOrder.Dequeue());
+                for (CollectionCandidate d = dropped; d != null; d = d.PendingNext) DroppedPending++;
+            }
+        }
+
+        private CollectionCandidate TakePending(long key)
+        {
+            CollectionCandidate cc;
+            if (_pending.Count == 0 || !_pending.TryGetValue(key, out cc)) return null;
+            _pending.Remove(key);
+            return cc;
+        }
+
+        private void Rank(CollectionCandidate cc)
+        {
+            if (_heap.Count < Capacity)
+            {
+                _heap.Add(cc);
+                SiftUp(_heap.Count - 1);
+                return;
+            }
+            DroppedBySize++;
+            if (Compare(cc, _heap[0]) <= 0) return;
+            _heap[0] = cc;
+            SiftDown(0);
+        }
+
+        // Min-heap order: fewer elements first; among equal sizes the later candidate goes first.
+        private static int Compare(CollectionCandidate a, CollectionCandidate b)
+        {
+            int c = a.RankSize.CompareTo(b.RankSize);
+            return c != 0 ? c : b.Order.CompareTo(a.Order);
+        }
+
+        private void SiftUp(int i)
+        {
+            while (i > 0)
+            {
+                int parent = (i - 1) / 2;
+                if (Compare(_heap[i], _heap[parent]) >= 0) break;
+                CollectionCandidate t = _heap[i]; _heap[i] = _heap[parent]; _heap[parent] = t;
+                i = parent;
+            }
+        }
+
+        private void SiftDown(int i)
+        {
+            int n = _heap.Count;
+            while (true)
+            {
+                int l = 2 * i + 1, r = l + 1, m = i;
+                if (l < n && Compare(_heap[l], _heap[m]) < 0) m = l;
+                if (r < n && Compare(_heap[r], _heap[m]) < 0) m = r;
+                if (m == i) break;
+                CollectionCandidate t = _heap[i]; _heap[i] = _heap[m]; _heap[m] = t;
+                i = m;
+            }
+        }
+
+        private static int ClampCount(long n)
+        {
+            return n < 0 ? 0 : (n > int.MaxValue ? int.MaxValue : (int)n);
+        }
     }
 
     internal sealed class ModuleObjInfo
@@ -1334,11 +1650,13 @@ namespace JavaHeapDumpTool
         private const byte SPECIAL_HASH_MAP_NODE = 10;
         private const byte SPECIAL_CHM_NODE = 11;
         private const byte SPECIAL_COLLECTION = 12;
+        private const byte SPECIAL_CHM_COUNTER_CELL = 13;
 
         // Precomputed ClassMeta.ArraySpecialKind values
         private const byte ARR_SPECIAL_NONE = 0;
         private const byte ARR_SPECIAL_TL_ENTRY = 1;
         private const byte ARR_SPECIAL_MAP_OR_OBJ = 2;
+        private const byte ARR_SPECIAL_CHM_COUNTER_CELLS = 3;
 
         private readonly AnalysisOptions _opts;
 
@@ -1958,6 +2276,8 @@ namespace JavaHeapDumpTool
                 string fn = cm.FormattedName;
                 if (fn == "java.lang.ThreadLocal$ThreadLocalMap$Entry[]")
                     cm.ArraySpecialKind = ARR_SPECIAL_TL_ENTRY;
+                else if (fn == "java.util.concurrent.ConcurrentHashMap$CounterCell[]")
+                    cm.ArraySpecialKind = ARR_SPECIAL_CHM_COUNTER_CELLS;
                 else if (fn == "java.lang.Object[]" ||
                          fn == "java.util.HashMap$Node[]" ||
                          fn == "java.util.concurrent.ConcurrentHashMap$Node[]" ||
@@ -2028,6 +2348,12 @@ namespace JavaHeapDumpTool
                     cm.SpOff1 = FindFieldOffset(cm, "key", TYPE_OBJECT);
                     cm.SpOff2 = FindFieldOffset(cm, "val", TYPE_OBJECT);
                 }
+                else if (fn == "java.util.concurrent.ConcurrentHashMap$CounterCell")
+                {
+                    // ConcurrentHashMap.size() adds these values to baseCount.
+                    cm.SpecialKind = SPECIAL_CHM_COUNTER_CELL;
+                    cm.SpOff1 = FindFieldOffset(cm, "value", TYPE_LONG);
+                }
                 else if (cm.IsCollectionClass)
                 {
                     cm.SpecialKind = SPECIAL_COLLECTION;
@@ -2050,7 +2376,7 @@ namespace JavaHeapDumpTool
             Dictionary<long, long[]> tlTableElements = new Dictionary<long, long[]>(512);
 
             Dictionary<long, int> arrayLengths = new Dictionary<long, int>(16384);
-            List<CollectionCandidate> collectionCandidates = new List<CollectionCandidate>(4096);
+            CollectionCandidateCollector collections = new CollectionCandidateCollector(arrayLengths);
             Dictionary<long, long[]> sampledArrayElems = new Dictionary<long, long[]>(4096);
             Dictionary<long, KeyValuePair<long, long>> sampledMapNodes = new Dictionary<long, KeyValuePair<long, long>>(8192);
             Dictionary<long, PrunedPrimitive> prunedPrimitives = buildDominatorGraph && !includePrimArraysInGraph
@@ -2196,7 +2522,7 @@ namespace JavaHeapDumpTool
                                                 objId, ni, cm, spKind, scratchBuf, numBytes, idSize,
                                                 threadsByObjId, moduleClToModuleId, moduleObjs, moduleIdentToNameStrId,
                                                 names, threadLocalMapToTableId, tlEntryKeyVal,
-                                                collectionCandidates, sampledMapNodes,
+                                                collections, sampledMapNodes,
                                                 ref directBufferTotalCap);
                                         }
                                         else
@@ -2232,12 +2558,21 @@ namespace JavaHeapDumpTool
                                     byte arrSp = cm != null ? cm.ArraySpecialKind : ARR_SPECIAL_NONE;
                                     bool isTlEntryArray = (arrSp == ARR_SPECIAL_TL_ENTRY);
                                     bool isMapOrObjArray = (numElems >= 64 && arrSp == ARR_SPECIAL_MAP_OR_OBJ);
+                                    // A CopyOnWriteArrayList / ArrayDeque read earlier may be waiting for this length.
+                                    if (collections.HasPending) collections.OnObjectArray(arrId, numElems);
 
                                     if (isTlEntryArray)
                                     {
                                         long[] elems = new long[numElems];
                                         for (int i = 0; i < numElems; i++) elems[i] = reader.ReadId();
                                         tlTableElements[arrId] = elems;
+                                    }
+                                    else if (arrSp == ARR_SPECIAL_CHM_COUNTER_CELLS)
+                                    {
+                                        // Small (at most one cell per CPU); summed into ConcurrentHashMap sizes.
+                                        long[] cells = new long[numElems];
+                                        for (int i = 0; i < numElems; i++) cells[i] = reader.ReadId();
+                                        collections.CounterCellArrays[arrId] = cells;
                                     }
                                     else if (isMapOrObjArray)
                                     {
@@ -2325,6 +2660,8 @@ namespace JavaHeapDumpTool
             int nodeCount = nextNodeIdx - 1; // Valid nodes are 1..nodeCount
             result.DirectBufferTotalCapacityBytes = directBufferTotalCap;
             result.HttpSessionCount = httpSessionCount;
+            List<CollectionCandidate> collectionCandidates = collections.Finish(result.Warnings);
+            collections = null;
 
             // A String seen before the object naming it (Module / Thread) may have been dropped
             // once the general caches were full. WAR detection depends on these names, so read
@@ -3202,6 +3539,7 @@ namespace JavaHeapDumpTool
             cm.FieldOffFirst = -1;
             cm.FieldOffHead = -1;
             cm.FieldOffTail = -1;
+            cm.FieldOffCounterCells = -1;
 
             string n = cm.FormattedName;
             if (n == "java.util.HashMap" || n == "java.util.LinkedHashMap" || n == "java.util.WeakHashMap")
@@ -3217,6 +3555,7 @@ namespace JavaHeapDumpTool
                 cm.CollectionKind = 2;
                 cm.FieldOffSize = FindFieldOffset(cm, "baseCount", TYPE_LONG);
                 cm.FieldOffTableOrElements = FindFieldOffset(cm, "table", TYPE_OBJECT);
+                cm.FieldOffCounterCells = FindFieldOffset(cm, "counterCells", TYPE_OBJECT);
             }
             else if (n == "java.util.ArrayList" || n == "java.util.Vector")
             {
@@ -3488,11 +3827,18 @@ namespace JavaHeapDumpTool
             NameResolutionCache names,
             Dictionary<long, long> threadLocalMapToTableId,
             Dictionary<long, KeyValuePair<long, long>> tlEntryKeyVal,
-            List<CollectionCandidate> collectionCandidates,
+            CollectionCandidateCollector collections,
             Dictionary<long, KeyValuePair<long, long>> sampledMapNodes,
             ref long directBufferTotalCap)
         {
             int ci = cm.Index;
+
+            if (spKind == SPECIAL_CHM_COUNTER_CELL)
+            {
+                if (cm.SpOff1 >= 0 && cm.SpOff1 + 8 <= numBytes)
+                    collections.CounterCellValues[objId] = ReadInt64FromBuffer(buf, cm.SpOff1);
+                return;
+            }
 
             if (spKind == SPECIAL_STRING)
             {
@@ -3627,66 +3973,58 @@ namespace JavaHeapDumpTool
 
             if (spKind == SPECIAL_COLLECTION)
             {
-                int elemCount = -1;
-                long backingId = 0;
+                CollectionCandidate cc = new CollectionCandidate
+                {
+                    NodeIdx = nodeIdx,
+                    ObjectId = objId,
+                    ClassIdx = ci,
+                    Kind = cm.CollectionKind,
+                    Size = -1,
+                    Head = -1,
+                    Tail = -1,
+                    // Same shallow model as the graph node for this instance.
+                    ShallowBytes = Align8(12L + numBytes)
+                };
 
-                int headIdx = -1;
-                int tailIdx = -1;
-                bool isMapDelegate = false;
-
-                if (cm.CollectionKind == 2) // ConcurrentHashMap: baseCount is long
+                if (cm.CollectionKind == 2) // ConcurrentHashMap: baseCount (long) plus the CounterCell values
                 {
                     if (cm.FieldOffSize >= 0 && cm.FieldOffSize + 8 <= numBytes)
                     {
-                        long bc = ReadInt64FromBuffer(buf, cm.FieldOffSize);
-                        elemCount = bc > int.MaxValue ? int.MaxValue : (bc < 0 ? 0 : (int)bc);
+                        cc.BaseCount = ReadInt64FromBuffer(buf, cm.FieldOffSize);
+                        cc.HasBaseCount = true;
                     }
                     if (cm.FieldOffTableOrElements >= 0 && cm.FieldOffTableOrElements + idSize <= numBytes)
-                        backingId = ReadIdFromBuffer(buf, cm.FieldOffTableOrElements, idSize);
+                        cc.BackingArrayId = ReadIdFromBuffer(buf, cm.FieldOffTableOrElements, idSize);
+                    if (cm.FieldOffCounterCells >= 0 && cm.FieldOffCounterCells + idSize <= numBytes)
+                        cc.CounterCellsId = ReadIdFromBuffer(buf, cm.FieldOffCounterCells, idSize);
                 }
                 else if (cm.CollectionKind == 5) // HashSet: delegates to map
                 {
-                    isMapDelegate = true;
+                    cc.IsMapDelegate = true;
                     if (cm.FieldOffMap >= 0 && cm.FieldOffMap + idSize <= numBytes)
-                        backingId = ReadIdFromBuffer(buf, cm.FieldOffMap, idSize);
+                        cc.BackingArrayId = ReadIdFromBuffer(buf, cm.FieldOffMap, idSize);
                 }
                 else if (cm.CollectionKind == 7) // ArrayDeque: elements + head/tail
                 {
                     if (cm.FieldOffTableOrElements >= 0 && cm.FieldOffTableOrElements + idSize <= numBytes)
-                        backingId = ReadIdFromBuffer(buf, cm.FieldOffTableOrElements, idSize);
+                        cc.BackingArrayId = ReadIdFromBuffer(buf, cm.FieldOffTableOrElements, idSize);
                     if (cm.FieldOffHead >= 0 && cm.FieldOffHead + 4 <= numBytes)
-                        headIdx = ReadInt32FromBuffer(buf, cm.FieldOffHead);
+                        cc.Head = ReadInt32FromBuffer(buf, cm.FieldOffHead);
                     if (cm.FieldOffTail >= 0 && cm.FieldOffTail + 4 <= numBytes)
-                        tailIdx = ReadInt32FromBuffer(buf, cm.FieldOffTail);
+                        cc.Tail = ReadInt32FromBuffer(buf, cm.FieldOffTail);
                 }
                 else
                 {
                     if (cm.FieldOffSize >= 0 && cm.FieldOffSize + 4 <= numBytes)
-                        elemCount = ReadInt32FromBuffer(buf, cm.FieldOffSize);
+                        cc.Size = ReadInt32FromBuffer(buf, cm.FieldOffSize);
                     if (cm.FieldOffTableOrElements >= 0 && cm.FieldOffTableOrElements + idSize <= numBytes)
-                        backingId = ReadIdFromBuffer(buf, cm.FieldOffTableOrElements, idSize);
+                        cc.BackingArrayId = ReadIdFromBuffer(buf, cm.FieldOffTableOrElements, idSize);
                 }
 
-                // Keep candidates that have significant size or backing array
-                if (elemCount >= 100 || (cm.CollectionKind == 2 && backingId != 0) || (cm.CollectionKind == 5 && backingId != 0) || cm.CollectionKind == 7 || cm.CollectionKind == 8)
-                {
-                    if (collectionCandidates.Count < 50000)
-                    {
-                        collectionCandidates.Add(new CollectionCandidate
-                        {
-                            NodeIdx = nodeIdx,
-                            ObjectId = objId,
-                            ClassIdx = ci,
-                            Size = elemCount,
-                            Head = headIdx,
-                            Tail = tailIdx,
-                            IsMapDelegate = isMapDelegate,
-                            BackingArrayId = backingId,
-                            // Same shallow model as the graph node for this instance.
-                            ShallowBytes = Align8(12L + numBytes)
-                        });
-                    }
-                }
+                // A HashSet read earlier may wait for this map's size, small maps included.
+                if (cm.CollectionKind == 1 && collections.HasPending)
+                    collections.OnMapInstance(objId, cc.Size, cc.BackingArrayId);
+                collections.Offer(cc);
             }
         }
 
@@ -4627,39 +4965,61 @@ namespace JavaHeapDumpTool
             }
         }
 
-        // Element count / backing capacity of a collection candidate, shared by the graph and
-        // Streaming builders. A HashSet uses its backing map's size and table. Returns false when
-        // a HashSet's backing map was not captured (nothing reliable to report).
-        private static bool TryResolveCollectionSize(
+        // Element count and backing capacity of a collection candidate, shared by the graph and
+        // Streaming builders. A HashSet uses its backing map's size and table. An unknown count is
+        // reported as unknown: the array length stands in for it only for CopyOnWriteArrayList,
+        // whose array always holds exactly its elements (a HashMap's table, a ConcurrentHashMap
+        // without baseCount or an ArrayDeque without head/tail would otherwise look full).
+        internal static CollectionSizeInfo ResolveCollectionSize(
             CollectionCandidate cc,
             Dictionary<long, CollectionCandidate> candByObjId,
-            Dictionary<long, int> arrayLengths,
-            out int elementCount,
-            out int capacity,
-            out long backingArrayId)
+            Dictionary<long, int> arrayLengths)
         {
-            elementCount = cc.Size;
-            capacity = 0;
-            backingArrayId = cc.BackingArrayId;
+            CollectionSizeInfo info = new CollectionSizeInfo();
+            int count = cc.Size;
+            long backing = cc.BackingArrayId;
             if (cc.IsMapDelegate)
             {
                 CollectionCandidate backingMap;
-                if (cc.BackingArrayId == 0 || !candByObjId.TryGetValue(cc.BackingArrayId, out backingMap)) return false;
-                elementCount = backingMap.Size;
-                backingArrayId = backingMap.BackingArrayId;
+                if (cc.Size >= 0) backing = cc.DelegateTableId;
+                else if (cc.BackingArrayId != 0 && candByObjId.TryGetValue(cc.BackingArrayId, out backingMap))
+                {
+                    count = backingMap.Size;
+                    backing = backingMap.BackingArrayId;
+                }
+                else backing = 0;
             }
-            if (backingArrayId != 0) arrayLengths.TryGetValue(backingArrayId, out capacity);
-            if (elementCount < 0 && cc.Head >= 0 && cc.Tail >= 0 && capacity > 0)
+            info.BackingArrayId = backing;
+            int capacity = cc.KnownCapacity;
+            if (capacity <= 0 && backing != 0 && !arrayLengths.TryGetValue(backing, out capacity)) capacity = 0;
+            // No backing array (LinkedList) or a length that was not recorded: capacity unknown.
+            info.HasCapacity = capacity > 0;
+            info.Capacity = info.HasCapacity ? capacity : 0;
+            if (count < 0 && cc.Kind == 7 && info.HasCapacity && cc.Head >= 0 && cc.Tail >= 0 &&
+                cc.Head < capacity && cc.Tail < capacity)
             {
+                // ArrayDeque: head is the first element and tail the next free slot; one slot
+                // always stays empty, so the count is below the array length.
                 int diff = cc.Tail - cc.Head;
-                elementCount = diff >= 0 ? diff : (diff + capacity);
-                if (elementCount > capacity) elementCount = capacity;
+                count = diff >= 0 ? diff : diff + capacity;
             }
-            else if (elementCount < 0 && capacity > 0)
+            else if (count < 0 && cc.Kind == 8 && info.HasCapacity)
             {
-                elementCount = capacity;
+                count = capacity;
             }
-            return true;
+            info.HasElementCount = count >= 0;
+            info.ElementCount = info.HasElementCount ? count : 0;
+            return info;
+        }
+
+        private static void ApplyCollectionSize(CollectionDiagnostic cd, CollectionSizeInfo size)
+        {
+            cd.ElementCount = size.ElementCount;
+            cd.HasBackingCapacity = size.HasCapacity;
+            cd.BackingCapacity = size.Capacity;
+            cd.HasEmptySlotRatio = size.HasCapacity && size.ElementCount <= size.Capacity;
+            cd.EmptySlotRatio = cd.HasEmptySlotRatio
+                ? Math.Round(100.0 * (size.Capacity - size.ElementCount) / size.Capacity, 1) : 0.0;
         }
 
         private void BuildCollectionDiagnostics(
@@ -4698,24 +5058,22 @@ namespace JavaHeapDumpTool
                 if (cc.NodeIdx <= 0 || idom[cc.NodeIdx] < 0) continue;
                 if (reportedThroughSet.Contains(cc.ObjectId)) continue;
 
-                int elemCnt, cap;
-                long effectiveBackingId;
-                if (!TryResolveCollectionSize(cc, candByObjId, arrayLengths, out elemCnt, out cap, out effectiveBackingId)) continue;
+                CollectionSizeInfo size = ResolveCollectionSize(cc, candByObjId, arrayLengths);
+                if (!size.HasElementCount) continue;
+                long effectiveBackingId = size.BackingArrayId;
 
                 long ret = retainedBytes[cc.NodeIdx];
-                if (elemCnt < _opts.MinCollectionElements && ret < Math.Max(256 * 1024L, heapDenominator / 200L))
+                if (size.ElementCount < _opts.MinCollectionElements && ret < Math.Max(256 * 1024L, heapDenominator / 200L))
                     continue;
 
                 CollectionDiagnostic cd = new CollectionDiagnostic();
                 cd.ObjectId = cc.ObjectId;
                 cd.ObjectIdHex = "0x" + cc.ObjectId.ToString("X");
                 cd.CollectionClassName = classList[cc.ClassIdx].FormattedName;
-                cd.ElementCount = elemCnt;
-                cd.BackingCapacity = cap;
-                cd.EmptySlotRatio = (cap > 0 && elemCnt >= 0 && cap >= elemCnt)
-                    ? Math.Round(100.0 * (cap - elemCnt) / cap, 1) : 0.0;
+                ApplyCollectionSize(cd, size);
                 cd.ShallowBytes = cc.ShallowBytes;
                 cd.RetainedBytes = ret;
+                cd.HasRetainedBytes = true;
                 cd.RetainedPercent = heapDenominator > 0 ? Math.Round(100.0 * ret / heapDenominator, 2) : 0.0;
 
                 // Sample entry content types
@@ -5008,23 +5366,22 @@ namespace JavaHeapDumpTool
             {
                 CollectionCandidate cc = candidates[i];
                 if (reportedThroughSet.Contains(cc.ObjectId)) continue;
-                int elemCnt, cap;
-                long backingId;
-                if (!TryResolveCollectionSize(cc, candByObjId, arrayLengths, out elemCnt, out cap, out backingId) || elemCnt < 0) continue;
-                streamed.Add(new CollectionDiagnostic
+                CollectionSizeInfo size = ResolveCollectionSize(cc, candByObjId, arrayLengths);
+                if (!size.HasElementCount) continue;
+                CollectionDiagnostic cd = new CollectionDiagnostic
                 {
                     ObjectId = cc.ObjectId,
                     ObjectIdHex = "0x" + cc.ObjectId.ToString("X"),
                     CollectionClassName = classList[cc.ClassIdx].FormattedName,
-                    ElementCount = elemCnt,
-                    BackingCapacity = cap,
-                    EmptySlotRatio = (cap > 0 && cap >= elemCnt) ? Math.Round(100.0 * (cap - elemCnt) / cap, 1) : 0.0,
                     ShallowBytes = cc.ShallowBytes,
+                    // No object graph: retained size is not computed (HasRetainedBytes = false).
                     OwnerClassName = "(Streaming モードのため未解決)",
                     OwnerLayer = "N/A",
                     OwnerGcRootPath = "(Streaming モードのため GC Root 経路は算出していません)",
                     SampleContentTypes = "-"
-                });
+                };
+                ApplyCollectionSize(cd, size);
+                streamed.Add(cd);
             }
             streamed.Sort(delegate(CollectionDiagnostic a, CollectionDiagnostic b) { return b.ElementCount.CompareTo(a.ElementCount); });
             int maxC = Math.Min(streamed.Count, Math.Max(20, _opts.TopCollections));

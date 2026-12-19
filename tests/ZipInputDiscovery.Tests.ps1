@@ -690,6 +690,66 @@ Test-Case 'フェーズ不明の 2 ファイルをファイル名の日時順に
     $unknownReport.netHeapGrowthMB -eq 15.26
 }
 
+Write-Section '=== 11. perf フォルダ配下の非標準名 (perf フォルダを During の根拠にしない) ==='
+Import-Module (Join-Path $psModDir 'InputDiscovery.psm1') -Force
+$zipMod = Get-Module ZipInputDiscovery
+Test-Case 'フォールバック名: perf フォルダだけでは During にせず、ファイル名・他のフォルダ名のフェーズ語は従来どおり使う' {
+    $phases = & $zipMod {
+        @(
+            (Resolve-ZipHeapDumpFileNameFallback -FileName 'heap_20261214_100000.hprof' -NormalizedDirPath 'run01/perf').Phase,
+            (Resolve-ZipHeapDumpFileNameFallback -FileName 'heap_20261214_100000.hprof' -NormalizedDirPath 'run01/PERF/hprof').Phase,
+            (Resolve-ZipHeapDumpFileNameFallback -FileName 'heap_peak_20261214_100000.hprof' -NormalizedDirPath 'run01/perf').Phase,
+            (Resolve-ZipHeapDumpFileNameFallback -FileName 'heap_20261214_100000.hprof' -NormalizedDirPath 'run01/during/perf').Phase,
+            (Resolve-ZipHeapDumpFileNameFallback -FileName 'heap_20261214_100000.hprof' -NormalizedDirPath 'run01/after/perf').Phase
+        )
+    }
+    ($phases -join ',') -eq 'Unknown,Unknown,During,During,After'
+}
+# The three synthetic dumps are stored under perf/ with dated names that carry no phase word.
+$zipPerfUnknown = Join-Path $tmpRoot 'perf_unknown_phase.zip'
+$perfPaths = @('run01/perf/heap_20261214_103000.hprof', 'run01/perf/heap_20261214_100000.hprof', 'run01/perf/heap_20261214_101500.hprof')
+New-TestZip -ZipPath $zipPerfUnknown -Entries @(
+    @{ Name = $perfPaths[0]; FilePath = $synAfterHprof },
+    @{ Name = $perfPaths[1]; FilePath = $synBeforeHprof },
+    @{ Name = $perfPaths[2]; FilePath = (Join-Path $sampleDir '02_during.hprof') }
+)
+$foundPerf = Find-ZipHeapDumpTargets -ZipPath $zipPerfUnknown
+$perfRes = Expand-ZipSelectedTargets -ZipPath $zipPerfUnknown -SelectedTargets @($foundPerf.AllItems) -DestinationRoot (Join-Path $tmpRoot 'extract_perf_unknown')
+Test-Case 'perf 配下の日時付き非標準名 3 件は During に固定されず、フェーズ不明 (UnlabeledFiles) として返る' {
+    @($foundPerf.AllItems).Count -eq 3 -and @($foundPerf.AllItems | Where-Object { $_.Phase -ne 'Unknown' }).Count -eq 0 -and
+    @($perfRes.UnlabeledFiles).Count -eq 3 -and @($perfRes.DuringFiles).Count -eq 0
+}
+$perfInputs = @(Get-SnapshotInputs -UnlabeledFiles @($perfRes.UnlabeledFiles))
+Test-Case 'perf 配下の 3 件はファイル名の日時の古い順に Before / During / After になる' {
+    $perfInputs.Count -eq 3 -and
+    $perfInputs[0].FileName -eq 'heap_20261214_100000.hprof' -and $perfInputs[0].Phase -eq 'Before' -and
+    $perfInputs[1].FileName -eq 'heap_20261214_101500.hprof' -and $perfInputs[1].Phase -eq 'During' -and
+    $perfInputs[2].FileName -eq 'heap_20261214_103000.hprof' -and $perfInputs[2].Phase -eq 'After'
+}
+$perfOut = Join-Path $tmpRoot 'perf-unknown.xlsx'
+$perfReport = $null
+try {
+    & $mainScript -ZipPath $zipPerfUnknown -NoDialog -ExcelEngine OpenXml -ExportJsonSummary -NoCharts -AppPackagePrefixes 'com.example.orderapp.' -OutputPath $perfOut | Out-Null
+    $perfReport = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($perfOut, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+catch { Write-Host ("  perf 配下 ZIP の解析で例外: {0}" -f $_.Exception.Message) -ForegroundColor Yellow }
+Test-Case 'perf 配下の 3 件の E2E: 比較の端点が Before / After と表示され、中間だけが During になる' {
+    $null -ne $perfReport -and $perfReport.comparisonMode -eq 'TIME_SERIES' -and $perfReport.hasDuringPhase -and
+    $perfReport.beforeSnapshot.phase -eq 'Before' -and $perfReport.beforeSnapshot.zipEntry -eq $perfPaths[1] -and
+    $perfReport.afterSnapshot.phase -eq 'After' -and $perfReport.afterSnapshot.zipEntry -eq $perfPaths[0]
+}
+$zipPerfStrict = Join-Path $tmpRoot 'perf_strict_phase.zip'
+New-TestZip -ZipPath $zipPerfStrict -Entries @(
+    @{ Name = 'run02/perf/heap_before_20261214_090000.hprof'; Text = 'STRICT_B' },
+    @{ Name = 'run02/perf/heap_after_20261214_100000.hprof'; Text = 'STRICT_A' }
+)
+$foundStrict = Find-ZipHeapDumpTargets -ZipPath $zipPerfStrict
+Test-Case 'perf 配下の heap_before_ / heap_after_ 形式は従来どおり Before / After' {
+    $its = @($foundStrict.AllItems)
+    $its.Count -eq 2 -and $its[0].FileName -eq 'heap_before_20261214_090000.hprof' -and $its[0].Phase -eq 'Before' -and
+    $its[1].Phase -eq 'After'
+}
+
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" ZIP 機能テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })

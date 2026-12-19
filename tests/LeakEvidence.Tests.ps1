@@ -94,6 +94,112 @@ Assert-Case (-not $entry.HasLatestRetained -and -not $entry.HasRetainedDelta) 'S
 $r = Invoke-TestCompare @($before)
 Assert-Case ($null -ne $r.PrimaryHprof -and $r.ComparisonMode -eq 'SINGLE') 'Single-dump postmortem still works'
 
+# --- Leak score: credited classes and the per-rule breakdown ---
+function New-ScoreSnapshot([string]$Phase, [int]$Order, [hashtable]$Bytes, [hashtable]$Retained, [long]$Heap, [string[]]$NoStat = @()) {
+    $s = New-Object JavaHeapDumpTool.SnapshotData
+    $s.Phase = $Phase
+    $s.SequenceOrder = $Order
+    $s.SourceType = 'HPROF'
+    $s.FileName = "score-$Phase-$Order.hprof"
+    $s.TotalBytes = $Heap
+    $h = New-Object JavaHeapDumpTool.HprofAnalysisResult
+    $h.FileName = $s.FileName
+    $h.Phase = $Phase
+    $h.AnalysisModeUsed = 'Full-Graph'
+    $h.TotalShallowBytes = $Heap
+    $h.ReachableShallowBytes = $Heap
+    foreach ($name in $Bytes.Keys) {
+        $e = New-Object JavaHeapDumpTool.HistogramEntry
+        $e.ClassName = $name
+        $e.Layer = $(if ($name -like 'app.*') { 'APP' } else { 'JDK' })
+        $e.Instances = 1
+        $e.Bytes = [long]$Bytes[$name]
+        $s.Classes.Add($name, $e)
+        if ($NoStat -contains $name) { continue }
+        $cs = New-Object JavaHeapDumpTool.HprofClassStat
+        $cs.ClassName = $name
+        $cs.Layer = $e.Layer
+        $cs.RetainedBytes = $(if ($Retained.ContainsKey($name)) { [long]$Retained[$name] } else { 0 })
+        $h.ClassStats.Add($cs)
+    }
+    $s.HprofDetail = $h
+    return $s
+}
+function Get-ScoreRow($Report, [string]$Name) { return @($Report.TimeSeriesRows | Where-Object { $_.ClassName -eq $Name })[0] }
+function Test-BreakdownMatchesScore($Report) {
+    foreach ($row in $Report.TimeSeriesRows) {
+        $b = $row.ScoreBreakdown
+        $sum = $b.GrowthPoints + $b.RetentionPatternPoints + $b.MonotonicityPoints + $b.NoGrowthAppRetainedPoints +
+            $b.RetainedSharePoints + $b.ContainerGrowthPoints + $b.HeapSharePoints + $b.StaticHolderPoints +
+            $b.ThreadLocalPoints + $b.CollectionOwnerPoints + $b.AppPoints
+        if ($b.Total -ne $sum -or $b.Score -ne [Math]::Max(0, [Math]::Min(100, $sum)) -or $row.LeakScore -ne $b.Score) { return $false }
+    }
+    return $true
+}
+function Get-BarChartSeriesCount([string]$Xlsx) {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    $z = [IO.Compression.ZipFile]::OpenRead($Xlsx)
+    try {
+        foreach ($entry in $z.Entries) {
+            if ($entry.FullName -notlike 'xl/charts/*.xml') { continue }
+            $rd = New-Object IO.StreamReader($entry.Open())
+            try { $xml = $rd.ReadToEnd() } finally { $rd.Dispose() }
+            if ($xml -like '*<c:barChart>*') { return ([regex]::Matches($xml, '<c:ser>')).Count }
+        }
+    } finally { $z.Dispose() }
+    return -1
+}
+
+$sb = New-ScoreSnapshot Before 1 @{ 'app.Owner' = 32; 'byte[]' = 10MB; 'app.TlKey' = 16; 'app.TlValue' = 16; 'app.Holder' = 32 } @{ 'app.Holder' = 10MB } 100MB
+$sa = New-ScoreSnapshot After 2 @{ 'app.Owner' = 64; 'byte[]' = 20MB; 'app.TlKey' = 32; 'app.TlValue' = 48; 'app.Holder' = 32; 'app.HistogramOnly' = 5MB } @{ 'app.Holder' = 10MB } 100MB @('app.HistogramOnly')
+foreach ($pair in @(@('app.Owner', 'byte[]'), @('app.Holder', 'java.util.HashMap'))) {
+    $sh = New-Object JavaHeapDumpTool.StaticHolderDiagnostic
+    $sh.OwnerClassName = $pair[0]
+    $sh.TargetClassName = $pair[1]
+    $sa.HprofDetail.StaticHolders.Add($sh)
+}
+$tl = New-Object JavaHeapDumpTool.ThreadLocalDiagnostic
+$tl.ThreadLocalKeyClass = 'app.TlKey'
+$tl.ValueClassName = 'app.TlValue'
+$sa.HprofDetail.ThreadLocals.Add($tl)
+$rs = Invoke-TestCompare @($sb, $sa)
+Assert-Case ((Get-ScoreRow $rs 'byte[]').ScoreBreakdown.StaticHolderPoints -eq 0 -and (Get-ScoreRow $rs 'app.Owner').ScoreBreakdown.StaticHolderPoints -eq 8) 'Static points go to the owner class with growth, not to the byte[] it references'
+Assert-Case ((Get-ScoreRow $rs 'app.TlKey').ScoreBreakdown.ThreadLocalPoints -eq 0 -and (Get-ScoreRow $rs 'app.TlValue').ScoreBreakdown.ThreadLocalPoints -eq 10) 'ThreadLocal points go to the value class with growth, not to the key class'
+$holder = (Get-ScoreRow $rs 'app.Holder').ScoreBreakdown
+Assert-Case ($holder.GrowthPoints -eq 0 -and $holder.RetainedSharePoints -eq 13 -and $holder.StaticHolderPoints -eq 8 -and $holder.AppPoints -eq 10 -and $holder.Score -eq 31) 'A holder without net growth keeps the retained, static owner and WAR/APP points of the README table'
+Assert-Case (Test-BreakdownMatchesScore $rs) 'Each breakdown adds up to its score (two snapshots)'
+$pairXlsx = Join-Path ([IO.Path]::GetTempPath()) ('heap-score-pair-' + [Guid]::NewGuid().ToString('N') + '.xlsx')
+try {
+    [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($rs, $pairXlsx, 'Meiryo UI', $true)
+    Assert-Case (-not [JavaHeapDumpTool.ReportText]::TopSuspectChartHasRetained($rs) -and (Get-BarChartSeriesCount $pairXlsx) -eq 1) 'TOP10 chart has no Retained series when a row lacks Retained (N/A is not drawn as 0)'
+} finally { if (Test-Path -LiteralPath $pairXlsx) { Remove-Item -LiteralPath $pairXlsx -Force } }
+
+$b3 = New-ScoreSnapshot Before 1 @{ 'app.Leak' = 1MB; 'java.util.Transient' = 1MB } @{} 200MB
+$d3 = New-ScoreSnapshot During 2 @{ 'app.Leak' = 50MB; 'java.util.Transient' = 50MB } @{} 300MB
+$a3 = New-ScoreSnapshot After 3 @{ 'app.Leak' = 120MB; 'java.util.Transient' = 2MB } @{ 'app.Leak' = 120MB } 400MB
+$sh3 = New-Object JavaHeapDumpTool.StaticHolderDiagnostic
+$sh3.OwnerClassName = 'app.Leak'
+$sh3.TargetClassName = 'java.util.HashMap'
+$a3.HprofDetail.StaticHolders.Add($sh3)
+$tl3 = New-Object JavaHeapDumpTool.ThreadLocalDiagnostic
+$tl3.ThreadLocalKeyClass = 'java.lang.ThreadLocal'
+$tl3.ValueClassName = 'app.Leak'
+$a3.HprofDetail.ThreadLocals.Add($tl3)
+$cd3 = New-Object JavaHeapDumpTool.CollectionDiagnostic
+$cd3.OwnerClassName = 'app.Leak'
+$a3.HprofDetail.OversizedCollections.Add($cd3)
+$rt = Invoke-TestCompare @($b3, $d3, $a3)
+$leak = Get-ScoreRow $rt 'app.Leak'
+$transient = Get-ScoreRow $rt 'java.util.Transient'
+Assert-Case ($rt.ComparisonMode -eq 'TIME_SERIES' -and $leak.ScoreBreakdown.Total -eq 124 -and $leak.ScoreBreakdown.Score -eq 100 -and $leak.LeakScore -eq 100) 'Breakdown keeps the unclamped total (124) and the score is clamped to 100'
+Assert-Case ($transient.ScoreBreakdown.RetentionPatternPoints -eq -22 -and $transient.ScoreBreakdown.Total -eq -10 -and $transient.LeakScore -eq 0) 'Transient-load penalty stays in the breakdown and the score is clamped to 0'
+Assert-Case (Test-BreakdownMatchesScore $rt) 'Each breakdown adds up to its score (time series)'
+$seriesXlsx = Join-Path ([IO.Path]::GetTempPath()) ('heap-score-series-' + [Guid]::NewGuid().ToString('N') + '.xlsx')
+try {
+    [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($rt, $seriesXlsx, 'Meiryo UI', $true)
+    Assert-Case ([JavaHeapDumpTool.ReportText]::TopSuspectChartHasRetained($rt) -and (Get-BarChartSeriesCount $seriesXlsx) -eq 2) 'TOP10 chart keeps the Retained series when every row has Retained'
+} finally { if (Test-Path -LiteralPath $seriesXlsx) { Remove-Item -LiteralPath $seriesXlsx -Force } }
+
 $work = Join-Path ([IO.Path]::GetTempPath()) ('heap-evidence-test-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($work)
 try {

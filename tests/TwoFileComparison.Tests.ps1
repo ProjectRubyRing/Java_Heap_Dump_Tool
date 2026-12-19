@@ -458,7 +458,7 @@ Test-Case 'RJ-05 COM 行列 (3時点): N/A ではなく数値' { $null -ne $cTop
 # RJ-05 (3): OpenXml 01 シート TOP10 の During Peak (H) / 残存率 (J)
 function Get-Top10FirstRow {
     param([string]$SheetXml)
-    $m = [regex]::Match($SheetXml, '<c r="H(\d+)"[^>]*t="inlineStr"><is><t[^>]*>During Peak\(MB\)</t>')
+    $m = [regex]::Match($SheetXml, '<c r="H(\d+)"[^>]*t="inlineStr"><is><t[^>]*>クラス別 During 最大 \(MB\)</t>')
     if (-not $m.Success) { return -1 }
     return ([int]$m.Groups[1].Value + 1)
 }
@@ -685,6 +685,151 @@ Test-Case 'before 同士: 1 秒差の日時順と比較フェーズが Excel・J
 Test-Case 'before 同士: ヒープ減少時は純増が負の値になる' {
     $pairSummary.netHeapGrowthMB -eq [Math]::Round(-8985000 / 1MB, 2) -and
     (Get-XlsxCellText (Get-XlsxSheetXml $pairOut 1) 'C5') -match '^-'
+}
+
+Write-Section '=== 14. 時刻の出典 (ファイル名順の 2 件でも確認できた採取時刻を残す) ==='
+function ConvertTo-UtcText {
+    param($Value)
+    if ($null -eq $Value) { return $null }
+    if ($Value -is [DateTime]) { return $Value.ToUniversalTime().ToString('yyyy-MM-ddTHH:mm:ss') }
+    return ([DateTime]::Parse([string]$Value, [Globalization.CultureInfo]::InvariantCulture, [Globalization.DateTimeStyles]::AdjustToUniversal)).ToString('yyyy-MM-ddTHH:mm:ss')
+}
+function Copy-HprofWithHeaderTime {
+    # A zero header value is out of range, which the engine reports as an unknown time.
+    param([string]$Source, [string]$Destination, $TimeUtc)
+    $raw = [IO.File]::ReadAllBytes($Source)
+    $pos = [Array]::IndexOf($raw, [byte]0) + 1 + 4
+    $ms = if ($null -eq $TimeUtc) { [long]0 } else { ([DateTimeOffset][DateTime]$TimeUtc).ToUnixTimeMilliseconds() }
+    $bytes = [BitConverter]::GetBytes([long]$ms)
+    if ([BitConverter]::IsLittleEndian) { [Array]::Reverse($bytes) }
+    [Array]::Copy($bytes, 0, $raw, $pos, 8)
+    [IO.File]::WriteAllBytes($Destination, $raw)
+}
+$synDir = Join-Path $tmpRoot 'synthetic'
+& (Join-Path $repoRoot 'scripts\test\Generate-SampleData.ps1') -OutputDir $synDir -SyntheticOnly | Out-Null
+
+# Reversed headers: the older file name carries the newer HPROF header time.
+$dRevHdr = Join-Path $tmpRoot 'pair_reversed_headers'
+New-Item -ItemType Directory -Path $dRevHdr -Force | Out-Null
+$revOld = 'heap_after_20261215_100000.hprof'
+$revNew = 'heap_after_20261215_110000.hprof'
+Copy-HprofWithHeaderTime (Join-Path $synDir '01_before.hprof') (Join-Path $dRevHdr $revOld) ([DateTime]::new(2026, 12, 15, 12, 0, 0, [DateTimeKind]::Utc))
+Copy-HprofWithHeaderTime (Join-Path $synDir '03_after.hprof') (Join-Path $dRevHdr $revNew) ([DateTime]::new(2026, 12, 15, 9, 0, 0, [DateTimeKind]::Utc))
+$xRevHdr = Join-Path $tmpRoot 'pair_reversed_headers.xlsx'
+& $mainScript -InputDir $dRevHdr -NoDialog -ExcelEngine OpenXml -ExportJsonSummary -NoCharts -OutputPath $xRevHdr -WarningAction SilentlyContinue | Out-Null
+$jRevHdr = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($xRevHdr, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+Test-Case 'ヘッダーが逆順の After 同士: 順序はファイル名日時のまま、両方のヘッダー時刻と出典が JSON に残る' {
+    $jRevHdr.beforeSnapshot.fileName -eq $revOld -and $jRevHdr.afterSnapshot.fileName -eq $revNew -and
+    $jRevHdr.beforeSnapshot.timestampSource -eq 'FileName' -and $jRevHdr.afterSnapshot.timestampSource -eq 'FileName' -and
+    (ConvertTo-UtcText $jRevHdr.beforeSnapshot.timestampUtc) -eq '2026-12-15T10:00:00' -and
+    (ConvertTo-UtcText $jRevHdr.beforeSnapshot.acquisitionTimestampUtc) -eq '2026-12-15T12:00:00' -and
+    (ConvertTo-UtcText $jRevHdr.afterSnapshot.acquisitionTimestampUtc) -eq '2026-12-15T09:00:00' -and
+    ($jRevHdr.analysisNotes -join ' ') -like '*HPROF ヘッダー*順序が一致しない*'
+}
+$auditRev = Get-XlsxSheetXml $xRevHdr 8
+Test-Case 'ヘッダーが逆順の After 同士: シート 08 に時刻の出典とヘッダー時刻の両方が出る' {
+    (Get-XlsxCellText $auditRev 'G4') -eq '時刻(UTC)' -and (Get-XlsxCellText $auditRev 'H4') -eq '時刻の出典' -and
+    (Get-XlsxCellText $auditRev 'G5') -eq '2026-12-15 10:00:00' -and
+    (Get-XlsxCellText $auditRev 'H5') -eq 'ファイル名 / HPROFヘッダー: 2026-12-15 12:00:00' -and
+    (Get-XlsxCellText $auditRev 'H6') -eq 'ファイル名 / HPROFヘッダー: 2026-12-15 09:00:00'
+}
+
+# Only one header is in range: it is kept although both rows show the file name times.
+$dOneHdr = Join-Path $tmpRoot 'pair_one_header'
+New-Item -ItemType Directory -Path $dOneHdr -Force | Out-Null
+$oneOld = 'heap_before_20261214_100000.hprof'
+$oneNew = 'heap_before_20261214_110000.hprof'
+Copy-HprofWithHeaderTime (Join-Path $synDir '01_before.hprof') (Join-Path $dOneHdr $oneOld) ([DateTime]::new(2026, 12, 14, 10, 0, 5, [DateTimeKind]::Utc))
+Copy-HprofWithHeaderTime (Join-Path $synDir '03_after.hprof') (Join-Path $dOneHdr $oneNew) $null
+$xOneHdr = Join-Path $tmpRoot 'pair_one_header.xlsx'
+& $mainScript -InputDir $dOneHdr -NoDialog -ExcelEngine OpenXml -ExportJsonSummary -NoCharts -OutputPath $xOneHdr -WarningAction SilentlyContinue | Out-Null
+$jOneHdr = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($xOneHdr, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+Test-Case '片方だけヘッダー時刻がある Before 同士: 有効なヘッダー時刻を捨てず、もう片方は null' {
+    $jOneHdr.beforeSnapshot.fileName -eq $oneOld -and $jOneHdr.afterSnapshot.fileName -eq $oneNew -and
+    $jOneHdr.beforeSnapshot.timestampSource -eq 'FileName' -and $jOneHdr.afterSnapshot.timestampSource -eq 'FileName' -and
+    (ConvertTo-UtcText $jOneHdr.beforeSnapshot.acquisitionTimestampUtc) -eq '2026-12-14T10:00:05' -and
+    $null -eq $jOneHdr.afterSnapshot.acquisitionTimestampUtc
+}
+$auditOne = Get-XlsxSheetXml $xOneHdr 8
+Test-Case '片方だけヘッダー時刻がある Before 同士: シート 08 の出典にヘッダー時刻が残る' {
+    (Get-XlsxCellText $auditOne 'H5') -eq 'ファイル名 / HPROFヘッダー: 2026-12-14 10:00:05' -and (Get-XlsxCellText $auditOne 'H6') -eq 'ファイル名'
+}
+
+# A single HPROF whose header is out of range shows an unknown time instead of 1970-01-01.
+$xNoHdr = Join-Path $tmpRoot 'single_no_header.xlsx'
+& $mainScript -AfterFiles (Join-Path $dOneHdr $oneNew) -NoDialog -ExcelEngine OpenXml -ExportJsonSummary -NoCharts -OutputPath $xNoHdr -WarningAction SilentlyContinue | Out-Null
+$auditNoHdr = Get-XlsxSheetXml $xNoHdr 8
+$jNoHdr = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($xNoHdr, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+Test-Case '範囲外の HPROF ヘッダー: 1970-01-01 を採取時刻として出さず、不明と表示する' {
+    (Get-XlsxCellText $auditNoHdr 'G5') -eq '不明' -and (Get-XlsxCellText $auditNoHdr 'H5') -eq '不明 (採取時刻としては未確認)' -and
+    $null -eq $jNoHdr.afterSnapshot.timestampUtc -and $jNoHdr.afterSnapshot.timestampSource -eq 'Unknown'
+}
+
+# Histograms with neither a manifest time nor a file name time use the modification time.
+if (Test-Path -LiteralPath $x2) {
+    $audit2 = Get-XlsxSheetXml $x2 8
+    Test-Case '更新日時しかないヒストグラム: シート 08 の出典が「ファイル更新日時 (採取時刻としては未確認)」' {
+        (Get-XlsxCellText $audit2 'H5') -eq 'ファイル更新日時 (採取時刻としては未確認)' -and $null -ne $j2 -and $j2.beforeSnapshot.timestampSource -eq 'LastWriteTime'
+    }
+}
+Test-Case 'ファイル名日時で並べたヒストグラム同士: シート 08 の出典が「ファイル名」' {
+    (Get-XlsxCellText $audit 'H5') -eq 'ファイル名' -and $pairSummary.beforeSnapshot.timestampSource -eq 'FileName'
+}
+
+Write-Section '=== 15. レポート項目の単位・見出し・N/A の理由 ==='
+# Ratios in the JSON are 0..2 for the whole heap and for each class; *Percent is the same value in percent.
+Test-Case '3時点 JSON: 全体と suspect の残存率が同じ尺度 (比率 0〜2) で、percent はその 100 倍' {
+    $sus = @($j3.topSuspects | Where-Object { $null -ne $_.UnreclaimedRatio })[0]
+    $null -ne $j3 -and $j3.unreclaimedRatio -ge 0 -and $j3.unreclaimedRatio -le 2 -and
+    $j3.unreclaimedPercent -eq [Math]::Round($j3.unreclaimedRatio * 100.0, 1) -and
+    $null -ne $sus -and $sus.UnreclaimedRatio -ge 0 -and $sus.UnreclaimedRatio -le 2 -and
+    $sus.UnreclaimedPercent -eq [Math]::Round($sus.UnreclaimedRatio * 100.0, 1)
+}
+Test-Case '2時点 JSON: 全体・suspect とも残存率の比率と percent は null' {
+    $null -ne $j2 -and $null -eq $j2.unreclaimedRatio -and $null -eq $j2.unreclaimedPercent -and
+    @($j2.topSuspects | Where-Object { $null -ne $_.UnreclaimedRatio -or $null -ne $_.UnreclaimedPercent }).Count -eq 0
+}
+Test-Case 'JSON topSuspects: スコア内訳の合計 (0〜100 にクランプ) が LeakScore と一致' {
+    $all = @($j3.topSuspects) + @($j2.topSuspects)
+    $bad = @($all | Where-Object {
+        $b = $_.ScoreBreakdown
+        $sum = $b.GrowthPoints + $b.RetentionPatternPoints + $b.MonotonicityPoints + $b.NoGrowthAppRetainedPoints + $b.RetainedSharePoints +
+            $b.ContainerGrowthPoints + $b.HeapSharePoints + $b.StaticHolderPoints + $b.ThreadLocalPoints + $b.CollectionOwnerPoints + $b.AppPoints
+        $b.Total -ne $sum -or $_.LeakScore -ne [Math]::Max(0, [Math]::Min(100, $sum))
+    })
+    $all.Count -gt 0 -and $bad.Count -eq 0
+}
+# The console prints the same reason as the KPI on sheet 01.
+Test-Case 'コンソールの残存率: 2時点は「N/A (During なし)」、単一スナップショットは「N/A (単一スナップショット)」' {
+    $res2.Output -match '試験後 残存率\s*:\s*N/A \(During なし\)' -and $resDup.Output -match '試験後 残存率\s*:\s*N/A \(単一スナップショット\)' -and
+    $res2.Output -notmatch 'During なし、または'
+}
+if (Test-Path -LiteralPath $x2) {
+    $hdr2 = Get-XlsxSheetXml -XlsxPath $x2 -SheetNo 2
+    Test-Case 'シート 02 見出し: 「クラス別 During 最大 (MB)」と「診断と GC Root 最短経路」' {
+        (Get-XlsxCellText $hdr2 'H4') -eq 'クラス別 During 最大 (MB)' -and (Get-XlsxCellText $hdr2 'R4') -eq '診断と GC Root 最短経路'
+    }
+    # WarOrderDto is HIGH on net growth alone: its action cell must not repeat the diagnosis numbers.
+    $s1Actions = Get-XlsxSheetXml -XlsxPath $x2 -SheetNo 1
+    $actionCells = @()
+    for ($rowNo = 9; $rowNo -lt 30; $rowNo++) {
+        $cat = Get-XlsxCellText $s1Actions ("C{0}" -f $rowNo)
+        if ($null -eq $cat) { continue }
+        if (-not ($cat -like '*クラスの増加・滞留*' -or $cat -like '*オブジェクト滞留*')) { continue }
+        $actionCells += Get-XlsxCellText $s1Actions ("I{0}" -f $rowNo)
+    }
+    Test-Case 'シート 01 推奨対策: 容疑クラスの行に診断文 (純増・残存率) を入れず、対策未特定と案内する' {
+        $actionCells.Count -gt 0 -and
+        @($actionCells | Where-Object { $_ -ne '対策は特定できていません。シート 02 の保持元と GC Root 経路を確認してください。' }).Count -eq 0
+    }
+}
+if (Test-Path -LiteralPath $x3) {
+    $sub3 = Get-XlsxSheetXml -XlsxPath $x3 -SheetNo 3
+    $guide3 = Get-XlsxSheetXml -XlsxPath $x3 -SheetNo 9
+    Test-Case 'シート 03 サブタイトルとシート 09: 差分と残存率の分母がクラス別 During 最大であることを説明する' {
+        (Get-XlsxCellText $sub3 'A2') -like '*クラスごとの During 最大との差分*' -and
+        $guide3 -like '*総ヒープが最大だった During 1 時点を分母にします*' -and $guide3 -like '*そのクラスの During 最大*'
+    }
 }
 
 Write-Host ''

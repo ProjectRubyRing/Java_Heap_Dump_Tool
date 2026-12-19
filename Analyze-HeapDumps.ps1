@@ -149,6 +149,24 @@ function Get-OptionalProp {
     return $Default
 }
 
+function ConvertTo-SnapshotJson {
+    # timestampUtc is the time that ordered the snapshot (null when the HPROF header was out of
+    # range); timestampSource says where it came from; acquisitionTimestampUtc is the HPROF header
+    # or manifest time, kept when a same-label pair was ordered by the file name times.
+    param($Snapshot, [hashtable]$ZipEntries)
+    $epoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+    $hasTime = $Snapshot.TimestampSource -ne 'Unknown' -and $Snapshot.TimestampUtc -gt $epoch
+    return [PSCustomObject]@{
+        fileName                = $Snapshot.FileName
+        phase                   = $Snapshot.Phase
+        sourceType              = $Snapshot.SourceType
+        zipEntry                = $ZipEntries[$Snapshot.FilePath]
+        timestampUtc            = $(if ($hasTime) { $Snapshot.TimestampUtc.ToString('o') } else { $null })
+        timestampSource         = $Snapshot.TimestampSource
+        acquisitionTimestampUtc = $(if ($Snapshot.HasAcquisitionTimestamp) { $Snapshot.AcquisitionTimestampUtc.ToString('o') } else { $null })
+    }
+}
+
 $scriptRoot = Split-Path -Parent $MyInvocation.MyCommand.Path
 $coreDir    = Join-Path $scriptRoot 'src\core'
 $psModDir   = Join-Path $scriptRoot 'src\powershell'
@@ -533,6 +551,9 @@ for ($i = 0; $i -lt $inputCount; $i++) {
         }
         $snap.CaptureGroup = [string]$it.CaptureGroup
         $snap.HasReliableTimestamp = [bool]$it.HasManifestTimestamp
+        # Discovery chose the time from the manifest, else the file name, else the file's modification time.
+        $snap.TimestampSource = if ($it.HasManifestTimestamp) { 'Manifest' } elseif ($it.HasFileNameTimestamp) { 'FileName' } else { 'LastWriteTime' }
+        $snap.HasAcquisitionTimestamp = [bool]$it.HasManifestTimestamp
         $snap.SequenceOrder = $i + 1
         $snapshotList.Add($snap)
         Write-Host ("     完了: {0:0.00}s | Classes={1:N0} | Instances={2:N0} | Heap={3:0.00} MB" -f `
@@ -556,9 +577,12 @@ if ($inputCount -eq 2 -and $inputs[0].PairPhase) {
             Write-Warning $conflict
         }
         if (-not $bothVerified -or $conflict) {
+            # Both rows show the file name time that decided the order. A header or manifest time
+            # stays in AcquisitionTimestampUtc and is shown beside it, not discarded.
             for ($j = 0; $j -lt 2; $j++) {
                 $snapshotList[$j].TimestampUtc = $inputs[$j].FileNameTimestampUtc
                 $snapshotList[$j].HasReliableTimestamp = $false
+                $snapshotList[$j].TimestampSource = 'FileName'
             }
         }
     }
@@ -733,19 +757,21 @@ if ($effectiveExportJsonSummary) {
         baselineTotalMB    = [Math]::Round($report.BaselineTotalBytes / 1MB, 2)
         finalTotalMB       = [Math]::Round($report.FinalTotalBytes / 1MB, 2)
         netHeapGrowthMB    = $(if ($report.HasComparableShallow) { [Math]::Round($report.NetTotalHeapGrowthBytes / 1MB, 2) } else { $null })
-        unreclaimedRatio   = $(if ($report.HasTotalUnreclaimedRatio) { [Math]::Round($report.TotalUnreclaimedRatio * 100.0, 1) } else { $null })
+        # Ratios are 0..2 (1.0 = 100%) here and in topSuspects; *Percent gives the same value in percent.
+        unreclaimedRatio   = $(if ($report.HasTotalUnreclaimedRatio) { [Math]::Round($report.TotalUnreclaimedRatio, 6) } else { $null })
+        unreclaimedPercent = $(if ($report.HasTotalUnreclaimedRatio) { [Math]::Round($report.TotalUnreclaimedRatio * 100.0, 1) } else { $null })
         retentionEvidenceSnapshot = $(if ($null -ne $report.PrimaryHprof) {
             [PSCustomObject]@{ fileName = $report.PrimaryHprof.FileName; phase = $report.PrimaryHprof.Phase; mode = $report.PrimaryHprof.AnalysisModeUsed }
         } else { $null })
         findingsCount      = (Get-SafeCount $report.Findings)
         topFindings        = @($report.Findings | Select-Object -First 10)
-        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, Layer, ClassName, @{ Name = 'NetGrowthBytes'; Expression = { if ($report.HasComparableShallow) { $_.NetGrowthBytes } else { $null } } }, @{ Name = 'LatestRetainedBytes'; Expression = { if ($_.HasLatestRetained) { $_.LatestRetainedBytes } else { $null } } }, @{ Name = 'UnreclaimedRatio'; Expression = { if ($_.HasUnreclaimedRatio) { $_.UnreclaimedRatio } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
+        topSuspects        = @($report.LeakSuspects | Select-Object -First 20 | Select-Object Rank, RiskLevel, LeakScore, ScoreBreakdown, Layer, ClassName, @{ Name = 'NetGrowthBytes'; Expression = { if ($report.HasComparableShallow) { $_.NetGrowthBytes } else { $null } } }, @{ Name = 'LatestRetainedBytes'; Expression = { if ($_.HasLatestRetained) { $_.LatestRetainedBytes } else { $null } } }, @{ Name = 'UnreclaimedRatio'; Expression = { if ($_.HasUnreclaimedRatio) { [Math]::Round($_.UnreclaimedRatio, 6) } else { $null } } }, @{ Name = 'UnreclaimedPercent'; Expression = { if ($_.HasUnreclaimedRatio) { [Math]::Round($_.UnreclaimedRatio * 100.0, 1) } else { $null } } }, SuspectedHolder, ShortestPathToGcRoot)
         comparisonMode     = $report.ComparisonMode
         hasDuringPhase     = $report.HasDuringPhase
         hasTrendMetrics    = $report.HasTrendMetrics
         hasComparableShallow = $report.HasComparableShallow
-        beforeSnapshot     = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $bs = $report.Snapshots[$report.BeforeSnapshotIndex]; [PSCustomObject]@{ fileName = $bs.FileName; phase = $bs.Phase; sourceType = $bs.SourceType; zipEntry = $zipInputByPath[$bs.FilePath] } } else { $null })
-        afterSnapshot      = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { $as = $report.Snapshots[$report.AfterSnapshotIndex]; [PSCustomObject]@{ fileName = $as.FileName; phase = $as.Phase; sourceType = $as.SourceType; zipEntry = $zipInputByPath[$as.FilePath] } } else { $null })
+        beforeSnapshot     = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { ConvertTo-SnapshotJson -Snapshot $report.Snapshots[$report.BeforeSnapshotIndex] -ZipEntries $zipInputByPath } else { $null })
+        afterSnapshot      = $(if ((Get-SafeCount $report.Snapshots) -gt 0) { ConvertTo-SnapshotJson -Snapshot $report.Snapshots[$report.AfterSnapshotIndex] -ZipEntries $zipInputByPath } else { $null })
         analysisNotes      = @($report.AnalysisNotes)
         java8Jhat          = $(if ($null -ne $report.JhatResult) {
             [PSCustomObject]@{
@@ -809,12 +835,8 @@ if ($report.HasComparableShallow) {
 } else {
     Write-Host ' 総ヒープ純増    : N/A (比較可能な前後データなし)'
 }
-if ($report.HasTotalUnreclaimedRatio) {
-    Write-Host (" 試験後 残存率   : {0:0.0}%" -f ($report.TotalUnreclaimedRatio * 100.0))
-}
-else {
-    Write-Host ' 試験後 残存率   : N/A (During なし、または During ピークが Before 以下のため算出不能)'
-}
+# Same text as the KPI on sheet 01, including the reason when it cannot be measured.
+Write-Host (" 試験後 残存率   : {0}" -f [JavaHeapDumpTool.ReportText]::UnreclaimedKpi($report))
 Write-Host (" 検出 WAR        : {0}" -f $(if ((Get-SafeCount $report.DetectedWars) -gt 0) { [string]::Join(', ', @($report.DetectedWars)) } else { '(なし)' }))
 Write-Host (" 出力 Excel      : {0}" -f $finalExcelPath) -ForegroundColor Green
 Write-Host "=========================================================================`n" -ForegroundColor Cyan

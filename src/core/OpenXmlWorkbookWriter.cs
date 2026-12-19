@@ -279,7 +279,14 @@ namespace JavaHeapDumpTool
                     bool hasCharts = sheet.Charts.Count > 0;
                     int thisDrawingId = hasCharts ? (++drawingCounter) : 0;
 
-                    WriteEntry(zip, string.Format("xl/worksheets/sheet{0}.xml", sheetNum), BuildWorksheetXml(sheet, hasCharts));
+                    // The worksheet is written straight into its ZIP entry: a sheet with many
+                    // long GC Root paths would otherwise exist twice more as a StringBuilder
+                    // buffer and its finished string while the cells are still held.
+                    ZipArchiveEntry sheetEntry = zip.CreateEntry(string.Format("xl/worksheets/sheet{0}.xml", sheetNum), CompressionLevel.Optimal);
+                    using (StreamWriter sw = new StreamWriter(sheetEntry.Open(), new UTF8Encoding(false), 65536))
+                    {
+                        WriteWorksheetXml(sw, sheet, hasCharts);
+                    }
 
                     if (hasCharts)
                     {
@@ -487,11 +494,11 @@ namespace JavaHeapDumpTool
             return sb.ToString();
         }
 
-        private string BuildWorksheetXml(XlsxSheet sheet, bool hasCharts)
+        // Emits exactly the characters the former StringBuilder version produced.
+        private static void WriteWorksheetXml(TextWriter w, XlsxSheet sheet, bool hasCharts)
         {
-            StringBuilder sb = new StringBuilder(65536);
-            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
-            sb.Append("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
+            w.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            w.Write("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
 
             if (!string.IsNullOrEmpty(sheet.TabColorHex))
             {
@@ -499,60 +506,60 @@ namespace JavaHeapDumpTool
                 if (rgb.Length == 6) rgb = "FF" + rgb;
                 if (IsValidRgbHex(rgb))
                 {
-                    sb.AppendFormat("<sheetPr><tabColor rgb=\"{0}\"/><pageSetUpPr fitToPage=\"1\"/></sheetPr>", rgb);
+                    w.Write(string.Format("<sheetPr><tabColor rgb=\"{0}\"/><pageSetUpPr fitToPage=\"1\"/></sheetPr>", rgb));
                 }
                 else
                 {
-                    sb.Append("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>");
+                    w.Write("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>");
                 }
             }
             else
             {
-                sb.Append("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>");
+                w.Write("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>");
             }
 
-            sb.Append("<sheetViews><sheetView workbookViewId=\"0\">");
+            w.Write("<sheetViews><sheetView workbookViewId=\"0\">");
             if (sheet.FreezeRow > 0 || sheet.FreezeCol > 0)
             {
                 string topLeft = ToCellRef(sheet.FreezeRow + 1, sheet.FreezeCol + 1);
                 string activePane = (sheet.FreezeRow > 0 && sheet.FreezeCol > 0) ? "bottomRight"
                                   : (sheet.FreezeCol > 0 ? "topRight" : "bottomLeft");
-                sb.Append("<pane");
-                if (sheet.FreezeCol > 0) sb.AppendFormat(" xSplit=\"{0}\"", sheet.FreezeCol);
-                if (sheet.FreezeRow > 0) sb.AppendFormat(" ySplit=\"{0}\"", sheet.FreezeRow);
-                sb.AppendFormat(" topLeftCell=\"{0}\" activePane=\"{1}\" state=\"frozen\"/>", topLeft, activePane);
-                sb.AppendFormat("<selection pane=\"{0}\" activeCell=\"{1}\" sqref=\"{1}\"/>", activePane, topLeft);
+                w.Write("<pane");
+                if (sheet.FreezeCol > 0) w.Write(string.Format(" xSplit=\"{0}\"", sheet.FreezeCol));
+                if (sheet.FreezeRow > 0) w.Write(string.Format(" ySplit=\"{0}\"", sheet.FreezeRow));
+                w.Write(string.Format(" topLeftCell=\"{0}\" activePane=\"{1}\" state=\"frozen\"/>", topLeft, activePane));
+                w.Write(string.Format("<selection pane=\"{0}\" activeCell=\"{1}\" sqref=\"{1}\"/>", activePane, topLeft));
             }
-            sb.Append("</sheetView></sheetViews>");
+            w.Write("</sheetView></sheetViews>");
 
             if (sheet.ColumnWidths.Count > 0)
             {
-                sb.Append("<cols>");
+                w.Write("<cols>");
                 List<int> colKeys = new List<int>(sheet.ColumnWidths.Keys);
                 colKeys.Sort();
                 for (int i = 0; i < colKeys.Count; i++)
                 {
                     int c = colKeys[i];
-                    sb.AppendFormat(CultureInfo.InvariantCulture,
-                        "<col min=\"{0}\" max=\"{0}\" width=\"{1:0.##}\" customWidth=\"1\"/>", c, sheet.ColumnWidths[c]);
+                    w.Write(string.Format(CultureInfo.InvariantCulture,
+                        "<col min=\"{0}\" max=\"{0}\" width=\"{1:0.##}\" customWidth=\"1\"/>", c, sheet.ColumnWidths[c]));
                 }
-                sb.Append("</cols>");
+                w.Write("</cols>");
             }
 
-            sb.Append("<sheetData>");
+            w.Write("<sheetData>");
             int currentRow = -1;
             foreach (KeyValuePair<long, XlsxCell> kv in sheet.Cells)
             {
                 XlsxCell cell = kv.Value;
                 if (cell.Row != currentRow)
                 {
-                    if (currentRow != -1) sb.Append("</row>");
+                    if (currentRow != -1) w.Write("</row>");
                     currentRow = cell.Row;
                     double rh;
                     if (sheet.RowHeights.TryGetValue(currentRow, out rh))
-                        sb.AppendFormat(CultureInfo.InvariantCulture, "<row r=\"{0}\" ht=\"{1:0.##}\" customHeight=\"1\">", currentRow, rh);
+                        w.Write(string.Format(CultureInfo.InvariantCulture, "<row r=\"{0}\" ht=\"{1:0.##}\" customHeight=\"1\">", currentRow, rh));
                     else
-                        sb.AppendFormat("<row r=\"{0}\">", currentRow);
+                        w.Write(string.Format("<row r=\"{0}\">", currentRow));
                 }
 
                 string cellRef = ToCellRef(cell.Row, cell.Col);
@@ -560,60 +567,61 @@ namespace JavaHeapDumpTool
 
                 if (!string.IsNullOrEmpty(cell.Formula))
                 {
-                    sb.AppendFormat("<c r=\"{0}\" s=\"{1}\"><f>{2}</f></c>",
-                        cellRef, styleId, EscapeXmlText(cell.Formula.TrimStart('=')));
+                    w.Write(string.Format("<c r=\"{0}\" s=\"{1}\"><f>{2}</f></c>",
+                        cellRef, styleId, EscapeXmlText(cell.Formula.TrimStart('='))));
                 }
                 else if (cell.Value == null)
                 {
-                    sb.AppendFormat("<c r=\"{0}\" s=\"{1}\"/>", cellRef, styleId);
+                    w.Write(string.Format("<c r=\"{0}\" s=\"{1}\"/>", cellRef, styleId));
                 }
                 else if (cell.Value is int || cell.Value is long || cell.Value is short || cell.Value is ushort ||
                          cell.Value is uint || cell.Value is ulong || cell.Value is byte || cell.Value is sbyte || cell.Value is decimal)
                 {
                     string numStr = Convert.ToString(cell.Value, CultureInfo.InvariantCulture);
-                    sb.AppendFormat(CultureInfo.InvariantCulture, "<c r=\"{0}\" s=\"{1}\"><v>{2}</v></c>", cellRef, styleId, numStr);
+                    w.Write(string.Format(CultureInfo.InvariantCulture, "<c r=\"{0}\" s=\"{1}\"><v>{2}</v></c>", cellRef, styleId, numStr));
                 }
                 else if (cell.Value is double || cell.Value is float)
                 {
                     double dv = Convert.ToDouble(cell.Value, CultureInfo.InvariantCulture);
                     if (double.IsNaN(dv) || double.IsInfinity(dv)) dv = 0.0;
-                    sb.AppendFormat(CultureInfo.InvariantCulture, "<c r=\"{0}\" s=\"{1}\"><v>{2}</v></c>", cellRef, styleId, dv);
+                    w.Write(string.Format(CultureInfo.InvariantCulture, "<c r=\"{0}\" s=\"{1}\"><v>{2}</v></c>", cellRef, styleId, dv));
                 }
                 else if (cell.Value is bool)
                 {
-                    sb.AppendFormat("<c r=\"{0}\" s=\"{1}\" t=\"inlineStr\"><is><t>{2}</t></is></c>",
-                        cellRef, styleId, ((bool)cell.Value) ? "YES" : "NO");
+                    w.Write(string.Format("<c r=\"{0}\" s=\"{1}\" t=\"inlineStr\"><is><t>{2}</t></is></c>",
+                        cellRef, styleId, ((bool)cell.Value) ? "YES" : "NO"));
                 }
                 else
                 {
                     // CleanXmlString removes invalid XML characters and applies Excel's cell length
                     // limit; escape the cleaned text without cleaning it a second time.
                     string txt = CleanXmlString(Convert.ToString(cell.Value, CultureInfo.InvariantCulture));
-                    sb.AppendFormat("<c r=\"{0}\" s=\"{1}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{2}</t></is></c>",
-                        cellRef, styleId, EscapeCleanXmlText(txt));
+                    // Written in parts so a long path is not copied once more into a formatted string.
+                    w.Write(string.Format("<c r=\"{0}\" s=\"{1}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">", cellRef, styleId));
+                    w.Write(EscapeCleanXmlText(txt));
+                    w.Write("</t></is></c>");
                 }
             }
-            if (currentRow != -1) sb.Append("</row>");
-            sb.Append("</sheetData>");
+            if (currentRow != -1) w.Write("</row>");
+            w.Write("</sheetData>");
 
             if (!string.IsNullOrEmpty(sheet.AutoFilterRange))
-                sb.AppendFormat("<autoFilter ref=\"{0}\"/>", sheet.AutoFilterRange);
+                w.Write(string.Format("<autoFilter ref=\"{0}\"/>", sheet.AutoFilterRange));
 
             if (sheet.MergedRanges.Count > 0)
             {
-                sb.AppendFormat("<mergeCells count=\"{0}\">", sheet.MergedRanges.Count);
+                w.Write(string.Format("<mergeCells count=\"{0}\">", sheet.MergedRanges.Count));
                 for (int i = 0; i < sheet.MergedRanges.Count; i++)
-                    sb.AppendFormat("<mergeCell ref=\"{0}\"/>", sheet.MergedRanges[i]);
-                sb.Append("</mergeCells>");
+                    w.Write(string.Format("<mergeCell ref=\"{0}\"/>", sheet.MergedRanges[i]));
+                w.Write("</mergeCells>");
             }
 
-            sb.Append("<pageSetup orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/>");
+            w.Write("<pageSetup orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/>");
 
             if (hasCharts)
-                sb.Append("<drawing r:id=\"rId1\"/>");
+                w.Write("<drawing r:id=\"rId1\"/>");
 
-            sb.Append("</worksheet>");
-            return sb.ToString();
+            w.Write("</worksheet>");
         }
 
         private static string BuildSheetRelsXml(int drawingId)

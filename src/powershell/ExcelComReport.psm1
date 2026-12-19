@@ -919,14 +919,14 @@ function Export-HeapAnalysisExcelCom {
 
         # Section 2: Snapshot Heap Trend Table (Chart 1 source)
         $r01++
-        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title ([JavaHeapDumpTool.ReportText]::SnapshotSectionTitle) -SpanCols 10 -FontName $FontName
+        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title ([JavaHeapDumpTool.ReportText]::SnapshotSectionTitle) -SpanCols 11 -FontName $FontName
         $r01++
-        Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('スナップショット', 'フェーズ', '種別', '総ヒープ(MB)', 'WAR/APP(MB)', 'JBoss EAP(MB)', '3rdParty(MB)', 'JDK(MB)', 'インスタンス数', '取得日時(UTC)') -FontName $FontName -RowHeight 24
+        Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('スナップショット', 'フェーズ', '種別', '総ヒープ(MB)', 'WAR/APP(MB)', 'JBoss EAP(MB)', '3rdParty(MB)', 'JDK(MB)', 'インスタンス数', [JavaHeapDumpTool.ReportText]::TimestampHeader, [JavaHeapDumpTool.ReportText]::TimestampSourceHeader) -FontName $FontName -RowHeight 24
         $r01++
         $trendStart = $r01
         $sCount = Get-ComSafeCount $Report.Snapshots
         if ($sCount -gt 0) {
-            $mat = New-Object 'object[,]' $sCount, 10
+            $mat = New-Object 'object[,]' $sCount, 11
             for ($i = 0; $i -lt $sCount; $i++) {
                 $s = $Report.Snapshots[$i]
                 $mat[$i, 0] = Protect-ExcelCellText $s.SnapshotId
@@ -938,23 +938,24 @@ function Export-HeapAnalysisExcelCom {
                 $mat[$i, 6] = ConvertTo-MbValue $s.ThirdPartyBytes
                 $mat[$i, 7] = ConvertTo-MbValue $s.JdkBytes
                 $mat[$i, 8] = [double]$s.TotalInstances
-                $mat[$i, 9] = $s.TimestampUtc.ToString('yyyy-MM-dd HH:mm:ss')
+                $mat[$i, 9] = [JavaHeapDumpTool.ReportText]::SnapshotTimestamp($s)
+                $mat[$i, 10] = [JavaHeapDumpTool.ReportText]::SnapshotTimestampSource($s)
             }
             $tr = Write-ExcelBulkMatrix -Sheet $ws01 -StartRow $trendStart -StartCol 1 -Matrix $mat -FontName $FontName
             Release-ComObjectSafe $tr
             $trendEnd = $trendStart + $sCount - 1
             $ws01.Range("D${trendStart}:H${trendEnd}").NumberFormat = '#,##0.00'
             $ws01.Range("I${trendStart}:I${trendEnd}").NumberFormat = '#,##0'
-            Set-ExcelZebraShading -Sheet $ws01 -StartRow $trendStart -EndRow $trendEnd -LastCol 10
+            Set-ExcelZebraShading -Sheet $ws01 -StartRow $trendStart -EndRow $trendEnd -LastCol 11
             $r01 = $trendEnd + 1
         }
         else { $trendEnd = $trendStart - 1 }
 
         # Section 3: Top 10 Suspects (Chart 2 source)
         $r01++
-        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title '3. リーク容疑クラス TOP10 (グラフ元データ)' -SpanCols 10 -FontName $FontName
+        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title ([JavaHeapDumpTool.ReportText]::TopSuspectSectionTitle) -SpanCols 10 -FontName $FontName
         $r01++
-        Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('クラス名(短縮)', 'レイヤー', 'スコア', 'リスク', '純増(MB)', 'Retained(MB)', 'Before(MB)', 'During Peak(MB)', 'After(MB)', '残存率') -FontName $FontName -RowHeight 24
+        Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('クラス名(短縮)', 'レイヤー', 'スコア', 'リスク', '純増(MB)', 'Retained(MB)', 'Before(MB)', [JavaHeapDumpTool.ReportText]::ClassDuringMaxHeader, 'After(MB)', '残存率') -FontName $FontName -RowHeight 24
         $r01++
         $topStart = $r01
         $topN = [Math]::Min(10, (Get-ComSafeCount $Report.LeakSuspects))
@@ -1040,7 +1041,8 @@ function Export-HeapAnalysisExcelCom {
                     $ch2.ChartType = $script:XL_BAR_CLUSTERED
                     $ch2.HasTitle = $true
                     $ct2 = $ch2.ChartTitle
-                    $hasRetainedSeries = (Get-ComSafeCount ($Report.LeakSuspects | Select-Object -First 10 | Where-Object { $_.HasLatestRetained })) -gt 0
+                    # Same condition as the OpenXML chart: every TOP10 row must have a Retained value.
+                    $hasRetainedSeries = [JavaHeapDumpTool.ReportText]::TopSuspectChartHasRetained($Report)
                     if ($Report.HasComparableShallow) {
                         $ct2.Text = if ($hasRetainedSeries) { [JavaHeapDumpTool.ReportText]::TopSuspectChartComparableRetained } else { [JavaHeapDumpTool.ReportText]::TopSuspectChartComparable }
                     }
@@ -1086,7 +1088,7 @@ function Export-HeapAnalysisExcelCom {
             }
         }
 
-        Set-ExcelColumnWidths -Sheet $ws01 -Widths @(22, 13, 18, 30, 16, 16, 18, 18, 18, 18)
+        Set-ExcelColumnWidths -Sheet $ws01 -Widths @(22, 13, 18, 30, 16, 16, 18, 18, 18, 18, 34)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws01 -TabColorHex '#1A1A1A'
 
         # =====================================================================
@@ -1100,9 +1102,9 @@ function Export-HeapAnalysisExcelCom {
 
         Set-ExcelTableHeader -Sheet $ws02 -Row 4 -Headers @(
             '順位', 'リスク', 'スコア', 'レイヤー', 'クラス名', 'ClassLoader / Module',
-            'Before (MB)', 'During Peak (MB)', 'After (MB)', '純増 (MB)', '純増インスタンス',
+            'Before (MB)', [JavaHeapDumpTool.ReportText]::ClassDuringMaxHeader, 'After (MB)', '純増 (MB)', '純増インスタンス',
             '増加率(%)', '試験後残存率', '単調増加率', 'Retained (MB)', 'Retained占有(%)',
-            '推定保持元 (Holder)', 'GC Root 最短経路 / 診断コメント'
+            '推定保持元 (Holder)', [JavaHeapDumpTool.ReportText]::DiagnosisAndRootPathHeader
         ) -FontName $FontName -RowHeight 28
 
         $susCnt = Get-ComSafeCount $Report.LeakSuspects
@@ -1137,7 +1139,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         Write-Host '  -> [Excel 3/9] 03_ヒストグラム時系列推移 作成中...' -ForegroundColor Gray
         $tsTotalCols = 6 + ($sCount * 2) + 5
-        $sub03 = if ($Report.HasDuringPhase) { '全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。' } else { '全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。During (試験中) スナップショットがないため、During 関連の差分・残存率・単調増加率は N/A です。' }
+        $sub03 = [JavaHeapDumpTool.ReportText]::TimeSeriesSubtitle($Report)
         Set-ExcelBanner -Sheet $ws03 `
             -Title 'クラス別 ヒストグラム時系列推移比較 (Before → During → After)' `
             -Subtitle $sub03 `
@@ -1396,7 +1398,7 @@ function Export-HeapAnalysisExcelCom {
 
         Set-ExcelSectionBar -Sheet $ws06 -Row $r06 -Title 'B. 肥大化コレクション一覧 (HashMap / ConcurrentHashMap / ArrayList 等)' -SpanCols 11 -FontName $FontName
         $r06++
-        Set-ExcelTableHeader -Sheet $ws06 -Row $r06 -Headers @('順位', 'Object ID', 'コレクション型', '要素数(size)', '配列容量', '空きスロット率', 'Retained (MB)', '占有(%)', '保持元クラス・フィールド', '格納要素サンプル型', 'GC Root 経路') -FontName $FontName -RowHeight 24
+        Set-ExcelTableHeader -Sheet $ws06 -Row $r06 -Headers ([JavaHeapDumpTool.ReportText]::CollectionHeaders) -FontName $FontName -RowHeight 24
         $r06++
         $nC = if ($null -ne $hp) { Get-ComSafeCount $hp.OversizedCollections } else { 0 }
         if ($nC -gt 0) {
@@ -1407,10 +1409,11 @@ function Export-HeapAnalysisExcelCom {
                 $matC[$i, 1]  = $cd.ObjectIdHex
                 $matC[$i, 2]  = Protect-ExcelCellText $cd.CollectionClassName
                 $matC[$i, 3]  = $cd.ElementCount
-                $matC[$i, 4]  = $cd.BackingCapacity
-                $matC[$i, 5]  = $cd.EmptySlotRatio / 100.0
-                $matC[$i, 6]  = ConvertTo-MbValue $cd.RetainedBytes
-                $matC[$i, 7]  = $cd.RetainedPercent / 100.0
+                # Same N/A conditions as the OpenXML sheet: values that were not measured are not 0.
+                $matC[$i, 4]  = if ($cd.HasBackingCapacity) { $cd.BackingCapacity } else { 'N/A' }
+                $matC[$i, 5]  = if ($cd.HasEmptySlotRatio) { $cd.EmptySlotRatio / 100.0 } else { 'N/A' }
+                $matC[$i, 6]  = if ($cd.HasRetainedBytes) { ConvertTo-MbValue $cd.RetainedBytes } else { 'N/A' }
+                $matC[$i, 7]  = if ($cd.HasRetainedBytes) { $cd.RetainedPercent / 100.0 } else { 'N/A' }
                 $matC[$i, 8]  = Protect-ExcelCellText $cd.OwnerClassName
                 $matC[$i, 9]  = Protect-ExcelCellText $cd.SampleContentTypes
                 $matC[$i, 10] = Protect-ExcelCellText $cd.OwnerGcRootPath
@@ -1518,11 +1521,11 @@ function Export-HeapAnalysisExcelCom {
         Set-ExcelBanner -Sheet $ws08 `
             -Title '入力スナップショット監査ログ (性能試験エビデンス一覧)' `
             -Subtitle '本レポートのインプットとなったHPROF / GC.class_histogramファイルのメタデータと解析所要時間一覧です。' `
-            -SpanCols 13 -FontName $FontName
-        Set-ExcelTableHeader -Sheet $ws08 -Row 4 -Headers @('順', 'スナップショットID', 'フェーズ', '入力種別', 'ファイル名', 'ファイルサイズ(MB)', '取得日時(UTC)', '総オブジェクト数', '総ヒープ(MB)', 'WAR/APP(MB)', 'クラス数', '解析モード / 所要(秒)', '警告・備考') -FontName $FontName -RowHeight 26
+            -SpanCols 14 -FontName $FontName
+        Set-ExcelTableHeader -Sheet $ws08 -Row 4 -Headers @('順', 'スナップショットID', 'フェーズ', '入力種別', 'ファイル名', 'ファイルサイズ(MB)', [JavaHeapDumpTool.ReportText]::TimestampHeader, [JavaHeapDumpTool.ReportText]::TimestampSourceHeader, '総オブジェクト数', '総ヒープ(MB)', 'WAR/APP(MB)', 'クラス数', '解析モード / 所要(秒)', '警告・備考') -FontName $FontName -RowHeight 26
 
         if ($sCount -gt 0) {
-            $mat8 = New-Object 'object[,]' $sCount, 13
+            $mat8 = New-Object 'object[,]' $sCount, 14
             for ($i = 0; $i -lt $sCount; $i++) {
                 $s = $Report.Snapshots[$i]
                 $mat8[$i, 0]  = $i + 1
@@ -1531,40 +1534,42 @@ function Export-HeapAnalysisExcelCom {
                 $mat8[$i, 3]  = $s.SourceType
                 $mat8[$i, 4]  = Protect-ExcelCellText $s.FileName
                 $mat8[$i, 5]  = ConvertTo-MbValue $s.FileSizeBytes
-                $mat8[$i, 6]  = $s.TimestampUtc.ToString('yyyy-MM-dd HH:mm:ss')
-                $mat8[$i, 7]  = [double]$s.TotalInstances
-                $mat8[$i, 8]  = ConvertTo-MbValue $s.TotalBytes
-                $mat8[$i, 9]  = ConvertTo-MbValue $s.WarAppBytes
-                $mat8[$i, 10] = $s.ClassCount
-                $mat8[$i, 11] = "{0} ({1:0.00}s)" -f $s.AnalysisMode, $s.ParseSeconds
-                $mat8[$i, 12] = if ((Get-ComSafeCount $s.Warnings) -gt 0) { Protect-ExcelCellText ([string]::Join(' / ', @($s.Warnings))) } else { '-' }
+                $mat8[$i, 6]  = [JavaHeapDumpTool.ReportText]::SnapshotTimestamp($s)
+                $mat8[$i, 7]  = [JavaHeapDumpTool.ReportText]::SnapshotTimestampSource($s)
+                $mat8[$i, 8]  = [double]$s.TotalInstances
+                $mat8[$i, 9]  = ConvertTo-MbValue $s.TotalBytes
+                $mat8[$i, 10] = ConvertTo-MbValue $s.WarAppBytes
+                $mat8[$i, 11] = $s.ClassCount
+                $mat8[$i, 12] = "{0} ({1:0.00}s)" -f $s.AnalysisMode, $s.ParseSeconds
+                $mat8[$i, 13] = if ((Get-ComSafeCount $s.Warnings) -gt 0) { Protect-ExcelCellText ([string]::Join(' / ', @($s.Warnings))) } else { '-' }
             }
             $r08End = 4 + $sCount
             $rng8 = Write-ExcelBulkMatrix -Sheet $ws08 -StartRow 5 -StartCol 1 -Matrix $mat8 -FontName $FontName
             Release-ComObjectSafe $rng8
             $ws08.Range("F5:F${r08End}").NumberFormat = '#,##0.00'
-            $ws08.Range("H5:H${r08End}").NumberFormat = '#,##0'
-            $ws08.Range("I5:J${r08End}").NumberFormat = '#,##0.00'
-            $ws08.Range("K5:K${r08End}").NumberFormat = '#,##0'
-            $ws08.Range("M5:M${r08End}").WrapText = $true
+            $ws08.Range("H5:H${r08End}").WrapText = $true
+            $ws08.Range("I5:I${r08End}").NumberFormat = '#,##0'
+            $ws08.Range("J5:K${r08End}").NumberFormat = '#,##0.00'
+            $ws08.Range("L5:L${r08End}").NumberFormat = '#,##0'
+            $ws08.Range("N5:N${r08End}").WrapText = $true
 
             # 集計行 (英語Formula使用: 日本語Excelでも自動ローカライズされる)
             $sumRow = $r08End + 1
             Set-ExcelSheetCellValueSafe -Sheet $ws08 -Row $sumRow -Col 1 -Value '集計'
             Set-ExcelSheetCellValueSafe -Sheet $ws08 -Row $sumRow -Col 2 -Value ([JavaHeapDumpTool.ReportText]::AuditSummaryLabel)
             $ws08.Cells.Item($sumRow, 6).Formula = "=SUM(F5:F${r08End})"
-            $ws08.Cells.Item($sumRow, 9).Formula = "=MAX(I5:I${r08End})"
             $ws08.Cells.Item($sumRow, 10).Formula = "=MAX(J5:J${r08End})"
-            $sumRng = $ws08.Range("A${sumRow}:M${sumRow}")
+            $ws08.Cells.Item($sumRow, 11).Formula = "=MAX(K5:K${r08End})"
+            $sumRng = $ws08.Range("A${sumRow}:N${sumRow}")
             $sumFnt = $sumRng.Font; $sumFnt.Name = $FontName; $sumFnt.Bold = $true; $sumFnt.Color = ConvertTo-ExcelBgrColor '#171717'
             $sumInt = $sumRng.Interior; $sumInt.Color = ConvertTo-ExcelBgrColor '#E5E5E5'
             $sumBdr = $sumRng.Borders; $sumBdr.LineStyle = $script:XL_CONTINUOUS; $sumBdr.Color = ConvertTo-ExcelBgrColor '#BDBDBD'
             $rF = $ws08.Range("F${sumRow}:F${sumRow}"); $rF.NumberFormat = '#,##0.00'
-            $rIJ = $ws08.Range("I${sumRow}:J${sumRow}"); $rIJ.NumberFormat = '#,##0.00'
-            Release-ComObjectSafe $rIJ; Release-ComObjectSafe $rF
+            $rJK = $ws08.Range("J${sumRow}:K${sumRow}"); $rJK.NumberFormat = '#,##0.00'
+            Release-ComObjectSafe $rJK; Release-ComObjectSafe $rF
             Release-ComObjectSafe $sumBdr; Release-ComObjectSafe $sumInt; Release-ComObjectSafe $sumFnt; Release-ComObjectSafe $sumRng
         }
-        Set-ExcelColumnWidths -Sheet $ws08 -Widths @(6, 22, 12, 13, 30, 15, 20, 16, 13, 13, 11, 24, 38)
+        Set-ExcelColumnWidths -Sheet $ws08 -Widths @(6, 22, 12, 13, 30, 15, 20, 30, 16, 13, 13, 11, 24, 38)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws08 -TabColorHex '#A8A8A8' -FreezeRow 4
 
         # =====================================================================

@@ -232,10 +232,11 @@ function Resolve-ZipHeapDumpFileNameFallback {
         return $null
     }
 
-    # フェーズ推定: ファイル名を優先し、不明なら親フォルダ階層から推定
+    # フェーズ推定: ファイル名を優先し、不明なときだけ親フォルダ階層から推定する。
+    # perf フォルダは採取単位のフォルダであり During の根拠にしない (Resolve-SnapshotDirectoryPhase)。
     $phase = Resolve-SnapshotPhase -FileName $FileName
     if ($phase -eq 'Unknown' -and $NormalizedDirPath) {
-        $phase = Resolve-SnapshotPhase -FileName $NormalizedDirPath
+        $phase = Resolve-SnapshotDirectoryPhase -DirectoryPath $NormalizedDirPath
     }
     $phaseRank = Get-PhaseSortRank -Phase $phase
     $sourceTypeRank = if ($srcType -eq 'HPROF') { 1 } else { 2 }

@@ -35,6 +35,14 @@ namespace JavaHeapDumpTool
         public int SequenceOrder { get; set; }
         public DateTime TimestampUtc { get; set; }
         public bool HasReliableTimestamp { get; set; }
+        // Where TimestampUtc came from: "HprofHeader", "Manifest", "FileName", "LastWriteTime"
+        // or "Unknown" (an HPROF header out of range; TimestampUtc is then 1970-01-01 and is not a time).
+        public string TimestampSource { get; set; }
+        // The acquisition time read from the HPROF header or the manifest. It is kept when a
+        // Before/Before or After/After pair is ordered by its file name times, which then replace
+        // TimestampUtc, so that the reports can still show the time that was confirmed.
+        public DateTime AcquisitionTimestampUtc { get; set; }
+        public bool HasAcquisitionTimestamp { get; set; }
         public string CaptureGroup { get; set; }
         public long FileSizeBytes { get; set; }
         public long TotalInstances { get; set; }
@@ -59,11 +67,34 @@ namespace JavaHeapDumpTool
         }
     }
 
+    // Points of each rule of LeakAnalyzer.ComputeLeakScore (README: リークスコア (0〜100) の算出方法).
+    // Total is their sum before the 0..100 clamp and Score the clamped value (= LeakScore).
+    public class LeakScoreBreakdown
+    {
+        // Several snapshots
+        public int GrowthPoints { get; set; }               // 1. net growth magnitude (0..32)
+        public int RetentionPatternPoints { get; set; }     // 2. unreclaimed ratio or growth rate (-22..26)
+        public int MonotonicityPoints { get; set; }         // 3. monotonic increase (0..14)
+        public int NoGrowthAppRetainedPoints { get; set; }  // WAR/APP without net growth, retained share >= 25% (+20)
+        public int RetainedSharePoints { get; set; }        // 4. retained share bands (0..18)
+        public int ContainerGrowthPoints { get; set; }      // 4. retained grew while the shallow size did not (+12)
+        // Single snapshot
+        public int HeapSharePoints { get; set; }            // larger of shallow / retained share (0..55)
+        // Both
+        public int StaticHolderPoints { get; set; }
+        public int ThreadLocalPoints { get; set; }
+        public int CollectionOwnerPoints { get; set; }
+        public int AppPoints { get; set; }
+        public int Total { get; set; }
+        public int Score { get; set; }
+    }
+
     public class TimeSeriesClassRow
     {
         public int Rank { get; set; }
         public string RiskLevel { get; set; }
         public int LeakScore { get; set; }
+        public LeakScoreBreakdown ScoreBreakdown { get; set; }
         public string ClassName { get; set; }
         public string Layer { get; set; }
         public string ClassLoaderName { get; set; }
@@ -227,11 +258,17 @@ namespace JavaHeapDumpTool
                     ? ts.ToUniversalTime()
                     : DateTime.SpecifyKind(ts, DateTimeKind.Utc);
                 snap.HasReliableTimestamp = true;
+                // The caller knows whether the time came from a manifest, a file name or the
+                // file's modification time, and corrects the source (Analyze-HeapDumps.ps1).
+                snap.TimestampSource = "Manifest";
+                snap.AcquisitionTimestampUtc = snap.TimestampUtc;
+                snap.HasAcquisitionTimestamp = true;
             }
             else
             {
                 snap.TimestampUtc = fi.LastWriteTimeUtc;
                 snap.HasReliableTimestamp = false;
+                snap.TimestampSource = "LastWriteTime";
             }
             snap.FileSizeBytes = fi.Length;
             snap.AnalysisMode = "Histogram-Text";
@@ -436,6 +473,11 @@ namespace JavaHeapDumpTool
             snap.SourceType = "HPROF";
             snap.Phase = hprof.Phase;
             snap.TimestampUtc = hprof.TimestampUtc;
+            // HprofAnalyzer stores 1970-01-01 when the header value is out of range.
+            bool headerTime = hprof.TimestampUtc > new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc);
+            snap.TimestampSource = headerTime ? "HprofHeader" : "Unknown";
+            snap.HasAcquisitionTimestamp = headerTime;
+            if (headerTime) snap.AcquisitionTimestampUtc = hprof.TimestampUtc;
             snap.FileSizeBytes = hprof.FileSizeBytes;
             snap.TotalInstances = hprof.TotalObjects;
             snap.TotalBytes = hprof.TotalShallowBytes;
@@ -750,8 +792,11 @@ namespace JavaHeapDumpTool
             HashSet<string> ambiguousLayerClasses = new HashSet<string>(StringComparer.Ordinal);
             Dictionary<string, long> primaryRetainedMap = new Dictionary<string, long>(StringComparer.Ordinal);
             Dictionary<string, long> baselineRetainedMap = new Dictionary<string, long>(StringComparer.Ordinal);
-            HashSet<string> staticHolderTargetClasses = new HashSet<string>(StringComparer.Ordinal);
-            HashSet<string> threadLocalClasses = new HashSet<string>(StringComparer.Ordinal);
+            // README: "Static 保持元" and "ThreadLocal 値". The class referenced by a static field
+            // (often HashMap, byte[] or String) and a ThreadLocal's key class are not credited:
+            // their class row sums every instance in the heap, not the one being held.
+            HashSet<string> staticHolderOwnerClasses = new HashSet<string>(StringComparer.Ordinal);
+            HashSet<string> threadLocalValueClasses = new HashSet<string>(StringComparer.Ordinal);
             HashSet<string> collectionOwnerClasses = new HashSet<string>(StringComparer.Ordinal);
 
             if (primaryHprof != null)
@@ -783,13 +828,13 @@ namespace JavaHeapDumpTool
                 }
                 for (int i = 0; i < primaryHprof.StaticHolders.Count; i++)
                 {
-                    staticHolderTargetClasses.Add(primaryHprof.StaticHolders[i].OwnerClassName);
-                    staticHolderTargetClasses.Add(primaryHprof.StaticHolders[i].TargetClassName);
+                    if (!string.IsNullOrEmpty(primaryHprof.StaticHolders[i].OwnerClassName))
+                        staticHolderOwnerClasses.Add(primaryHprof.StaticHolders[i].OwnerClassName);
                 }
                 for (int i = 0; i < primaryHprof.ThreadLocals.Count; i++)
                 {
-                    threadLocalClasses.Add(primaryHprof.ThreadLocals[i].ValueClassName);
-                    threadLocalClasses.Add(primaryHprof.ThreadLocals[i].ThreadLocalKeyClass);
+                    if (!string.IsNullOrEmpty(primaryHprof.ThreadLocals[i].ValueClassName))
+                        threadLocalValueClasses.Add(primaryHprof.ThreadLocals[i].ValueClassName);
                 }
                 for (int i = 0; i < primaryHprof.OversizedCollections.Count; i++)
                 {
@@ -1020,12 +1065,13 @@ namespace JavaHeapDumpTool
                         row.SuspectedHolder = holder;
                 }
 
-                // Compute Leak Suspicion Score (0..100)
-                row.LeakScore = opts.IndependentCapturePair ? 0 : ComputeLeakScore(
+                // Compute Leak Suspicion Score (0..100) together with the points of each rule
+                row.ScoreBreakdown = opts.IndependentCapturePair ? new LeakScoreBreakdown() : ComputeLeakScore(
                     row, report, opts, finalHeapRef,
-                    staticHolderTargetClasses.Contains(clsName),
-                    threadLocalClasses.Contains(clsName),
+                    staticHolderOwnerClasses.Contains(clsName),
+                    threadLocalValueClasses.Contains(clsName),
                     collectionOwnerClasses.Contains(clsName));
+                row.LeakScore = row.ScoreBreakdown.Score;
                 row.RiskLevel = opts.IndependentCapturePair ? "N/A" : ScoreToRisk(row.LeakScore, opts);
                 row.Diagnosis = opts.IndependentCapturePair ? "採取元が異なるため参考差分のみ" : BuildClassDiagnosis(row, report.HasDuringPhase, report.HasMultipleSnapshots);
 
@@ -1176,7 +1222,9 @@ namespace JavaHeapDumpTool
             return string.Format("{0} [{1}]", name ?? "(unknown)", s.SourceType ?? "?");
         }
 
-        private static int ComputeLeakScore(
+        // All score conditions live here; the breakdown and the score come from the same
+        // branches so a report never has to re-derive them.
+        private static LeakScoreBreakdown ComputeLeakScore(
             TimeSeriesClassRow row,
             CombinedAnalysisReport report,
             ScoringOptions opts,
@@ -1185,7 +1233,7 @@ namespace JavaHeapDumpTool
             bool isThreadLocal,
             bool isCollectionOwner)
         {
-            double score = 0.0;
+            LeakScoreBreakdown b = new LeakScoreBreakdown();
             bool isApp = ClassClassifier.IsActionableAppLayer(row.Layer);
 
             if (report.HasMultipleSnapshots)
@@ -1195,20 +1243,20 @@ namespace JavaHeapDumpTool
                 {
                     double mb = row.NetGrowthBytes / (1024.0 * 1024.0);
                     double shareOfHeap = 100.0 * row.NetGrowthBytes / finalHeapBytes;
-                    if (mb >= 100.0 || shareOfHeap >= 15.0) score += 32.0;
-                    else if (mb >= 30.0 || shareOfHeap >= 8.0) score += 26.0;
-                    else if (mb >= 10.0 || shareOfHeap >= 3.0) score += 20.0;
-                    else if (mb >= 2.0 || shareOfHeap >= 1.0) score += 14.0;
-                    else if (mb >= 0.5 || row.NetGrowthInstances >= 1000) score += 8.0;
-                    else if (isApp && row.NetGrowthInstances >= 50) score += 5.0;
+                    if (mb >= 100.0 || shareOfHeap >= 15.0) b.GrowthPoints = 32;
+                    else if (mb >= 30.0 || shareOfHeap >= 8.0) b.GrowthPoints = 26;
+                    else if (mb >= 10.0 || shareOfHeap >= 3.0) b.GrowthPoints = 20;
+                    else if (mb >= 2.0 || shareOfHeap >= 1.0) b.GrowthPoints = 14;
+                    else if (mb >= 0.5 || row.NetGrowthInstances >= 1000) b.GrowthPoints = 8;
+                    else if (isApp && row.NetGrowthInstances >= 50) b.GrowthPoints = 5;
 
                     // 2. Post-Test Retention Ratio / Growth Pattern (0..26 pts, or penalty for transient load!)
                     if (report.HasDuringPhase && row.DeltaBeforeToDuringBytes > 0)
                     {
-                        if (row.UnreclaimedRatio >= 0.90) score += 26.0;
-                        else if (row.UnreclaimedRatio >= opts.HighUnreclaimedRatioThreshold) score += 20.0;
-                        else if (row.UnreclaimedRatio >= 0.45) score += 11.0;
-                        else if (row.UnreclaimedRatio < 0.20) score -= 22.0; // Reclaimed after load -> transient!
+                        if (row.UnreclaimedRatio >= 0.90) b.RetentionPatternPoints = 26;
+                        else if (row.UnreclaimedRatio >= opts.HighUnreclaimedRatioThreshold) b.RetentionPatternPoints = 20;
+                        else if (row.UnreclaimedRatio >= 0.45) b.RetentionPatternPoints = 11;
+                        else if (row.UnreclaimedRatio < 0.20) b.RetentionPatternPoints = -22; // Reclaimed after load -> transient!
                     }
                     else
                     {
@@ -1218,11 +1266,11 @@ namespace JavaHeapDumpTool
                             // the 9999 display sentinel for new classes; letting it fall through
                             // to the growth-rate branches below would award +22 to any new
                             // class, however small.
-                            if (mb >= 1.0 || row.AfterInstances >= 500) score += 20.0;
+                            if (mb >= 1.0 || row.AfterInstances >= 500) b.RetentionPatternPoints = 20;
                         }
-                        else if (row.GrowthPercent >= 200.0) score += 22.0;
-                        else if (row.GrowthPercent >= 50.0) score += 15.0;
-                        else if (row.GrowthPercent >= 15.0) score += 8.0;
+                        else if (row.GrowthPercent >= 200.0) b.RetentionPatternPoints = 22;
+                        else if (row.GrowthPercent >= 50.0) b.RetentionPatternPoints = 15;
+                        else if (row.GrowthPercent >= 15.0) b.RetentionPatternPoints = 8;
                     }
 
                     // 3. Monotonicity across snapshots (0..14 pts)
@@ -1230,13 +1278,13 @@ namespace JavaHeapDumpTool
                     //    Only exactly two input files qualify for the two-point bonus below.
                     if (report.HasTrendMetrics)
                     {
-                        if (row.MonotonicityRatio >= 0.99) score += 14.0;
-                        else if (row.MonotonicityRatio >= 0.66) score += 9.0;
-                        else if (row.MonotonicityRatio >= 0.50) score += 4.0;
+                        if (row.MonotonicityRatio >= 0.99) b.MonotonicityPoints = 14;
+                        else if (row.MonotonicityRatio >= 0.66) b.MonotonicityPoints = 9;
+                        else if (row.MonotonicityRatio >= 0.50) b.MonotonicityPoints = 4;
                     }
                     else if (report.Snapshots != null && report.Snapshots.Count == 2)
                     {
-                        score += 6.0; // Exactly 2 snapshots: an increase is the only observable direction.
+                        b.MonotonicityPoints = 6; // Exactly 2 snapshots: an increase is the only observable direction.
                     }
                     // 3+ snapshots without a During point: monotonicity is not credited, matching
                     // the N/A policy for trend metrics. Awarding the 2-point bonus there inflated
@@ -1244,29 +1292,31 @@ namespace JavaHeapDumpTool
                 }
                 else
                 {
-                    // Zero or negative growth across time-series: unless huge Retained Size in HPROF, score stays low
-                    if (row.LatestRetainedPercent >= 25.0 && isApp) score += 20.0;
+                    // Items 1-3 need net growth. A WAR/APP class holding a quarter of the heap
+                    // still scores here; items 4 and 5 below have their own conditions, so a
+                    // holder that kept one instance (cache, registry) is not hidden.
+                    if (row.LatestRetainedPercent >= 25.0 && isApp) b.NoGrowthAppRetainedPoints = 20;
                 }
 
                 // 4. HPROF Retained Size & Pattern Signals (0..22 pts)
                 if (report.HasHprof)
                 {
-                    if (row.LatestRetainedPercent >= 25.0) score += 18.0;
-                    else if (row.LatestRetainedPercent >= 10.0) score += 13.0;
-                    else if (row.LatestRetainedPercent >= 4.0) score += 8.0;
-                    else if (row.LatestRetainedPercent >= 1.0) score += 4.0;
+                    if (row.LatestRetainedPercent >= 25.0) b.RetainedSharePoints = 18;
+                    else if (row.LatestRetainedPercent >= 10.0) b.RetainedSharePoints = 13;
+                    else if (row.LatestRetainedPercent >= 4.0) b.RetainedSharePoints = 8;
+                    else if (row.LatestRetainedPercent >= 1.0) b.RetainedSharePoints = 4;
 
                     if (row.HasRetainedDelta && row.RetainedDeltaBytes > opts.MinGrowthBytesForAlert && row.NetGrowthBytes <= 0)
-                        score += 12.0; // Container class stayed 1 instance, but Retained Size grew massively!
+                        b.ContainerGrowthPoints = 12; // Container class stayed 1 instance, but Retained Size grew massively!
                 }
 
-                if (isStaticHolder && (row.NetGrowthBytes > 0 || row.LatestRetainedPercent >= 3.0)) score += 8.0;
-                if (isThreadLocal && (row.NetGrowthBytes > 0 || isApp)) score += 10.0;
-                if (isCollectionOwner && row.LatestRetainedPercent >= 3.0) score += 6.0;
+                if (isStaticHolder && (row.NetGrowthBytes > 0 || row.LatestRetainedPercent >= 3.0)) b.StaticHolderPoints = 8;
+                if (isThreadLocal && (row.NetGrowthBytes > 0 || isApp)) b.ThreadLocalPoints = 10;
+                if (isCollectionOwner && row.LatestRetainedPercent >= 3.0) b.CollectionOwnerPoints = 6;
 
                 // 5. Actionable WAR / APP Class Ownership Bonus (0..10 pts)
                 if (isApp && (row.NetGrowthBytes > 0 || row.LatestRetainedPercent >= 2.0))
-                    score += 10.0;
+                    b.AppPoints = 10;
             }
             else
             {
@@ -1274,22 +1324,23 @@ namespace JavaHeapDumpTool
                 double shallowPct = 100.0 * row.AfterBytes / finalHeapBytes;
                 double domPct = Math.Max(shallowPct, row.LatestRetainedPercent);
 
-                if (domPct >= 30.0) score += 55.0;
-                else if (domPct >= 15.0) score += 42.0;
-                else if (domPct >= 5.0) score += 30.0;
-                else if (domPct >= 1.0) score += 18.0;
-                else if (domPct >= 0.2) score += 8.0;
+                if (domPct >= 30.0) b.HeapSharePoints = 55;
+                else if (domPct >= 15.0) b.HeapSharePoints = 42;
+                else if (domPct >= 5.0) b.HeapSharePoints = 30;
+                else if (domPct >= 1.0) b.HeapSharePoints = 18;
+                else if (domPct >= 0.2) b.HeapSharePoints = 8;
 
-                if (isStaticHolder) score += 15.0;
-                if (isThreadLocal) score += 18.0;
-                if (isCollectionOwner) score += 12.0;
-                if (isApp && domPct >= 0.5) score += 15.0;
+                if (isStaticHolder) b.StaticHolderPoints = 15;
+                if (isThreadLocal) b.ThreadLocalPoints = 18;
+                if (isCollectionOwner) b.CollectionOwnerPoints = 12;
+                if (isApp && domPct >= 0.5) b.AppPoints = 15;
             }
 
-            int finalScore = (int)Math.Round(score);
-            if (finalScore < 0) finalScore = 0;
-            if (finalScore > 100) finalScore = 100;
-            return finalScore;
+            b.Total = b.GrowthPoints + b.RetentionPatternPoints + b.MonotonicityPoints + b.NoGrowthAppRetainedPoints +
+                b.RetainedSharePoints + b.ContainerGrowthPoints + b.HeapSharePoints +
+                b.StaticHolderPoints + b.ThreadLocalPoints + b.CollectionOwnerPoints + b.AppPoints;
+            b.Score = Math.Max(0, Math.Min(100, b.Total));
+            return b;
         }
 
         private static string ScoreToRisk(int score, ScoringOptions opts)
@@ -1460,7 +1511,9 @@ namespace JavaHeapDumpTool
                         (report.HasDuringPhase && s.HasUnreclaimedRatio) ? string.Format("{0:0.0}%", s.UnreclaimedRatio * 100.0) : "N/A",
                         s.HasLatestRetained ? string.Format("{0:0.00} MB", s.LatestRetainedBytes / (1024.0 * 1024.0)) : "N/A"),
                     RootCausePath = string.IsNullOrEmpty(s.ShortestPathToGcRoot) ? "(GC Root 経路なし: 試験後の HPROF がないか、Streaming モードで解析しています)" : s.ShortestPathToGcRoot,
-                    RecommendedAction = s.Diagnosis
+                    // The diagnosis (ratio / growth) is evidence, not a remedy; it stays in the
+                    // evidence column here and in the diagnosis column of sheet 02.
+                    RecommendedAction = ReportText.SuspectActionUnidentified
                 });
             }
 

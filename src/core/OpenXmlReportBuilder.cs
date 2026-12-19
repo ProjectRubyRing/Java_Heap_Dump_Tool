@@ -11,12 +11,74 @@ namespace JavaHeapDumpTool
     public static class ReportText
     {
         public const string SnapshotSectionTitle = "2. スナップショット別 ヒープ集計 (HPROF とヒストグラムは算出方法が異なるため、同じ種別どうしで比較してください)";
-        // Row under sheet 08: F (file size) is summed, I / J (total heap, WAR/APP) show the maximum.
+        // Row under sheet 08: F (file size) is summed, J / K (total heap, WAR/APP) show the maximum.
         public const string AuditSummaryLabel = "ファイルサイズは合計、ヒープ量は最大値";
         public const string TopSuspectChartComparable = "リーク容疑クラス TOP10: 純増(MB)";
         public const string TopSuspectChartComparableRetained = "リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)";
         public const string TopSuspectChartAfter = "リーク容疑クラス TOP10: After(MB)";
         public const string TopSuspectChartAfterRetained = "リーク容疑クラス TOP10: After(MB) vs Retained(MB)";
+
+        // A class row's peak is the largest of that class's own During points, which need not be
+        // the During point with the largest total heap (the denominator of the overall ratio).
+        public const string ClassDuringMaxHeader = "クラス別 During 最大 (MB)";
+        public const string TopSuspectSectionTitle = "3. リーク容疑クラス TOP10 (グラフ元データ。クラス行の残存率は、そのクラスの During 最大を分母にします)";
+        public const string DiagnosisAndRootPathHeader = "診断と GC Root 最短経路";
+        // Suspect-class findings have no specific remedy; their numbers are in the evidence column.
+        public const string SuspectActionUnidentified = "対策は特定できていません。シート 02 の保持元と GC Root 経路を確認してください。";
+        // Sheet 06 B. Capacity, empty-slot ratio and retained size are N/A when not measured.
+        public static readonly string[] CollectionHeaders = { "順位", "Object ID", "コレクション型", "要素数(size)", "配列容量", "空きスロット率", "Retained (MB)", "占有(%)", "保持元クラス・フィールド", "格納要素サンプル型", "GC Root 経路" };
+
+        public static string TimeSeriesSubtitle(CombinedAnalysisReport r)
+        {
+            const string common = "全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。";
+            return r.HasDuringPhase
+                ? common + "Before→During / During→After 差分は、クラスごとの During 最大との差分です。"
+                : common + "During (試験中) スナップショットがないため、During 関連の差分・残存率・単調増加率は N/A です。";
+        }
+
+        // The TOP10 bar chart shows Retained only when every row has it: Excel draws the "N/A"
+        // text of a missing value as a zero-length bar.
+        public static bool TopSuspectChartHasRetained(CombinedAnalysisReport r)
+        {
+            int n = Math.Min(10, r.LeakSuspects.Count);
+            if (n == 0) return false;
+            for (int i = 0; i < n; i++)
+                if (!r.LeakSuspects[i].HasLatestRetained) return false;
+            return true;
+        }
+
+        // Sheets 01 and 08: the time column holds the time that ordered the snapshots, whose
+        // source (header, manifest, file name, file modification time) is shown beside it.
+        public const string TimestampHeader = "時刻(UTC)";
+        public const string TimestampSourceHeader = "時刻の出典";
+
+        public static string SnapshotTimestamp(SnapshotData s)
+        {
+            if (string.Equals(s.TimestampSource, "Unknown", StringComparison.Ordinal) ||
+                s.TimestampUtc <= new DateTime(1970, 1, 1, 0, 0, 0, DateTimeKind.Utc))
+                return "不明";
+            return s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture);
+        }
+
+        public static string SnapshotTimestampSource(SnapshotData s)
+        {
+            string label;
+            switch (s.TimestampSource ?? "")
+            {
+                case "HprofHeader": label = "HPROFヘッダー"; break;
+                case "Manifest": label = "マニフェスト"; break;
+                case "FileName": label = "ファイル名"; break;
+                case "LastWriteTime": label = "ファイル更新日時 (採取時刻としては未確認)"; break;
+                case "Unknown": label = "不明 (採取時刻としては未確認)"; break;
+                default: return "-";
+            }
+            // A pair ordered by its file names keeps the confirmed time; show both.
+            if (s.HasAcquisitionTimestamp && s.AcquisitionTimestampUtc != s.TimestampUtc)
+                label += string.Format(CultureInfo.InvariantCulture, " / {0}: {1:yyyy-MM-dd HH:mm:ss}",
+                    string.Equals(s.SourceType, "HPROF", StringComparison.OrdinalIgnoreCase) ? "HPROFヘッダー" : "マニフェスト",
+                    s.AcquisitionTimestampUtc);
+            return label;
+        }
 
         // KPI value for the overall Unreclaimed Ratio, with the reason when it cannot be measured.
         public static string UnreclaimedKpi(CombinedAnalysisReport r)
@@ -126,7 +188,8 @@ namespace JavaHeapDumpTool
                 { "ThreadLocal リーク (Undertow)", "JBoss Undertow のプールスレッド (default task-*) は使い回されるため、ThreadLocal.remove() の漏れがそのまま恒久的なリークになる。", "ワーカースレッド上の WAR クラスの残存や Stale エントリを検出したら、すぐに修正対象とする。", "Servlet Filter / JAX-RS ContainerResponseFilter / CDI Interceptor の finally で必ず remove() を呼ぶ。" },
                 { "Static / コレクションのリーク", "WAR クラスの static Map / List / キャッシュや @ApplicationScoped Bean に、上限や TTL なしで要素がたまり続けるパターン。", "06_Static保持_コレクション分析 で要素数・空きスロット率・保持元フィールドを確認する。", "Caffeine / Infinispan などのサイズ上限・有効期限付きキャッシュに置き換える。" },
                 { "ECS コンテナの OOMKill 対策", "ヒープ以外 (DirectByteBuffer / Metaspace / ネイティブ / スレッドスタック) の増加でコンテナのメモリ上限を超え、SIGKILL (Exit 137) される。", "07_JBoss_WAR特化診断 の DirectByteBuffer 容量は参考値。BufferPoolMXBean の MemoryUsed とコンテナの実メモリ使用量を照合する。", "-Xmx を含むメモリ配分を確認し、実測に基づいて必要な場合だけ調整する。" },
-                { "GC Root 最短経路", "GC Root (スレッド・JNI 参照・システムクラスなど) から対象オブジェクトまでの最短の参照経路。「.フィールド名」「[配列の添字]」「<loaded class>」(ClassLoader が定義したクラス) などで表記。", "経路上で最後に現れる WAR/APP クラスのフィールド (なければ対象に最も近い配列以外の保持元) を「推定保持元 (Holder)」として表示する。", "設定 report.maxGcRootPathDepth (既定 25) を超える長い経路は、途中を「...(N 段省略)...」として GC Root 側と対象側を表示する。" }
+                { "GC Root 最短経路", "GC Root (スレッド・JNI 参照・システムクラスなど) から対象オブジェクトまでの最短の参照経路。「.フィールド名」「[配列の添字]」「<loaded class>」(ClassLoader が定義したクラス) などで表記。", "経路上で最後に現れる WAR/APP クラスのフィールド (なければ対象に最も近い配列以外の保持元) を「推定保持元 (Holder)」として表示する。", "設定 report.maxGcRootPathDepth (既定 25) を超える長い経路は、途中を「...(N 段省略)...」として GC Root 側と対象側を表示する。" },
+                { "試験後残存率の分母 (全体とクラス別)", "全体の残存率は、総ヒープが最大だった During 1 時点を分母にします。", "クラス行の残存率は、そのクラスの During 最大 (シート 01・02 の「クラス別 During 最大 (MB)」) を分母にします。", "クラスごとの最大は別々の During 時点から取るため、総ヒープが最大だった時点の値とは一致しないことがあります。" }
             };
         }
     }
@@ -376,9 +439,9 @@ namespace JavaHeapDumpTool
 
             // Section 2: Chart Source Data Table - Heap Trend Across Snapshots
             row++;
-            WriteSectionBar(ws, row, ReportText.SnapshotSectionTitle, 10);
+            WriteSectionBar(ws, row, ReportText.SnapshotSectionTitle, 11);
             row++;
-            string[] tHeaders = new string[] { "スナップショット", "フェーズ", "種別", "総ヒープ(MB)", "WAR/APP(MB)", "JBoss EAP(MB)", "3rdParty(MB)", "JDK(MB)", "インスタンス数", "取得日時(UTC)" };
+            string[] tHeaders = new string[] { "スナップショット", "フェーズ", "種別", "総ヒープ(MB)", "WAR/APP(MB)", "JBoss EAP(MB)", "3rdParty(MB)", "JDK(MB)", "インスタンス数", ReportText.TimestampHeader, ReportText.TimestampSourceHeader };
             for (int c = 0; c < tHeaders.Length; c++) ws.SetCell(row, c + 1, tHeaders[c], XlsxCellStyle.TableHeader);
             ws.SetRowHeight(row, 22);
             row++;
@@ -397,16 +460,17 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 7, ToMb(s.ThirdPartyBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 ws.SetCell(row, 8, ToMb(s.JdkBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
                 ws.SetCell(row, 9, s.TotalInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
-                ws.SetCell(row, 10, s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 10, ReportText.SnapshotTimestamp(s), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 11, ReportText.SnapshotTimestampSource(s), z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
                 row++;
             }
             int trendDataEnd = row - 1;
 
             // Section 3: Top 10 Suspects Summary (Chart 2 source)
             row++;
-            WriteSectionBar(ws, row, "3. リーク容疑クラス TOP10 (グラフ元データ)", 10);
+            WriteSectionBar(ws, row, ReportText.TopSuspectSectionTitle, 10);
             row++;
-            string[] sHeaders = new string[] { "クラス名(短縮)", "レイヤー", "スコア", "リスク", "純増(MB)", "Retained(MB)", "Before(MB)", "During Peak(MB)", "After(MB)", "残存率" };
+            string[] sHeaders = new string[] { "クラス名(短縮)", "レイヤー", "スコア", "リスク", "純増(MB)", "Retained(MB)", "Before(MB)", ReportText.ClassDuringMaxHeader, "After(MB)", "残存率" };
             for (int c = 0; c < sHeaders.Length; c++) ws.SetCell(row, c + 1, sHeaders[c], XlsxCellStyle.TableHeader);
             ws.SetRowHeight(row, 22);
             row++;
@@ -466,8 +530,7 @@ namespace JavaHeapDumpTool
                 if (topEnd >= topStart)
                 {
                     bool hasTrendChart = r.CanChartShallowTrend && trendDataEnd >= trendDataStart;
-                    bool hasRetainedSeries = false;
-                    for (int i = 0; i < topCount; i++) hasRetainedSeries |= r.LeakSuspects[i].HasLatestRetained;
+                    bool hasRetainedSeries = ReportText.TopSuspectChartHasRetained(r);
                     XlsxChartSpec c2 = new XlsxChartSpec();
                     c2.ChartType = "bar";
                     c2.FromCol = hasTrendChart ? 5 : 0; c2.FromRow = chartRowStart;
@@ -497,7 +560,7 @@ namespace JavaHeapDumpTool
                 }
             }
 
-            double[] widths = new double[] { 22, 13, 18, 30, 16, 16, 18, 18, 18, 18 };
+            double[] widths = new double[] { 22, 13, 18, 30, 16, 16, 18, 18, 18, 18, 34 };
             for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
         }
 
@@ -515,9 +578,9 @@ namespace JavaHeapDumpTool
             string[] headers = new string[]
             {
                 "順位", "リスク", "スコア", "レイヤー", "クラス名", "ClassLoader / Module",
-                "Before (MB)", "During Peak (MB)", "After (MB)", "純増 (MB)", "純増インスタンス",
+                "Before (MB)", ReportText.ClassDuringMaxHeader, "After (MB)", "純増 (MB)", "純増インスタンス",
                 "増加率(%)", "試験後残存率", "単調増加率", "Retained (MB)", "Retained占有(%)",
-                "推定保持元 (Holder)", "GC Root 最短経路 / 診断コメント"
+                "推定保持元 (Holder)", ReportText.DiagnosisAndRootPathHeader
             };
             ws.SetRowHeight(4, 28);
             for (int c = 0; c < headers.Length; c++) ws.SetCell(4, c + 1, headers[c], XlsxCellStyle.TableHeader);
@@ -589,9 +652,7 @@ namespace JavaHeapDumpTool
 
             WriteBanner(ws,
                 "クラス別 ヒストグラム時系列推移比較 (Before → During → After)",
-                r.HasDuringPhase
-                    ? "全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。"
-                    : "全スナップショット (GC.class_histogram / HPROF) のインスタンス数とサイズ(MB)を横並び比較します。During (試験中) スナップショットがないため、During 関連の差分・残存率・単調増加率は N/A です。",
+                ReportText.TimeSeriesSubtitle(r),
                 totalCols);
 
             ws.SetRowHeight(4, 30);
@@ -895,7 +956,7 @@ namespace JavaHeapDumpTool
             row++;
             WriteSectionBar(ws, row, "B. 肥大化コレクション一覧 (HashMap / ConcurrentHashMap / ArrayList 等)", 11);
             row++;
-            string[] cHeaders = new string[] { "順位", "Object ID", "コレクション型", "要素数(size)", "配列容量", "空きスロット率", "Retained (MB)", "占有(%)", "保持元クラス・フィールド", "格納要素サンプル型", "GC Root 経路" };
+            string[] cHeaders = ReportText.CollectionHeaders;
             for (int c = 0; c < cHeaders.Length; c++) ws.SetCell(row, c + 1, cHeaders[c], XlsxCellStyle.TableHeader);
             ws.SetRowHeight(row, 24);
             row++;
@@ -910,10 +971,22 @@ namespace JavaHeapDumpTool
                     ws.SetCell(row, 2, cd.ObjectIdHex, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
                     ws.SetCell(row, 3, cd.CollectionClassName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
                     ws.SetCell(row, 4, cd.ElementCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
-                    ws.SetCell(row, 5, cd.BackingCapacity, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
-                    ws.SetCell(row, 6, cd.EmptySlotRatio / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
-                    ws.SetCell(row, 7, ToMb(cd.RetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                    ws.SetCell(row, 8, cd.RetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    // Unmeasured values are N/A: a LinkedList has no slot array, a length may not
+                    // have been recorded, and Streaming mode has no retained sizes.
+                    if (cd.HasBackingCapacity) ws.SetCell(row, 5, cd.BackingCapacity, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                    else SetNaCell(ws, row, 5, z);
+                    if (cd.HasEmptySlotRatio) ws.SetCell(row, 6, cd.EmptySlotRatio / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    else SetNaCell(ws, row, 6, z);
+                    if (cd.HasRetainedBytes)
+                    {
+                        ws.SetCell(row, 7, ToMb(cd.RetainedBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                        ws.SetCell(row, 8, cd.RetainedPercent / 100.0, z ? XlsxCellStyle.ZebraPercent : XlsxCellStyle.DataPercent);
+                    }
+                    else
+                    {
+                        SetNaCell(ws, row, 7, z);
+                        SetNaCell(ws, row, 8, z);
+                    }
                     ws.SetCell(row, 9, cd.OwnerClassName, ClassClassifier.IsActionableAppLayer(cd.OwnerLayer) ? XlsxCellStyle.WarHighlight : (z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText));
                     ws.SetCell(row, 10, cd.SampleContentTypes, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
                     ws.SetCell(row, 11, cd.OwnerGcRootPath, z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
@@ -1024,12 +1097,12 @@ namespace JavaHeapDumpTool
             WriteBanner(ws,
                 "入力スナップショット監査ログ (性能試験エビデンス一覧)",
                 "本レポートのインプットとなったHPROF / GC.class_histogramファイルのメタデータと解析所要時間一覧です。",
-                13);
+                14);
 
             string[] headers = new string[]
             {
                 "順", "スナップショットID", "フェーズ", "入力種別", "ファイル名", "ファイルサイズ(MB)",
-                "取得日時(UTC)", "総オブジェクト数", "総ヒープ(MB)", "WAR/APP(MB)", "クラス数", "解析モード / 所要(秒)", "警告・備考"
+                ReportText.TimestampHeader, ReportText.TimestampSourceHeader, "総オブジェクト数", "総ヒープ(MB)", "WAR/APP(MB)", "クラス数", "解析モード / 所要(秒)", "警告・備考"
             };
             ws.SetRowHeight(4, 26);
             for (int c = 0; c < headers.Length; c++) ws.SetCell(4, c + 1, headers[c], XlsxCellStyle.TableHeader);
@@ -1045,13 +1118,14 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 4, s.SourceType, z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
                 ws.SetCell(row, 5, s.FileName, z ? XlsxCellStyle.ZebraText : XlsxCellStyle.DataText);
                 ws.SetCell(row, 6, ToMb(s.FileSizeBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 7, s.TimestampUtc.ToString("yyyy-MM-dd HH:mm:ss", CultureInfo.InvariantCulture), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
-                ws.SetCell(row, 8, s.TotalInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
-                ws.SetCell(row, 9, ToMb(s.TotalBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 10, ToMb(s.WarAppBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
-                ws.SetCell(row, 11, s.ClassCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
-                ws.SetCell(row, 12, string.Format(CultureInfo.InvariantCulture, "{0} ({1:0.00}s)", s.AnalysisMode, s.ParseSeconds), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
-                ws.SetCell(row, 13, s.Warnings.Count > 0 ? string.Join(" / ", s.Warnings.ToArray()) : "-", z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                ws.SetCell(row, 7, ReportText.SnapshotTimestamp(s), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 8, ReportText.SnapshotTimestampSource(s), z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
+                ws.SetCell(row, 9, s.TotalInstances, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 10, ToMb(s.TotalBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 11, ToMb(s.WarAppBytes), z ? XlsxCellStyle.ZebraDecimal : XlsxCellStyle.DataDecimal);
+                ws.SetCell(row, 12, s.ClassCount, z ? XlsxCellStyle.ZebraInt : XlsxCellStyle.DataInt);
+                ws.SetCell(row, 13, string.Format(CultureInfo.InvariantCulture, "{0} ({1:0.00}s)", s.AnalysisMode, s.ParseSeconds), z ? XlsxCellStyle.ZebraCenter : XlsxCellStyle.DataCenter);
+                ws.SetCell(row, 14, s.Warnings.Count > 0 ? string.Join(" / ", s.Warnings.ToArray()) : "-", z ? XlsxCellStyle.ZebraTextWrap : XlsxCellStyle.DataTextWrap);
                 row++;
             }
 
@@ -1061,12 +1135,12 @@ namespace JavaHeapDumpTool
                 ws.SetCell(row, 1, "集計", XlsxCellStyle.BoldLabel);
                 ws.SetCell(row, 2, ReportText.AuditSummaryLabel, XlsxCellStyle.BoldLabel);
                 ws.SetFormula(row, 6, string.Format("SUM(F5:F{0})", row - 1), XlsxCellStyle.DataDecimal);
-                ws.SetFormula(row, 9, string.Format("MAX(I5:I{0})", row - 1), XlsxCellStyle.DataDecimal);
                 ws.SetFormula(row, 10, string.Format("MAX(J5:J{0})", row - 1), XlsxCellStyle.DataDecimal);
+                ws.SetFormula(row, 11, string.Format("MAX(K5:K{0})", row - 1), XlsxCellStyle.DataDecimal);
             }
 
             ws.FreezeRow = 4;
-            double[] widths = new double[] { 6, 22, 12, 13, 30, 15, 20, 16, 13, 13, 11, 24, 38 };
+            double[] widths = new double[] { 6, 22, 12, 13, 30, 15, 20, 30, 16, 13, 13, 11, 24, 38 };
             for (int c = 0; c < widths.Length; c++) ws.SetColumnWidth(c + 1, widths[c]);
         }
 
