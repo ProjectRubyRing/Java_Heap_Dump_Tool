@@ -213,6 +213,21 @@ namespace JavaHeapDumpTool
         internal static string CleanXmlString(string s, int maxLen)
         {
             if (string.IsNullOrEmpty(s)) return "";
+            if (maxLen <= 0 || s.Length <= maxLen)
+            {
+                // Fast path: nearly every value is already valid XML text and needs no copy.
+                bool clean = true;
+                for (int i = 0; i < s.Length; i++)
+                {
+                    char ch = s[i];
+                    if (ch < 0x20 ? (ch != 0x9 && ch != 0xA && ch != 0xD) : (ch >= 0xD800 && ch <= 0xDFFF) || ch > 0xFFFD)
+                    {
+                        clean = false;
+                        break;
+                    }
+                }
+                if (clean) return s;
+            }
             StringBuilder sb = new StringBuilder(s.Length);
             for (int i = 0; i < s.Length; i++)
             {
@@ -571,9 +586,11 @@ namespace JavaHeapDumpTool
                 }
                 else
                 {
+                    // CleanXmlString removes invalid XML characters and applies Excel's cell length
+                    // limit; escape the cleaned text without cleaning it a second time.
                     string txt = CleanXmlString(Convert.ToString(cell.Value, CultureInfo.InvariantCulture));
                     sb.AppendFormat("<c r=\"{0}\" s=\"{1}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">{2}</t></is></c>",
-                        cellRef, styleId, EscapeXmlText(txt));
+                        cellRef, styleId, EscapeCleanXmlText(txt));
                 }
             }
             if (currentRow != -1) sb.Append("</row>");
@@ -717,8 +734,18 @@ namespace JavaHeapDumpTool
         private static string EscapeXmlText(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
-            return CleanXmlString(s, 0).Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+            return EscapeCleanXmlText(CleanXmlString(s, 0));
         }
+
+        private static string EscapeCleanXmlText(string s)
+        {
+            if (string.IsNullOrEmpty(s)) return "";
+            // Most cell values contain none of these characters; skip the three Replace copies then.
+            if (s.IndexOfAny(XmlSpecialChars) < 0) return s;
+            return s.Replace("&", "&amp;").Replace("<", "&lt;").Replace(">", "&gt;");
+        }
+
+        private static readonly char[] XmlSpecialChars = { '&', '<', '>' };
 
         private static string EscapeXmlAttr(string s)
         {

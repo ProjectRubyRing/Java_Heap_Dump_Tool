@@ -172,6 +172,8 @@ $effectiveInputDir           = $InputDir
 $effectiveBeforeFiles        = @($BeforeFiles)
 $effectiveDuringFiles        = @($DuringFiles)
 $effectiveAfterFiles         = @($AfterFiles)
+# ZIP entries whose phase could not be determined (phase inferred during discovery)
+$effectiveUnlabeledFiles     = @()
 $effectiveManifestPath       = $ManifestPath
 $effectiveZipPath            = $ZipPath
 $effectiveNoDialog           = [bool]$NoDialog.IsPresent
@@ -359,6 +361,10 @@ try {
         if ((Get-SafeCount $zipExtract.AfterFiles) -gt 0) {
             $effectiveAfterFiles = @($effectiveAfterFiles + @($zipExtract.AfterFiles))
         }
+        $unlabeledProp = $zipExtract.PSObject.Properties['UnlabeledFiles']
+        if ($null -ne $unlabeledProp -and $null -ne $unlabeledProp.Value -and (Get-SafeCount $unlabeledProp.Value) -gt 0) {
+            $effectiveUnlabeledFiles = @($unlabeledProp.Value)
+        }
     }
 
     $didStartWork = $true
@@ -370,6 +376,7 @@ try {
         -BeforeFiles $effectiveBeforeFiles `
         -DuringFiles $effectiveDuringFiles `
         -AfterFiles $effectiveAfterFiles `
+        -UnlabeledFiles $effectiveUnlabeledFiles `
         -ManifestPath $effectiveManifestPath
     if ($null -ne $dupFile) {
         throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $dupFile)
@@ -382,6 +389,7 @@ try {
         -BeforeFiles $effectiveBeforeFiles `
         -DuringFiles $effectiveDuringFiles `
         -AfterFiles $effectiveAfterFiles `
+        -UnlabeledFiles $effectiveUnlabeledFiles `
         -ManifestPath $effectiveManifestPath `
         -Recurse:$effectiveRecurse `
         -PhaseConfig $phaseCfg)
@@ -399,6 +407,7 @@ try {
         -BeforeFiles $effectiveBeforeFiles `
         -DuringFiles $effectiveDuringFiles `
         -AfterFiles $effectiveAfterFiles `
+        -UnlabeledFiles $effectiveUnlabeledFiles `
         -ManifestPath $effectiveManifestPath `
         -Recurse:$effectiveRecurse)
 # マニフェスト・明示指定どうしの重複は冒頭の Find-DuplicateSnapshotPath で止めている。
@@ -411,7 +420,7 @@ if ($requestedCount -ge 2 -and $inputCount -lt 2) {
 # Never substitute an inferred endpoint when an explicitly requested file was skipped.
 $resolvedFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
 foreach ($it in $inputs) { [void]$resolvedFiles.Add($it.FilePath) }
-$explicitFiles = @(Get-SnapshotRequestedPaths -BeforeFiles $effectiveBeforeFiles -DuringFiles $effectiveDuringFiles -AfterFiles $effectiveAfterFiles -ManifestPath $effectiveManifestPath)
+$explicitFiles = @(Get-SnapshotRequestedPaths -BeforeFiles $effectiveBeforeFiles -DuringFiles $effectiveDuringFiles -AfterFiles $effectiveAfterFiles -UnlabeledFiles $effectiveUnlabeledFiles -ManifestPath $effectiveManifestPath)
 foreach ($path in $explicitFiles) {
     if (-not $resolvedFiles.Contains($path)) {
         throw "明示指定した入力ファイルを解析できません: $path。比較対象を置き換えずに中止します。"
@@ -613,7 +622,15 @@ if ($null -ne $cfgAnalysis) {
 }
 
 $sOpts.IndependentCapturePair = $isCrossFolderPair
-$report = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshotList, $sOpts)
+try {
+    $report = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshotList, $sOpts)
+}
+catch {
+    # Show the engine's own message (why the comparison stopped) instead of PowerShell's
+    # generic "例外が発生しました" wrapper; keep the original exception as InnerException.
+    $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+    throw (New-Object System.Exception($cause.Message, $cause))
+}
 if ($pairNote) { $report.AnalysisNotes.Insert(0, $pairNote) }
 
 # 比較の基準 (Before) と比較対象 (After) にクラス行が 1 件もない場合は、比較結果が無意味 (全クラス解放/全クラス新規) になるため中止する
@@ -700,7 +717,7 @@ else {
     }
     catch {
         $posInfo = if ($null -ne $_.InvocationInfo -and -not [string]::IsNullOrEmpty($_.InvocationInfo.PositionMessage)) { ' | ' + ($_.InvocationInfo.PositionMessage.Trim() -replace '\r?\n', ' ') } else { '' }
-        Write-Warning ("Excel COM が利用できないため OpenXML エンジンへフォールバックします: {0}{1}" -f $_.Exception.Message, $posInfo)
+        Write-Warning ("Excel COM で出力できなかったため OpenXML エンジンへフォールバックします: {0}{1}" -f $_.Exception.Message, $posInfo)
         $finalExcelPath = Export-HeapAnalysisExcelOpenXml -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
     }
 }
@@ -732,12 +749,12 @@ if ($effectiveExportJsonSummary) {
         analysisNotes      = @($report.AnalysisNotes)
         java8Jhat          = $(if ($null -ne $report.JhatResult) {
             [PSCustomObject]@{
-                status         = $jhat.Status
-                hasData        = $jhat.HasData
-                version        = $jhat.Version
-                before         = $jhat.Before
-                after          = $jhat.After
-                warningMessage = $jhat.WarningMessage
+                status         = $report.JhatResult.Status
+                hasData        = $report.JhatResult.HasData
+                version        = $report.JhatResult.Version
+                before         = $report.JhatResult.Before
+                after          = $report.JhatResult.After
+                warningMessage = $report.JhatResult.WarningMessage
             }
         } else { $null })
         eclipseMat         = $(if ($null -ne $report.EclipseMatResult) {
@@ -825,7 +842,7 @@ catch {
     if ($waitOnExit) {
         Write-Host ''
         Write-Host ('[ERROR] ' + $_.Exception.Message) -ForegroundColor Red
-        if ($null -ne $_.Exception.InnerException) {
+        if ($null -ne $_.Exception.InnerException -and $_.Exception.InnerException.Message -ne $_.Exception.Message) {
             Write-Host ('  詳細: ' + $_.Exception.InnerException.Message) -ForegroundColor DarkRed
         }
         if ($null -ne $_.InvocationInfo -and -not [string]::IsNullOrEmpty($_.InvocationInfo.PositionMessage)) {

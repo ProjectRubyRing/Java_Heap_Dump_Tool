@@ -8,6 +8,33 @@ Set-StrictMode -Version Latest
     Add-Type でコンパイル・キャッシュ・ロードするモジュール。
 #>
 
+function Remove-StaleEngineCache {
+    # A new DLL is written whenever the engine sources change. Delete the older builds for the
+    # same runtime (and DLL names from versions without a runtime tag) so .cache does not grow
+    # without limit. Files still loaded by another PowerShell process are locked and skipped.
+    param(
+        [Parameter(Mandatory = $true)][string]$CacheDir,
+        [Parameter(Mandatory = $true)][string]$RuntimeTag,
+        [Parameter(Mandatory = $true)][string]$KeepPath
+    )
+    try {
+        $keepName = [System.IO.Path]::GetFileName($KeepPath)
+        $sameRuntime = '^JavaHeapDumpTool\.Core\.' + [regex]::Escape($RuntimeTag) + '\.[0-9A-F]{12}\.dll$'
+        $legacyName = '^JavaHeapDumpTool\.Core\.[0-9A-F]{12}\.dll$'
+        foreach ($file in @(Get-ChildItem -LiteralPath $CacheDir -Filter 'JavaHeapDumpTool.Core.*.dll' -File -ErrorAction Stop)) {
+            if ($file.Name -eq $keepName) { continue }
+            $stale = ($file.Name -match $sameRuntime) -or ($file.Name -match $legacyName) -or
+                ($file.Name -like '*.tmp.dll' -and $file.LastWriteTimeUtc -lt [DateTime]::UtcNow.AddDays(-1))
+            if ($stale) {
+                try { Remove-Item -LiteralPath $file.FullName -Force -ErrorAction Stop } catch { Write-Verbose "古いキャッシュ DLL を削除できません (使用中の可能性): $($file.FullName)" }
+            }
+        }
+    }
+    catch {
+        Write-Verbose "キャッシュフォルダの整理をスキップしました: $($_.Exception.Message)"
+    }
+}
+
 function Initialize-HeapDumpEngine {
     [CmdletBinding()]
     param(
@@ -102,10 +129,13 @@ function Initialize-HeapDumpEngine {
     if ($isCoreRuntime) {
         # PowerShell 7+ (.NET): -ReferencedAssemblies replaces the default framework reference set.
         # Keep the defaults so generic collections and other framework types remain available.
+        # Add-Type on PowerShell 7 compiles a debuggable assembly with JIT optimization disabled
+        # unless /optimize+ is passed explicitly (measured: about 2.5x slower HPROF analysis).
+        $coreCompilerOptions = @('/langversion:5', '/optimize+')
         if (-not [string]::IsNullOrEmpty($dllPath)) {
             $tmpDll = "{0}.{1}.tmp.dll" -f $dllPath, ([Guid]::NewGuid().ToString('N').Substring(0, 8))
             try {
-                Add-Type -LiteralPath $sourceFiles -CompilerOptions '/langversion:5' -OutputAssembly $tmpDll -OutputType Library -ErrorAction Stop
+                Add-Type -LiteralPath $sourceFiles -CompilerOptions $coreCompilerOptions -OutputAssembly $tmpDll -OutputType Library -ErrorAction Stop
                 if (Test-Path -LiteralPath $dllPath) {
                     if ($ForceRecompile) {
                         Move-Item -LiteralPath $tmpDll -Destination $dllPath -Force
@@ -124,6 +154,7 @@ function Initialize-HeapDumpEngine {
                 }
                 if (Test-Path -LiteralPath $dllPath) {
                     [void][System.Reflection.Assembly]::LoadFrom($dllPath)
+                    Remove-StaleEngineCache -CacheDir $CacheDir -RuntimeTag $runtimeTag -KeepPath $dllPath
                     return
                 }
             }
@@ -133,7 +164,7 @@ function Initialize-HeapDumpEngine {
             }
         }
 
-        Add-Type -LiteralPath $sourceFiles -CompilerOptions '/langversion:5' -ErrorAction Stop
+        Add-Type -LiteralPath $sourceFiles -CompilerOptions $coreCompilerOptions -ErrorAction Stop
         return
     }
 
@@ -186,6 +217,7 @@ function Initialize-HeapDumpEngine {
             }
             if (Test-Path -LiteralPath $dllPath) {
                 [void][System.Reflection.Assembly]::LoadFrom($dllPath)
+                Remove-StaleEngineCache -CacheDir $CacheDir -RuntimeTag $runtimeTag -KeepPath $dllPath
                 return
             }
         }

@@ -110,10 +110,19 @@ foreach ($spec in @(@('01_before','Before'),@('02_during','During'),@('03_after'
 }
 $manifest = Join-Path $sampleDir 'paired-snapshots.json'
 @{ snapshots = $entries } | ConvertTo-Json -Depth 4 | Set-Content -LiteralPath $manifest -Encoding UTF8
+$exportWarnings = @()
 & (Join-Path $repoRoot 'Analyze-HeapDumps.ps1') -ManifestPath $manifest -NoDialog `
-    -AppPackagePrefixes 'com.example.orderapp.' -ExcelEngine $ExcelEngine -OutputPath $excelOut -ExportJsonSummary
+    -AppPackagePrefixes 'com.example.orderapp.' -ExcelEngine $ExcelEngine -OutputPath $excelOut -ExportJsonSummary `
+    -WarningVariable +exportWarnings
 
 Assert-True (Test-Path -LiteralPath $excelOut) 'Excel レポート (.xlsx) が生成された'
+# Auto hides a failing COM export behind the OpenXML fallback; when Excel is installed the COM
+# report itself must succeed (a Range returned from a helper used to break sheet 09).
+$excelInstalled = $null -ne [Type]::GetTypeFromProgID('Excel.Application')
+if ($ExcelEngine -eq 'Auto' -and $excelInstalled) {
+    $fallback = @($exportWarnings | Where-Object { [string]$_ -like '*OpenXML エンジンへフォールバック*' })
+    Assert-True ($fallback.Count -eq 0) ('Excel 導入環境では COM エンジンで出力できた (フォールバックなし){0}' -f $(if ($fallback.Count -gt 0) { ': ' + [string]$fallback[0] } else { '' }))
+}
 $jsonSummary = [System.IO.Path]::ChangeExtension($excelOut, '.summary.json')
 Assert-True (Test-Path -LiteralPath $jsonSummary) 'JSON サマリーが出力された'
 

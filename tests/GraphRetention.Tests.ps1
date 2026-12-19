@@ -160,7 +160,7 @@ try {
     Assert-Equal $results.Full.UnreachableShallowBytes $results.Pruned.UnreachableShallowBytes 'Pruned preserves known unreachable bytes'
     Assert-Equal 3 ($results.Full.ReachableObjects - $results.Pruned.ReachableObjects) 'Pruned reports shared leaf reachability as unknown'
     Assert-Equal (3 * 1040) ($results.Full.ReachableShallowBytes - $results.Pruned.ReachableShallowBytes) 'Pruned separately counts directly rooted/unique leaves'
-    Assert-Equal $true ([string]::Join(' ', $results.Pruned.Warnings) -like '*lower-bound estimates*') 'Pruned warns about omitted shared arrays'
+    Assert-Equal $true ([string]::Join(' ', $results.Pruned.Warnings) -like '*下限推計*') 'Pruned warns about omitted shared arrays'
     Write-Host 'Graph retention regressions: PASS (Full and Pruned)' -ForegroundColor Green
 }
 finally {

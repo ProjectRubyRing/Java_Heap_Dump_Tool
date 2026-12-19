@@ -1062,7 +1062,7 @@ function New-ZipTargetSelectionForm {
         $phaseParts.Add(('Before: {0}' -f $bCnt))
         if ($dCnt -gt 0) { $phaseParts.Add(('During: {0}' -f $dCnt)) }
         $phaseParts.Add(('After: {0}' -f $aCnt))
-        if ($uCnt -gt 0) { $phaseParts.Add(('Unknown: {0}' -f $uCnt)) }
+        if ($uCnt -gt 0) { $phaseParts.Add(('フェーズ不明 (日時順で推定): {0}' -f $uCnt)) }
         $msg = '選択中: {0} 件 ({1} | HPROF: {2}, Histogram: {3} | 展開サイズ: {4})' -f $cnt, ($phaseParts -join ' / '), $hCnt, $tCnt, $sizeText
         if ((Get-ZipSafeCount $folderSet) -gt 1) {
             try {
@@ -1102,7 +1102,7 @@ function New-ZipTargetSelectionForm {
 
                 foreach ($it in $g.Items) {
                     $lvi = New-Object System.Windows.Forms.ListViewItem($it.FileName)
-                    [void]$lvi.SubItems.Add($it.Phase)
+                    [void]$lvi.SubItems.Add($(if ($it.Phase -eq 'Unknown') { '不明' } else { $it.Phase }))
                     [void]$lvi.SubItems.Add($(if ($it.SourceType -eq 'HPROF') { 'HPROF' } else { 'Histogram' }))
                     $tsDisplay = if ($null -ne $it.TimestampUtc) { ([DateTime]$it.TimestampUtc).ToString('yyyy-MM-dd HH:mm:ss') } else { $it.TimestampRaw }
                     [void]$lvi.SubItems.Add($tsDisplay)
@@ -1381,6 +1381,14 @@ function Expand-ZipSelectedTargets {
     $beforeFiles = New-Object 'System.Collections.Generic.List[string]'
     $duringFiles = New-Object 'System.Collections.Generic.List[string]'
     $afterFiles = New-Object 'System.Collections.Generic.List[string]'
+    # Files whose phase could not be determined are not forced to After: discovery then infers
+    # Before / During / After from their order, the same as for unlabeled files in -InputDir.
+    $unlabeledFiles = New-Object 'System.Collections.Generic.List[string]'
+    # A nested ZIP is copied to a temporary file to be opened. Keep each one open until all
+    # selected entries are extracted instead of copying a multi-GB archive once per entry.
+    # ZIP entry names are case-sensitive (matched with -ceq), so the cache key must be too.
+    $nestedCache = New-Object 'System.Collections.Generic.Dictionary[string,object]' ([System.StringComparer]::Ordinal)
+    $nestedOpened = New-Object 'System.Collections.Generic.List[object]'
 
     try {
         $zip = Open-ZipArchiveForRead -ZipPath $ZipPath
@@ -1411,62 +1419,57 @@ function Expand-ZipSelectedTargets {
                 throw ("展開先パスが作業ディレクトリ外を指しているため中止しました: {0}" -f $t.EntryFullName)
             }
 
-            $openedNested = New-Object 'System.Collections.Generic.List[object]'
-            try {
-                $entry = $null
-                if ((Get-ZipSafeCount $nestedChain) -eq 0) {
-                    if (-not $entryMap.ContainsKey($t.EntryFullName)) {
-                        throw ("ZIP 内にエントリが見つかりません: {0}" -f $t.EntryFullName)
-                    }
-                    $entry = $entryMap[$t.EntryFullName]
+            $entry = $null
+            if ((Get-ZipSafeCount $nestedChain) -eq 0) {
+                if (-not $entryMap.ContainsKey($t.EntryFullName)) {
+                    throw ("ZIP 内にエントリが見つかりません: {0}" -f $t.EntryFullName)
                 }
-                else {
-                    $curZip = $zip
-                    foreach ($zName in $nestedChain) {
-                        $zEntry = $null
-                        foreach ($cand in $curZip.Entries) {
-                            if ($cand.FullName -ceq $zName) { $zEntry = $cand; break }
-                        }
-                        if ($null -eq $zEntry) {
-                            throw ("入れ子 ZIP エントリが見つかりません: {0}" -f $zName)
-                        }
-                        $opened = Open-NestedZipForRead -Entry $zEntry
-                        if ($null -eq $opened -or $null -eq $opened.Zip) {
-                            throw ("入れ子 ZIP を開けませんでした: {0}" -f $zName)
-                        }
-                        $openedNested.Add($opened)
-                        $curZip = $opened.Zip
+                $entry = $entryMap[$t.EntryFullName]
+            }
+            else {
+                $curZip = $zip
+                $chainKey = ''
+                foreach ($zName in $nestedChain) {
+                    $chainKey = $chainKey + '!' + $zName
+                    if ($nestedCache.ContainsKey($chainKey)) {
+                        $curZip = $nestedCache[$chainKey]
+                        continue
                     }
+                    $zEntry = $null
                     foreach ($cand in $curZip.Entries) {
-                        if ($cand.FullName -ceq $t.EntryFullName) { $entry = $cand; break }
+                        if ($cand.FullName -ceq $zName) { $zEntry = $cand; break }
                     }
-                    if ($null -eq $entry) {
-                        throw ("入れ子 ZIP 内にエントリが見つかりません: {0}" -f $t.EntryFullName)
+                    if ($null -eq $zEntry) {
+                        throw ("入れ子 ZIP エントリが見つかりません: {0}" -f $zName)
                     }
+                    $opened = Open-NestedZipForRead -Entry $zEntry
+                    if ($null -eq $opened -or $null -eq $opened.Zip) {
+                        throw ("入れ子 ZIP を開けませんでした: {0}" -f $zName)
+                    }
+                    $nestedOpened.Add($opened)
+                    $nestedCache[$chainKey] = $opened.Zip
+                    $curZip = $opened.Zip
                 }
+                foreach ($cand in $curZip.Entries) {
+                    if ($cand.FullName -ceq $t.EntryFullName) { $entry = $cand; break }
+                }
+                if ($null -eq $entry) {
+                    throw ("入れ子 ZIP 内にエントリが見つかりません: {0}" -f $t.EntryFullName)
+                }
+            }
 
-                $inStream = $entry.Open()
+            $inStream = $entry.Open()
+            try {
+                $outStream = New-Object System.IO.FileStream($outPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
                 try {
-                    $outStream = New-Object System.IO.FileStream($outPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
-                    try {
-                        $inStream.CopyTo($outStream, 1048576)
-                    }
-                    finally {
-                        $outStream.Dispose()
-                    }
+                    $inStream.CopyTo($outStream, 1048576)
                 }
                 finally {
-                    $inStream.Dispose()
+                    $outStream.Dispose()
                 }
             }
             finally {
-                for ($oi = (Get-ZipSafeCount $openedNested) - 1; $oi -ge 0; $oi--) {
-                    $o = $openedNested[$oi]
-                    if ($null -ne $o.Zip) { try { $o.Zip.Dispose() } catch {} }
-                    if (-not [string]::IsNullOrEmpty($o.TempPath) -and (Test-Path -LiteralPath $o.TempPath)) {
-                        Remove-Item -LiteralPath $o.TempPath -Force -ErrorAction SilentlyContinue
-                    }
-                }
+                $inStream.Dispose()
             }
 
             if ($null -ne $t.TimestampUtc) {
@@ -1483,14 +1486,11 @@ function Expand-ZipSelectedTargets {
                 NormalizedEntryPath = $t.NormalizedEntryPath
             })
 
-            if ($t.Phase -eq 'Before') {
-                $beforeFiles.Add($outPath)
-            }
-            elseif ($t.Phase -eq 'During') {
-                $duringFiles.Add($outPath)
-            }
-            else {
-                $afterFiles.Add($outPath)
+            switch ([string]$t.Phase) {
+                'Before' { $beforeFiles.Add($outPath) }
+                'During' { $duringFiles.Add($outPath) }
+                'After' { $afterFiles.Add($outPath) }
+                default { $unlabeledFiles.Add($outPath) }
             }
         }
 
@@ -1500,6 +1500,7 @@ function Expand-ZipSelectedTargets {
             BeforeFiles    = $beforeFiles.ToArray()
             DuringFiles    = $duringFiles.ToArray()
             AfterFiles     = $afterFiles.ToArray()
+            UnlabeledFiles = $unlabeledFiles.ToArray()
         }
     }
     catch {
@@ -1509,6 +1510,13 @@ function Expand-ZipSelectedTargets {
         throw
     }
     finally {
+        for ($oi = (Get-ZipSafeCount $nestedOpened) - 1; $oi -ge 0; $oi--) {
+            $o = $nestedOpened[$oi]
+            if ($null -ne $o.Zip) { try { $o.Zip.Dispose() } catch {} }
+            if (-not [string]::IsNullOrEmpty($o.TempPath) -and (Test-Path -LiteralPath $o.TempPath)) {
+                Remove-Item -LiteralPath $o.TempPath -Force -ErrorAction SilentlyContinue
+            }
+        }
         if ($null -ne $zip) { $zip.Dispose() }
     }
 }

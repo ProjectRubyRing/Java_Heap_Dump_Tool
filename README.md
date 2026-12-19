@@ -12,12 +12,13 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
 ## 主な特徴
 
 1. **PowerShell 5.1 × 内蔵 C# 5.0 高速解析エンジン (500MB〜4GB HPROF 対応)**
-   - Windows 11 標準の `.NET Framework 4.x` (`Add-Type`) でコアエンジンを JIT コンパイル＋SHA-256 キャッシュ。
+   - Windows 11 標準の `.NET Framework 4.x` (`Add-Type`) でコアエンジンを JIT コンパイル＋SHA-256 キャッシュ。PowerShell 7 でも最適化 (`/optimize+`) を有効にしてコンパイルします（指定しないと JIT 最適化が無効になり、解析時間が約 2.5 倍になるため）。ソースの更新で不要になった古いキャッシュ DLL は自動で削除します。
    - **ページ分割配列 (`PagedIntArray` / `PagedLongArray`)** により .NET Framework の単一配列 2GB 制限を回避。
    - ヒープ規模に応じた自動最適化モード:
      - `Full-Graph`: 全オブジェクトを対象に **非再帰 Lengauer-Tarjan Dominator Tree** を構築し、強参照グラフに基づいて **Retained Size** と **GC Root 最短経路 (Java フィールド名付き)** を算出。弱・ソフト・ファントム参照の `Reference.referent` は強参照経路に含めません。
+     - GC Root 最短経路は、すべての GC Root からの幅優先探索を 1 回だけ行って求めます。インスタンスが数十万件あるクラスを経由する経路でも探索が打ち切られず、到達可能なオブジェクトには必ず経路を表示します。Java フレームのローカル変数がルートの場合は、スタック先頭ではなく該当フレームのメソッドと行番号を表示します。`report.maxGcRootPathDepth`（既定 25）を超える経路は、途中を `...(N 段省略)...` として GC Root 側と対象側を残します。
      - `Pruned-Leaf-Graph` (自動切替): 2GB〜4GB 超の大規模 HPROF で単一の親だけが強く参照する葉のプリミティブ配列を集約。共有配列は特定の親へ配賦せず、警告を表示します。このモードの保持量は下限推計です。
-     - `Streaming`: 超大規模ヒープ向けにクラス集計・WAR 帰属・Static 保持・肥大化コレクション・ThreadLocal 診断を省メモリ実行。
+     - `Streaming`: 超大規模ヒープ向けにクラス集計・WAR 帰属・Static 保持・肥大化コレクション（要素数・容量・空きスロット率）・ThreadLocal 診断を省メモリ実行。Retained Size と GC Root 経路は算出しません。
    - `.hprof.gz` / `.txt.gz` を一時展開せずに透過デコード。
 
 2. **試験前・中・後の時系列比較＆リークスコア判定 (0〜100 点)**
@@ -28,11 +29,11 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
    - ヒストグラムの Total 行の欠落・合計不一致・不正なクラス行を検出すると解析を中止します。入力を再取得してから比較してください。欠けた行を「インスタンス 0」として採点しません。
 
 3. **JBoss EAP 8.1.9 / WAR 特化診断**
-   - `org.jboss.modules.ModuleClassLoader` (`module.name = deployment.<app>.war`) から **デプロイ済み WAR とそのクラスを自動判別**。
+   - `org.jboss.modules.ModuleClassLoader` (`module.name = deployment.<app>.war`) から **デプロイ済み WAR とそのクラスを自動判別**。文字列の多い大規模ヒープで名前解決用キャッシュが上限に達し、モジュール名を取得できなかった場合は、不足している文字列だけを HPROF から読み直して判別します（読み直しは必要なときだけ実行）。
    - 同一 WAR の重複 `ModuleClassLoader` 検出 (**再デプロイ時の ClassLoader リーク**)。
    - WAR/APP の **Static フィールド保持**、**肥大化コレクション** (`HashMap` / `ConcurrentHashMap` / `ArrayList` 等の要素数・空きスロット率・格納サンプル型・保持元)。
    - JBoss Undertow ワーカースレッド (`default task-*` 等) 上の **`ThreadLocal.remove()` 漏れ**。
-   - **Undertow HTTP Session (`InMemorySessionManager$SessionImpl`)**、**Weld CDI スコープ**、**Hibernate/JPA `PersistenceContext`**、**JDBC/IronJacamar リソース**、**ECS OOMKill 要因となる `DirectByteBuffer` オフヒープ容量** を自動診断。
+   - **HTTP セッション**（Undertow の `io.undertow.server.session.*SessionImpl*`、WildFly / JBoss EAP の分散セッション `org.wildfly.clustering.*.session.*Session`）、**Weld CDI スコープ**、**Hibernate/JPA `PersistenceContext`**、**JDBC/IronJacamar リソース**、**ECS OOMKill 要因となる `DirectByteBuffer` オフヒープ容量** を自動診断。
 
 4. **9シート構成・グラフ＆条件付き書式付き Excel レポート出力**
    - 既定は **Microsoft Excel COM (`-ExcelEngine Com`)** により、2次元配列一括書き込みで高速出力（ネイティブ折れ線/棒グラフ、データバー、リスク色分け、ウィンドウ枠固定、オートフィルタ、印刷設定付き、`try/finally` で `EXCEL.EXE` 残留ゼロ）。
@@ -81,6 +82,7 @@ Java_Heap_Dump_Tool/
 └── tests/
     ├── HeapDumpTool.Tests.ps1           # Windows PowerShell 5.1 向け統合テストスイート
     ├── Chronology.Tests.ps1             # 同一フェーズの日時順と採取時刻の整合性チェック
+    ├── RootPathAndNames.Tests.ps1       # GC Root 最短経路・フレーム表示・WAR 名の解決・エンジンのコンパイル設定 (JDK・Excel 不要)
     ├── TwoFileComparison.Tests.ps1      # 2ファイル (Before / After) 比較モードの回帰テスト (JDK・Excel 不要)
     ├── ZipInputDiscovery.Tests.ps1      # ZIP 自動認識・選択ダイアログ・E2E 検証テスト (JDK・Excel 不要)
     ├── Java8Jhat.Tests.ps1              # jhat の集計・警告・実行・Excel 出力の確認
@@ -112,6 +114,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\ZipInputDiscovery.Tests.ps1   #
 powershell -ExecutionPolicy Bypass -File .\tests\LauncherDialog.Tests.ps1      # .bat 起動・GUI 実行設定ダイアログ
 powershell -ExecutionPolicy Bypass -File .\tests\LeakEvidence.Tests.ps1        # フェーズが異なるHPROF・不完全な入力を誤判定しない
 powershell -ExecutionPolicy Bypass -File .\tests\GraphRetention.Tests.ps1      # 強参照と共有配列の保持量を確認
+powershell -ExecutionPolicy Bypass -File .\tests\RootPathAndNames.Tests.ps1    # GC Root 最短経路・フレーム表示・WAR 名の解決を確認
 powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      # ECS取得コマンドの構築と失敗処理をAWS接続なしで確認
 ```
 
@@ -184,6 +187,9 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 - 原則として取得元フォルダごとに分析します。同じ形式の Before 同士または After 同士を 2 件選んだ場合は、別フォルダ間の参考比較もできます。ZIP と外部ファイルは混在できません。
 
 - perf/ がある ZIP では、入れ子 ZIP も含め、最寄りの perf/ 単位で配下の対象をグループ化します。以下は perf/ がない場合のフォールバックです。
+
+- ファイル名と親フォルダ名のどちらからも Before / During / After を判定できないファイルは、`-InputDir` で指定したフォルダ内のファイルと同じく、採取日時の順から推定します（After に固定しません）。
+- 入れ子 ZIP から複数のファイルを選んだ場合も、入れ子 ZIP の一時コピーは 1 回だけ作成して使い回します。
 
 - `.hprof` ファイルが見つかったフォルダを起点に、同じフォルダ内の `heap_histogram_*.txt` を検出（例: `run01/heap_before_*.hprof` と `run01/heap_histogram_before_*.txt`）
 - `hprof` サブフォルダが見つかった親フォルダを起点に、同じ親フォルダ内（および `hprof/` 内）の `heap_histogram_*.txt` を検出（例: `run01/hprof/heap_before_*.hprof` と `run01/heap_histogram_before_*.txt`）
@@ -353,12 +359,12 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 | 1 | `01_エグゼクティブサマリー` | 総合判定・総ヒープ純増・試験後残存率・WAR 領域純増の KPI カード、最優先原因候補と推奨対策一覧、ヒープ推移グラフ＆容疑クラス TOP10 グラフ |
 | 2 | `02_リーク容疑ランキング` | リークスコア (0-100) 順にランク付け。WAR/APP クラス、Before/Peak/After、純増、残存率、Retained Size、推定保持元 (Holder)、GC Root 最短経路を一望 |
 | 3 | `03_ヒストグラム時系列推移` | 全スナップショット横並び比較表。Before→During、During→After、Before→After 差分と残存率・単調増加率をデータバー付きで表示 |
-| 4 | `04_HPROF_Dominator分析` | Dominator Tree に基づく Retained Size 上位オブジェクト、**蓄積点 (Accumulation Point)**、支配子クラス構成、Java フィールド名付き GC Root 最短経路 |
+| 4 | `04_HPROF_Dominator分析` | Dominator Tree に基づく Retained Size 上位オブジェクト、**蓄積点 (Accumulation Point)**、支配子クラス構成、Java フィールド名付き GC Root 最短経路（表記の読み方はシート 09 の「GC Root 最短経路」行を参照） |
 | 5 | `05_WAR_ClassLoader分析` | JBoss EAP 8.1.9 `ModuleClassLoader` 一覧（同一 WAR 重複リーク検出）、レイヤー別内訳、パッケージ別占有 TOP |
 | 6 | `06_Static保持_コレクション分析` | WAR/APP の Static フィールド保持 TOP、および肥大化した `HashMap` / `ConcurrentHashMap` / `ArrayList` 等の要素数・容量・空きスロット率・格納型・保持元経路 |
 | 7 | `07_JBoss_WAR特化診断` | Undertow ワーカースレッド (`default task-*`) 上の ThreadLocal 残存、HTTP Session、Weld CDI、Hibernate JPA、JDBC/JCA、ECS OOMKill 要因の `DirectByteBuffer` オフヒープ診断 |
 | 8 | `08_スナップショット比較一覧` | 入力ファイル一覧・サイズ・日時・総オブジェクト数・解析モード・所要時間（性能試験エビデンス監査ログ） |
-| 9 | `09_分析ガイド・凡例` | Shallow/Retained Size・残存率・JBoss EAP 8.1.9 / ECS OOMKill 調査プレイブック |
+| 9 | `09_分析ガイド・凡例` | Shallow/Retained Size・残存率・GC Root 最短経路の表記・JBoss EAP 8.1.9 / ECS OOMKill 調査プレイブック |
 | 任意 | `10_Eclipse_MAT分析結果` | Eclipse MAT の概要・リーク容疑・上位コンポーネント比較 |
 | 任意 | `java8_jhat分析結果` | Java 8 jhat のオブジェクト数、サイズ、GC Root 数、クラスごとの前後差分 |
 

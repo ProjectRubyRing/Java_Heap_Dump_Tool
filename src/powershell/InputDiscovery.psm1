@@ -113,7 +113,7 @@ function ConvertTo-ManifestUtcTimestamp {
 function Get-SnapshotRequestedPaths {
     <#
     .SYNOPSIS
-        マニフェストの各エントリと -BeforeFiles / -DuringFiles / -AfterFiles で指定されたファイルを、
+        マニフェストの各エントリと -BeforeFiles / -DuringFiles / -AfterFiles / -UnlabeledFiles で指定されたファイルを、
         正規化したフルパス (".." 等を解決) で指定順に返す。重複は除去しない。
     #>
     [CmdletBinding()]
@@ -121,7 +121,8 @@ function Get-SnapshotRequestedPaths {
         [string[]]$BeforeFiles = @(),
         [string[]]$DuringFiles = @(),
         [string[]]$AfterFiles = @(),
-        [string]$ManifestPath = ''
+        [string]$ManifestPath = '',
+        [string[]]$UnlabeledFiles = @()
     )
     $paths = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrEmpty($ManifestPath) -and (Test-Path -LiteralPath $ManifestPath)) {
@@ -134,7 +135,7 @@ function Get-SnapshotRequestedPaths {
             $paths.Add([System.IO.Path]::GetFullPath($p))
         }
     }
-    foreach ($f in @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles))) {
+    foreach ($f in @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles) + @($UnlabeledFiles))) {
         if (-not [string]::IsNullOrEmpty($f)) { $paths.Add([System.IO.Path]::GetFullPath($f)) }
     }
     return $paths.ToArray()
@@ -152,10 +153,11 @@ function Find-DuplicateSnapshotPath {
         [string[]]$BeforeFiles = @(),
         [string[]]$DuringFiles = @(),
         [string[]]$AfterFiles = @(),
-        [string]$ManifestPath = ''
+        [string]$ManifestPath = '',
+        [string[]]$UnlabeledFiles = @()
     )
     $dupSet = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($full in @(Get-SnapshotRequestedPaths -BeforeFiles $BeforeFiles -DuringFiles $DuringFiles -AfterFiles $AfterFiles -ManifestPath $ManifestPath)) {
+    foreach ($full in @(Get-SnapshotRequestedPaths -BeforeFiles $BeforeFiles -DuringFiles $DuringFiles -AfterFiles $AfterFiles -ManifestPath $ManifestPath -UnlabeledFiles $UnlabeledFiles)) {
         if (-not $dupSet.Add($full)) { return $full }
     }
     return $null
@@ -174,14 +176,15 @@ function Get-SnapshotCandidatePaths {
         [string[]]$DuringFiles = @(),
         [string[]]$AfterFiles = @(),
         [string]$ManifestPath = '',
-        [switch]$Recurse
+        [switch]$Recurse,
+        [string[]]$UnlabeledFiles = @()
     )
     $paths = New-Object System.Collections.Generic.List[string]
     # マニフェスト・明示指定の重複は Find-DuplicateSnapshotPath で事前にエラーにするため、ここでは除去しない。
     # 除去するのは -InputDir 由来の重複 (例: -BeforeFiles x と x だけを含む -InputDir) だけで、1 件として数える
     # (Get-SnapshotInputs の重複除去と同じく大文字小文字を区別しない)
     $seen = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
-    foreach ($full in @(Get-SnapshotRequestedPaths -BeforeFiles $BeforeFiles -DuringFiles $DuringFiles -AfterFiles $AfterFiles -ManifestPath $ManifestPath)) {
+    foreach ($full in @(Get-SnapshotRequestedPaths -BeforeFiles $BeforeFiles -DuringFiles $DuringFiles -AfterFiles $AfterFiles -ManifestPath $ManifestPath -UnlabeledFiles $UnlabeledFiles)) {
         [void]$seen.Add($full)
         $paths.Add($full)
     }
@@ -209,7 +212,9 @@ function Get-SnapshotInputs {
         [string[]]$AfterFiles = @(),
         [string]$ManifestPath = '',
         [switch]$Recurse,
-        [psobject]$PhaseConfig = $null
+        [psobject]$PhaseConfig = $null,
+        # Files to include without an explicit phase (phase inferred like -InputDir files)
+        [string[]]$UnlabeledFiles = @()
     )
 
     $bpVal = Get-OptionalJsonValue -Object $PhaseConfig -Name 'beforePatterns'
@@ -324,6 +329,9 @@ function Get-SnapshotInputs {
     }
     foreach ($f in $AfterFiles) {
         if (-not [string]::IsNullOrEmpty($f)) { & $addEntry $f 'After' '' $null ($mOrd++) }
+    }
+    foreach ($f in $UnlabeledFiles) {
+        if (-not [string]::IsNullOrEmpty($f)) { & $addEntry $f '' '' $null ($mOrd++) }
     }
 
     # 3. Directory auto-discovery

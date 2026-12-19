@@ -396,7 +396,10 @@ function Write-ExcelBulkMatrix {
         $borders.Weight = $script:XL_THIN
         $borders.Color = ConvertTo-ExcelBgrColor '#D4D4D4'
         $succeeded = $true
-        return $rng
+        # A Range is enumerable: a plain "return $rng" makes PowerShell unroll it into one COM
+        # object per cell (slow for large tables, and the caller gets an array instead of the
+        # Range, so setting a property such as WrapText on the result fails).
+        return ,$rng
     }
     finally {
         Release-ComObjectSafe $borders
@@ -796,7 +799,7 @@ function Export-HeapAnalysisExcelCom {
         $kpiDefs = @(
             @{ C1 = 1; C2 = 2; Label = '総合判定'; Value = $Report.OverallVerdictJa; Verdict = $Report.OverallVerdict },
             @{ C1 = 3; C2 = 4; Label = '総ヒープ純増 (Before→After)'; Value = $(if ($Report.HasComparableShallow) { ("{0:+0.00;-0.00;0.00} MB ({1:0.0}→{2:0.0} MB)" -f (ConvertTo-MbValue $Report.NetTotalHeapGrowthBytes), (ConvertTo-MbValue $Report.BaselineTotalBytes), (ConvertTo-MbValue $Report.FinalTotalBytes)) } else { 'N/A' }); Verdict = '' },
-            @{ C1 = 5; C2 = 6; Label = '試験後 残存率 (Unreclaimed)'; Value = $(if ($Report.HasTotalUnreclaimedRatio) { "{0:0.0}%" -f ($Report.TotalUnreclaimedRatio * 100.0) } else { 'N/A (2時点/単一)' }); Verdict = $(if ($Report.HasTotalUnreclaimedRatio -and $Report.TotalUnreclaimedRatio -ge 0.70) { 'CRITICAL' } else { '' }) },
+            @{ C1 = 5; C2 = 6; Label = '試験後 残存率 (Unreclaimed)'; Value = [JavaHeapDumpTool.ReportText]::UnreclaimedKpi($Report); Verdict = $(if ($Report.HasTotalUnreclaimedRatio -and $Report.TotalUnreclaimedRatio -ge 0.70) { 'CRITICAL' } else { '' }) },
             @{ C1 = 7; C2 = 8; Label = 'WAR/APP領域 純増'; Value = $(if ($Report.HasComparableShallow) { ("{0:+0.00;-0.00;0.00} MB (最終 {1:0.00} MB)" -f (ConvertTo-MbValue $Report.NetWarGrowthBytes), (ConvertTo-MbValue $Report.FinalWarBytes)) } else { 'N/A' }); Verdict = '' },
             @{ C1 = 9; C2 = 10; Label = '検出された主要リスク件数'; Value = ("{0} 件 (分析スナップショット: {1})" -f (Get-ComSafeCount $Report.Findings), (Get-ComSafeCount $Report.Snapshots)); Verdict = '' }
         )
@@ -817,6 +820,9 @@ function Export-HeapAnalysisExcelCom {
             $c5a = $ws01.Cells.Item(5, $kpi.C1); $c5b = $ws01.Cells.Item(5, $kpi.C2)
             $val = $ws01.Range($c5a, $c5b)
             $val.Merge()
+            # KPI values are display text; without the text format Excel turns "64.3%" into a number
+            # shown as "64.30%" (the OpenXML report keeps the text as written).
+            $val.NumberFormat = '@'
             Set-ExcelCellValueSafe -TargetRange $val -Value $kpi.Value
             $valFnt = $val.Font; $valFnt.Name = $FontName; $valFnt.Size = 11.5; $valFnt.Bold = $true
             $val.WrapText = $true
@@ -913,7 +919,7 @@ function Export-HeapAnalysisExcelCom {
 
         # Section 2: Snapshot Heap Trend Table (Chart 1 source)
         $r01++
-        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title '2. スナップショット別 ヒープ集計 (種別を個別に参照)' -SpanCols 10 -FontName $FontName
+        Set-ExcelSectionBar -Sheet $ws01 -Row $r01 -Title ([JavaHeapDumpTool.ReportText]::SnapshotSectionTitle) -SpanCols 10 -FontName $FontName
         $r01++
         Set-ExcelTableHeader -Sheet $ws01 -Row $r01 -Headers @('スナップショット', 'フェーズ', '種別', '総ヒープ(MB)', 'WAR/APP(MB)', 'JBoss EAP(MB)', '3rdParty(MB)', 'JDK(MB)', 'インスタンス数', '取得日時(UTC)') -FontName $FontName -RowHeight 24
         $r01++
@@ -1036,10 +1042,10 @@ function Export-HeapAnalysisExcelCom {
                     $ct2 = $ch2.ChartTitle
                     $hasRetainedSeries = (Get-ComSafeCount ($Report.LeakSuspects | Select-Object -First 10 | Where-Object { $_.HasLatestRetained })) -gt 0
                     if ($Report.HasComparableShallow) {
-                        $ct2.Text = if ($hasRetainedSeries) { 'リーク容疑クラス TOP10: 純増(MB) vs Retained(MB)' } else { 'リーク容疑クラス TOP10: 純増(MB)' }
+                        $ct2.Text = if ($hasRetainedSeries) { [JavaHeapDumpTool.ReportText]::TopSuspectChartComparableRetained } else { [JavaHeapDumpTool.ReportText]::TopSuspectChartComparable }
                     }
                     else {
-                        $ct2.Text = if ($hasRetainedSeries) { 'リーク容疑クラス TOP10: After(MB) vs Retained(MB)' } else { 'リーク容疑クラス TOP10: After(MB)' }
+                        $ct2.Text = if ($hasRetainedSeries) { [JavaHeapDumpTool.ReportText]::TopSuspectChartAfterRetained } else { [JavaHeapDumpTool.ReportText]::TopSuspectChartAfter }
                     }
                     $ch2.HasLegend = $true
                     $lg2 = $ch2.Legend
@@ -1181,10 +1187,7 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         Write-Host '  -> [Excel 4/9] 04_HPROF_Dominator分析 作成中...' -ForegroundColor Gray
         $hp = $Report.PrimaryHprof
-        $sub04 = if ($null -ne $hp) {
-            "対象HPROF: {0} ({1}) | Reachable: {2:0.00} MB | Unreachable(GC待ち): {3:0.00} MB" -f $hp.FileName, $hp.AnalysisModeUsed, (ConvertTo-MbValue $hp.ReachableShallowBytes), (ConvertTo-MbValue $hp.UnreachableShallowBytes)
-        }
-        else { 'HPROFファイルが入力されていないため、Dominator分析はスキップされました。' }
+        $sub04 = [JavaHeapDumpTool.ReportText]::DominatorSubtitle($Report)
         Set-ExcelBanner -Sheet $ws04 -Title 'HPROF Dominator Tree 分析 (Retained Size 上位オブジェクト / 蓄積点 / GC Root経路)' -Subtitle $sub04 -SpanCols 13 -FontName $FontName
         Set-ExcelTableHeader -Sheet $ws04 -Row 4 -Headers @(
             '順位', 'Object ID', 'レイヤー', 'Dominator クラス名', 'ClassLoader',
@@ -1225,7 +1228,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws04.Range('A5:M5').Merge()
-            Set-ExcelSheetCellValueSafe -Sheet $ws04 -Row 5 -Col 1 -Value 'HPROF Dominatorデータなし (HPROFファイル指定、またはStreamingモード以外で解析してください)'
+            Set-ExcelSheetCellValueSafe -Sheet $ws04 -Row 5 -Col 1 -Value ([JavaHeapDumpTool.ReportText]::DominatorEmpty($Report))
         }
         Set-ExcelColumnWidths -Sheet $ws04 -Widths @(7, 16, 18, 38, 22, 12, 13, 12, 34, 14, 30, 18, 60)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws04 -TabColorHex '#575757' -FreezeRow 4 -FilterHeaderRow 4 -FilterLastCol 13 -FilterLastRow $r04End
@@ -1276,7 +1279,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws05.Range("A${r05}:K${r05}").Merge()
-            Set-ExcelSheetCellValueSafe -Sheet $ws05 -Row $r05 -Col 1 -Value 'HPROFファイル未入力のためClassLoader一覧は空です。'
+            Set-ExcelSheetCellValueSafe -Sheet $ws05 -Row $r05 -Col 1 -Value ([JavaHeapDumpTool.ReportText]::ClassLoaderEmpty($Report))
             $r05 += 2
         }
 
@@ -1305,7 +1308,11 @@ function Export-HeapAnalysisExcelCom {
             $ws05.Range("F${r05}:F${lEnd}").NumberFormat = '#,##0.00'
             $r05 = $lEnd + 2
         }
-        else { $r05 += 2 }
+        else {
+            $ws05.Range("A${r05}:K${r05}").Merge()
+            Set-ExcelSheetCellValueSafe -Sheet $ws05 -Row $r05 -Col 1 -Value ([JavaHeapDumpTool.ReportText]::LayerEmpty($Report))
+            $r05 += 2
+        }
 
         Set-ExcelSectionBar -Sheet $ws05 -Row $r05 -Title 'C. パッケージ別 ヒープ占有 TOP (アプリ内のリーク箇所特定用)' -SpanCols 11 -FontName $FontName
         $r05++
@@ -1332,6 +1339,10 @@ function Export-HeapAnalysisExcelCom {
             $ws05.Range("F${r05}:F${pEnd}").NumberFormat = '0.0%'
             $ws05.Range("G${r05}:G${pEnd}").NumberFormat = '#,##0.00'
             Set-ExcelZebraShading -Sheet $ws05 -StartRow $r05 -EndRow $pEnd -LastCol 7
+        }
+        else {
+            $ws05.Range("A${r05}:K${r05}").Merge()
+            Set-ExcelSheetCellValueSafe -Sheet $ws05 -Row $r05 -Col 1 -Value ([JavaHeapDumpTool.ReportText]::PackageEmpty($Report))
         }
         Set-ExcelColumnWidths -Sheet $ws05 -Widths @(34, 14, 14, 34, 16, 14, 14, 13, 13, 12, 46)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws05 -TabColorHex '#6B6B6B'
@@ -1379,7 +1390,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws06.Range("A${r06}:K${r06}").Merge()
-            Set-ExcelSheetCellValueSafe -Sheet $ws06 -Row $r06 -Col 1 -Value '検出なし (またはHPROF未指定)'
+            Set-ExcelSheetCellValueSafe -Sheet $ws06 -Row $r06 -Col 1 -Value ([JavaHeapDumpTool.ReportText]::StaticHolderEmpty($Report))
             $r06 += 2
         }
 
@@ -1416,7 +1427,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws06.Range("A${r06}:K${r06}").Merge()
-            Set-ExcelSheetCellValueSafe -Sheet $ws06 -Row $r06 -Col 1 -Value '閾値以上の肥大化コレクションは検出されませんでした。'
+            Set-ExcelSheetCellValueSafe -Sheet $ws06 -Row $r06 -Col 1 -Value ([JavaHeapDumpTool.ReportText]::CollectionEmpty($Report))
         }
         Set-ExcelColumnWidths -Sheet $ws06 -Widths @(7, 16, 36, 22, 18, 30, 15, 12, 30, 26, 52)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws06 -TabColorHex '#808080'
@@ -1461,7 +1472,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws07.Range("A${r07}:I${r07}").Merge()
-            Set-ExcelSheetCellValueSafe -Sheet $ws07 -Row $r07 -Col 1 -Value '危険なThreadLocal残存は検出されませんでした (またはHPROF未指定)。'
+            Set-ExcelSheetCellValueSafe -Sheet $ws07 -Row $r07 -Col 1 -Value ([JavaHeapDumpTool.ReportText]::ThreadLocalEmpty($Report))
             $r07 += 2
         }
 
@@ -1475,7 +1486,7 @@ function Export-HeapAnalysisExcelCom {
             for ($i = 0; $i -lt $nJ; $i++) {
                 $jd = $hp.JBossDiagnostics[$i]
                 $matJ[$i, 0] = $jd.RiskLevel
-                $matJ[$i, 1] = $jd.Category
+                $matJ[$i, 1] = [JavaHeapDumpTool.ReportText]::JBossCategoryLabel($jd.Category)
                 $matJ[$i, 2] = Protect-ExcelCellText $jd.ClassName
                 $matJ[$i, 3] = [double]$jd.InstanceCount
                 $matJ[$i, 4] = ConvertTo-MbValue $jd.ShallowBytes
@@ -1495,7 +1506,7 @@ function Export-HeapAnalysisExcelCom {
         }
         else {
             $ws07.Range("A${r07}:I${r07}").Merge()
-            Set-ExcelSheetCellValueSafe -Sheet $ws07 -Row $r07 -Col 1 -Value 'JBoss EAP / オフヒープの閾値超過項目は検出されませんでした。'
+            Set-ExcelSheetCellValueSafe -Sheet $ws07 -Row $r07 -Col 1 -Value ([JavaHeapDumpTool.ReportText]::JBossEmpty($Report))
         }
         Set-ExcelColumnWidths -Sheet $ws07 -Widths @(11, 24, 34, 24, 30, 16, 15, 36, 46)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws07 -TabColorHex '#949494'
@@ -1540,7 +1551,7 @@ function Export-HeapAnalysisExcelCom {
             # 集計行 (英語Formula使用: 日本語Excelでも自動ローカライズされる)
             $sumRow = $r08End + 1
             Set-ExcelSheetCellValueSafe -Sheet $ws08 -Row $sumRow -Col 1 -Value '集計'
-            Set-ExcelSheetCellValueSafe -Sheet $ws08 -Row $sumRow -Col 2 -Value '合計 / 最大'
+            Set-ExcelSheetCellValueSafe -Sheet $ws08 -Row $sumRow -Col 2 -Value ([JavaHeapDumpTool.ReportText]::AuditSummaryLabel)
             $ws08.Cells.Item($sumRow, 6).Formula = "=SUM(F5:F${r08End})"
             $ws08.Cells.Item($sumRow, 9).Formula = "=MAX(I5:I${r08End})"
             $ws08.Cells.Item($sumRow, 10).Formula = "=MAX(J5:J${r08End})"
@@ -1564,24 +1575,10 @@ function Export-HeapAnalysisExcelCom {
             -Title '分析指標・判定基準・JBoss EAP 8.1.9 / ECS メモリリーク調査プレイブック' `
             -Subtitle '本Excelレポートの各指標の読み方と、原因プログラム特定〜修正までの標準手順をまとめています。' `
             -SpanCols 4 -FontName $FontName
-        Set-ExcelTableHeader -Sheet $ws09 -Row 4 -Headers @('指標 / 項目', '計算定義・意味', 'リーク判定の目安', '実務での確認ポイント') -FontName $FontName -RowHeight 24
-
-        $guideRows = @(
-            @('Shallow Size (MB)', 'そのクラス/オブジェクト自体が直接消費するヒープ容量（参照先は含まない）。', 'byte[] / String / HashMap$Node が上位になりやすい。', 'Shallowだけでは真犯人が分からないため、必ずRetained SizeとGC Root経路を確認する。'),
-            @('Retained Size (MB)', 'Dominator Treeに基づき、そのオブジェクトがGC解放された場合に連鎖的に解放される総メモリ量。', 'ヒープ全体の 10% 以上を占めるオブジェクト/Staticフィールドは最優先調査対象。', '04_HPROF_Dominator分析の「蓄積点 (Accumulation Point)」と「GC Root経路」からコード行を特定。'),
-            @('試験後残存率 (Unreclaimed Ratio)', '(After - Before) ÷ (During Peak - Before)。負荷中に増加した分のうち、試験終了後も解放されずに残った割合。', '70%以上 = 強いリーク兆候 / 20%未満 = 一過性負荷(正常にGC解放済)。', '試験終了後に jcmd <pid> GC.run を1〜2回実行してからAfterダンプを取得すると精度が最大化します。'),
-            @('単調増加率 (Monotonicity)', '連続するスナップショット間(T0→T1→T2...)で一貫して増加した区間の割合。', '3時点以上で 75%〜100% 増加し続けるクラスは典型的なスローリーク。', '5〜10分おきに GC.class_histogram を複数取得してトレンドを見ると確実です。'),
-            @('2時点比較モード (Before / After のみ)', '試験前 (Before) と試験後 (After) の2ファイルだけで、クラス別の純増・増加率・新規出現クラス・Retained Size を比較するモード。', 'During を含む3時点以上が必要な 試験後残存率・During Peak・単調増加率 は N/A。純増が大きく増加率の高い WAR/APP クラスを優先調査。', '一過性の負荷とリークを分離するには、試験中 (During) のヒストグラムを1点以上追加すると残存率が算出されます。'),
-            @('WAR 自動判別 (ModuleClassLoader)', 'JBoss EAP 8.1.9 の org.jboss.modules.ModuleClassLoader から deployment.<app>.war を自動解決。', 'WAR:<app.war> レイヤーの増加・高Retainedはアプリコード修正で直接解決可能。', '同一WARのModuleClassLoaderが2個以上ある場合は再デプロイ時のClassLoaderリーク(CRITICAL)。'),
-            @('ThreadLocal リーク (Undertow)', 'JBoss Undertowのプールスレッド(default task-*)は常駐するため、ThreadLocal.remove()漏れが永続リークとなる。', 'Workerスレッド上のWARクラス残存・Stale Entry検出時は即修正対象。', 'Servlet Filter / JAX-RS ContainerResponseFilter / CDI Interceptor の finally で必ず remove() を呼ぶ。'),
-            @('Static / Collection リーク', 'WARクラスの static Map / List / Cache や @ApplicationScoped Bean に上限・TTLなしで要素が蓄積するパターン。', '06_Static保持_コレクション分析で要素数・空きスロット率・保持元フィールドを確認。', 'Caffeine / Infinispan 等のサイズ上限・有効期限付きキャッシュへ置換する。'),
-            @('ECS コンテナ OOMKill 対策', 'ヒープ以外(DirectByteBuffer / Metaspace / Native / Thread Stack)の増大でコンテナメモリ上限を超過しSIGKILL(Exit 137)される。', '07_JBoss_WAR特化診断の論理容量は参考値。BufferPoolMXBean の MemoryUsed とコンテナ実メモリ使用量を照合。', '固定 -Xmx を含めたメモリ配分を確認し、実測に基づき必要な場合だけ調整する。')
-        )
-        $guideRowCount = Get-ComSafeCount $guideRows
-        $mat9 = New-Object 'object[,]' $guideRowCount, 4
-        for ($i = 0; $i -lt $guideRowCount; $i++) {
-            for ($c = 0; $c -lt 4; $c++) { $mat9[$i, $c] = $guideRows[$i][$c] }
-        }
+        Set-ExcelTableHeader -Sheet $ws09 -Row 4 -Headers ([JavaHeapDumpTool.ReportText]::GuideHeaders) -FontName $FontName -RowHeight 24
+        # Shared with the OpenXML engine (ReportText.GuideRows) so both reports read the same.
+        $mat9 = [JavaHeapDumpTool.ReportText]::GuideRows()
+        $guideRowCount = $mat9.GetLength(0)
         $r09End = 4 + $guideRowCount
         $rng9 = Write-ExcelBulkMatrix -Sheet $ws09 -StartRow 5 -StartCol 1 -Matrix $mat9 -FontName $FontName
         $rng9.WrapText = $true
@@ -1590,7 +1587,7 @@ function Export-HeapAnalysisExcelCom {
         $rng9AFnt = $rng9A.Font; $rng9AFnt.Bold = $true
         $rng9AInt = $rng9A.Interior; $rng9AInt.Color = ConvertTo-ExcelBgrColor '#F7F7F7'
         Release-ComObjectSafe $rng9AInt; Release-ComObjectSafe $rng9AFnt; Release-ComObjectSafe $rng9A
-        for ($r = 5; $r -le $r09End; $r++) { $ws09.Rows.Item($r).RowHeight = 42 }
+        for ($r = 5; $r -le $r09End; $r++) { $ws09.Rows.Item($r).RowHeight = 48 }
         Set-ExcelColumnWidths -Sheet $ws09 -Widths @(28, 44, 38, 52)
         Set-ExcelSheetPrintAndView -Excel $excel -Sheet $ws09 -TabColorHex '#BFBFBF'
 

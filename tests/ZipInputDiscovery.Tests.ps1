@@ -632,6 +632,64 @@ foreach ($rejection in @(
     }
 }
 
+Write-Section '=== 10. 入れ子 ZIP の再利用とフェーズ不明ファイル ==='
+# 同じ入れ子 ZIP から 2 件を展開するとき、入れ子 ZIP の一時コピーは 1 回だけ作り、展開後に削除すること
+$nestedItems = @(($discoveredDeep.Groups | Where-Object { $_.BaseDir -like '*task09/perf' }).Items)
+$zipMod = Get-Module ZipInputDiscovery
+& $zipMod {
+    $script:TestNestedOpenCount = 0
+    $script:TestOrigOpenNested = ${function:Open-NestedZipForRead}
+    Set-Item -Path function:script:Open-NestedZipForRead -Value { param($Entry) $script:TestNestedOpenCount++; & $script:TestOrigOpenNested -Entry $Entry }
+}
+$nestedTempFilter = 'JavaHeapDumpTool_NestedZip_*.zip'
+$nestedTempBefore = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter $nestedTempFilter -ErrorAction SilentlyContinue).Count
+$nestedRes = $null
+try {
+    $nestedRes = Expand-ZipSelectedTargets -ZipPath $deepZip -SelectedTargets $nestedItems -DestinationRoot (Join-Path $tmpRoot 'extract_nested')
+}
+finally {
+    $nestedOpens = & $zipMod { $script:TestNestedOpenCount }
+    & $zipMod { Set-Item -Path function:script:Open-NestedZipForRead -Value $script:TestOrigOpenNested }
+}
+$nestedTempAfter = @(Get-ChildItem -LiteralPath ([IO.Path]::GetTempPath()) -Filter $nestedTempFilter -ErrorAction SilentlyContinue).Count
+Test-Case '入れ子 ZIP の 2 件を 1 回の一時コピーから展開し、一時コピーを残さない' {
+    $nestedItems.Count -eq 2 -and $nestedOpens -eq 1 -and $null -ne $nestedRes -and
+    @($nestedRes.ExtractedFiles).Count -eq 2 -and
+    ((@($nestedRes.ExtractedFiles | ForEach-Object { [System.IO.File]::ReadAllText($_.FilePath) }) | Sort-Object) -join ',') -eq 'INNER_A,INNER_B' -and
+    @($nestedRes.BeforeFiles).Count -eq 1 -and @($nestedRes.AfterFiles).Count -eq 1 -and
+    $nestedTempAfter -eq $nestedTempBefore
+}
+
+# ファイル名にもフォルダ名にもフェーズがないファイルは After に固定せず、日時順で Before / After を推定すること
+$zipUnknown = Join-Path $tmpRoot 'unknown_phase.zip'
+$pathUnkOld = 'run05/heap_histogram_20261215_100000.txt'
+$pathUnkNew = 'run05/heap_histogram_20261215_120000.txt'
+New-TestZip -ZipPath $zipUnknown -Entries @(
+    @{ Name = $pathUnkNew; Text = $histLarge },
+    @{ Name = $pathUnkOld; Text = $histSmall }
+)
+$foundUnknown = Find-ZipHeapDumpTargets -ZipPath $zipUnknown
+$unknownItems = @($foundUnknown.AllItems)
+$unknownRes = Expand-ZipSelectedTargets -ZipPath $zipUnknown -SelectedTargets $unknownItems -DestinationRoot (Join-Path $tmpRoot 'extract_unknown')
+Test-Case 'フェーズ不明のファイルは UnlabeledFiles として返し、After に入れない' {
+    $unknownItems.Count -eq 2 -and @($unknownItems | Where-Object { $_.Phase -ne 'Unknown' }).Count -eq 0 -and
+    @($unknownRes.UnlabeledFiles).Count -eq 2 -and @($unknownRes.AfterFiles).Count -eq 0 -and @($unknownRes.BeforeFiles).Count -eq 0
+}
+$unknownOut = Join-Path $tmpRoot 'unknown-phase.xlsx'
+$unknownReport = $null
+try {
+    $cmdUnknown = $cmdPair.Clone()
+    $cmdUnknown.ZipPath = $zipUnknown
+    & $mainScript @cmdUnknown -ZipEntryPaths @($pathUnkNew, $pathUnkOld) -OutputPath $unknownOut | Out-Null
+    $unknownReport = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($unknownOut, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+}
+catch { Write-Host ("  フェーズ不明 ZIP の解析で例外: {0}" -f $_.Exception.Message) -ForegroundColor Yellow }
+Test-Case 'フェーズ不明の 2 ファイルをファイル名の日時順に Before / After として比較する' {
+    $null -ne $unknownReport -and $unknownReport.comparisonMode -eq 'BEFORE_AFTER' -and
+    $unknownReport.beforeSnapshot.zipEntry -eq $pathUnkOld -and $unknownReport.afterSnapshot.zipEntry -eq $pathUnkNew -and
+    $unknownReport.netHeapGrowthMB -eq 15.26
+}
+
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" ZIP 機能テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })

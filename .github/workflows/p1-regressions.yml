@@ -24,6 +24,7 @@ jobs:
           foreach ($test in @(
             '.\tests\LeakEvidence.Tests.ps1',
             '.\tests\GraphRetention.Tests.ps1',
+            '.\tests\RootPathAndNames.Tests.ps1',
             '.\tests\CaptureCommand.Tests.ps1',
             '.\tests\HprofIntegrity.Tests.ps1',
             '.\tests\MixedShallowSource.Tests.ps1',
@@ -73,6 +74,7 @@ jobs:
           foreach ($test in @(
             '.\tests\LeakEvidence.Tests.ps1',
             '.\tests\GraphRetention.Tests.ps1',
+            '.\tests\RootPathAndNames.Tests.ps1',
             '.\tests\CaptureCommand.Tests.ps1',
             '.\tests\HprofIntegrity.Tests.ps1',
             '.\tests\MixedShallowSource.Tests.ps1',
