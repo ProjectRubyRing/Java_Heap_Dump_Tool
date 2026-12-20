@@ -21,7 +21,7 @@ namespace JavaHeapDumpTool
         // A class row's peak is the largest of that class's own During points, which need not be
         // the During point with the largest total heap (the denominator of the overall ratio).
         public const string ClassDuringMaxHeader = "クラス別 During 最大 (MB)";
-        public const string TopSuspectSectionTitle = "3. 調査候補の上位 10 クラス（残存率の分母はクラスごとの During 最大 − Before）";
+        public const string TopSuspectSectionTitle = "3. 優先して調べるクラス（上位 10 件）";
         public const string DiagnosisAndRootPathHeader = "診断と GC Root 最短経路";
         // Suspect-class findings have no specific remedy; their numbers are in the evidence column.
         public const string SuspectActionUnidentified = "対策は特定できていません。シート 02 の保持元と GC Root 経路を確認してください。";
@@ -30,10 +30,38 @@ namespace JavaHeapDumpTool
 
         public static string TimeSeriesSubtitle(CombinedAnalysisReport r)
         {
-            const string common = "各時点の使用量（MB）とインスタンス数を表示します。";
-            return r.HasDuringPhase
-                ? common + "Before→During / During→After 差分は、クラスごとの During 最大との差分です。"
-                : common + "比較に使える試験中のデータがないため、During 関連の差分・残存率・単調増加率は N/A です。";
+            if (r.IsIndependentComparison)
+                return "採取元が異なるため、増減は参考値です。リークのリスク、スコア、残存率、単調増加率は判定していません。";
+            if (!r.HasComparableShallow)
+                return "同じ形式の前後データがそろっていないため、時点間の差分は N/A です。各時点の使用量（MB）とインスタンス数を確認してください。";
+            if (!r.HasDuringPhase)
+                return "前後の使用量（MB）とインスタンス数を比較します。中間の計測値がないため、区間差分・残存率・単調増加率は N/A です。";
+            return "区間差分は、クラスごとの During 最大との差分です。前半は During − Before、後半は After − During、全体の純増は After − Before です。";
+        }
+
+        public static string ThreePointTrend(CombinedAnalysisReport r)
+        {
+            long middle = r.Snapshots[r.PeakDuringSnapshotIndex].TotalBytes;
+            return string.Format("初回 {0} → 中間 {1}（{2}）→ 最終 {3}（{4}）　全体の増減 {5}",
+                FormatSize(r.BaselineTotalBytes, false), FormatSize(middle, false),
+                FormatSize(middle - r.BaselineTotalBytes, true), FormatSize(r.FinalTotalBytes, false),
+                FormatSize(r.FinalTotalBytes - middle, true), FormatSize(r.NetTotalHeapGrowthBytes, true));
+        }
+
+        public static string SummaryNotes(CombinedAnalysisReport r)
+        {
+            string notes = r.AnalysisNotes == null ? "" : string.Join("\n", r.AnalysisNotes.ToArray());
+            if (r.Snapshots.Count == 3 && r.HasDuringPhase)
+                notes = ("【総ヒープの推移】" + ThreePointTrend(r) + "\n" + notes).TrimEnd();
+            return notes;
+        }
+
+        // Excel cannot auto-fit the merged note row. Allow for wrapping and its 409 pt limit.
+        public static int SummaryNoteHeight(string notes)
+        {
+            int lines = 0;
+            foreach (string line in notes.Split('\n')) lines += 1 + line.Length / 80;
+            return Math.Min(405, Math.Max(46, 16 * lines + 6));
         }
 
         // The TOP10 bar chart shows Retained only when every row has it: Excel draws the "N/A"
@@ -72,8 +100,8 @@ namespace JavaHeapDumpTool
                 case "Unknown": label = "不明 (採取時刻としては未確認)"; break;
                 default: return "-";
             }
-            // A pair ordered by its file names keeps the confirmed time; show both.
-            if (s.HasAcquisitionTimestamp && s.AcquisitionTimestampUtc != s.TimestampUtc)
+            // A filename-ordered comparison retains the independent evidence, even at equal times.
+            if (s.HasAcquisitionTimestamp && s.TimestampSource == "FileName")
                 label += string.Format(CultureInfo.InvariantCulture, " / {0}: {1:yyyy-MM-dd HH:mm:ss}",
                     string.Equals(s.SourceType, "HPROF", StringComparison.OrdinalIgnoreCase) ? "HPROFヘッダー" : "マニフェスト",
                     s.AcquisitionTimestampUtc);
@@ -112,7 +140,7 @@ namespace JavaHeapDumpTool
             if (!r.HasComparableShallow) return "N/A (前後の入力種別が異なる)";
             if (!r.HasDuringPhase) return "N/A (During なし)";
             if (r.IsIndependentComparison) return "N/A (異なる採取元の参考差分)";
-            return "N/A (During ピーク ≦ Before)";
+            return "N/A (中間の最大値が初回以下)";
         }
 
         // Why HPROF-derived sheets are empty; null when a final-phase HPROF is available.
@@ -307,7 +335,7 @@ namespace JavaHeapDumpTool
 
         private static double ToMb(long bytes)
         {
-            return Math.Round(bytes / MB, 2);
+            return bytes / MB;
         }
 
         // Metrics that need a During (middle) snapshot are written as "N/A" text in 2-point (Before/After) mode.
@@ -415,13 +443,13 @@ namespace JavaHeapDumpTool
             ws.SetRowHeight(4, 20);
             ws.SetRowHeight(5, 34);
 
-            // Row 6: analysis notes (e.g. 2-point Before/After comparison mode). Empty for regular time-series inputs.
-            if (r.AnalysisNotes != null && r.AnalysisNotes.Count > 0)
+            string notes = ReportText.SummaryNotes(r);
+            if (notes.Length > 0)
             {
-                ws.SetCell(6, 1, "【分析モード注記】 " + string.Join(" / ", r.AnalysisNotes.ToArray()), XlsxCellStyle.DataTextWrap);
+                ws.SetCell(6, 1, notes, XlsxCellStyle.DataTextWrap);
                 for (int c = 2; c <= 10; c++) ws.SetCell(6, c, "", XlsxCellStyle.DataTextWrap);
                 ws.MergeCells(6, 1, 6, 10);
-                ws.SetRowHeight(6, 46);
+                ws.SetRowHeight(6, ReportText.SummaryNoteHeight(notes));
             }
 
             // Section 1: Priority Findings Table

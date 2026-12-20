@@ -64,7 +64,30 @@ try {
     } finally { Pop-Location }
 
     $com = Import-Module (Join-Path $repo 'src/powershell/ExcelComReport.psm1') -PassThru -Force
+    $series = Join-Path $root 'series.xlsx'
+    & $entry @common -BeforeFiles $before -DuringFiles $during -AfterFiles $after -OutputPath $series -ExportJsonSummary | Out-Null
+    $book = [IO.Compression.ZipFile]::OpenRead($series)
+    try {
+        $rd = New-Object IO.StreamReader($book.GetEntry('xl/worksheets/sheet3.xml').Open())
+        try { [xml]$seriesSheet = $rd.ReadToEnd() } finally { $rd.Dispose() }
+        $row = $seriesSheet.worksheet.sheetData.row | Where-Object r -eq '5'
+        $expected = @{G5=16; I5=64; K5=32; M5=48; N5=-32; O5=16}
+        foreach ($address in 'G5','I5','K5','M5','N5','O5') {
+            $cell = $row.c | Where-Object r -eq $address
+            Check (([double]$cell.v * 1MB) -eq $expected[$address]) "nonzero MB values preserved at $address"
+        }
+        $rd = New-Object IO.StreamReader($book.GetEntry('xl/worksheets/sheet1.xml').Open())
+        try { $summaryText = $rd.ReadToEnd() } finally { $rd.Dispose() }
+        Check ($summaryText -like '*初回 16 バイト*中間 64 バイト*+48 バイト*最終 32 バイト*-32 バイト*+16 バイト*') 'three-point summary shows both signed changes'
+        $rd = New-Object IO.StreamReader($book.GetEntry('xl/styles.xml').Open())
+        try { $styles = $rd.ReadToEnd() } finally { $rd.Dispose() }
+        Check ($styles.Contains('+#,##0.00####;-#,##0.00####;0.00')) 'Excel displays changes down to one byte'
+    } finally { $book.Dispose() }
+    $summary = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($series, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+    Check ($summary.baselineTotalBytes -eq 16 -and $summary.duringTotalBytes -eq 64 -and $summary.finalTotalBytes -eq 32 -and
+        $summary.netHeapGrowthBytes -eq ($summary.deltaBeforeToDuringBytes + $summary.deltaDuringToAfterBytes)) 'exact byte totals agree with both interval changes'
     & $com {
+        if ((ConvertTo-MbValue -32) * 1MB -ne -32) { throw 'Small negative COM delta was rounded to zero' }
         $cell = [pscustomobject]@{ Value2 = $null }
         $wrapped = [psobject]::AsPSObject([long]1234)
         Set-ExcelCellValueSafe -TargetRange $cell -Value $wrapped

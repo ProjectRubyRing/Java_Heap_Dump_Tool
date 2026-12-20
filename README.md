@@ -24,6 +24,7 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
 2. **試験前・中・後の時系列比較＆リークスコア判定 (0〜100 点)**
    - HPROF 複数時点、ヒストグラム複数時点、または **ヒストグラム多点＋HPROF 数点のハイブリッド入力** に対応。
    - **試験前 (Before)・試験後 (After) の 2 ファイルだけ** でも「2時点比較モード」で分析できます（[後述](#2ファイル-before--after-だけで分析する)）。
+   - **ファイル名に `before` または `after` と日時が入った同じ形式の3件**は、[日時順の3点比較](#ファイル名の日時順で3点の推移を確認する)ができます。中間ファイルを `during` に変更する必要はありません。
    - **試験後残存率 (`Unreclaimed Ratio = (After - Before) / (During Peak - Before)`、算出値は 0.0〜2.0 にクランプ)** と **単調増加率** を使い、一時的な増加と継続的な増加を見分ける手掛かりを示します。During Peak が Before 以下で分母が成立しない場合や、対象クラスに During データがない場合は算出不能として **N/A** 表示になります（擬似的な 100% は出しません）。
    - 時系列の **試験後所見・Retained Size・GC Root 経路には After の HPROF** を使用します。Before / During しかない場合は履歴として監査表に残し、試験後の保持量は Excel で `N/A`、JSON で `null` になります。保持量の差分には比較可能な Before と After のグラフが必要です。
    - ヒストグラムの Total 行の欠落・合計不一致・不正なクラス行・見出しの重複を検出すると解析を中止します。件数とバイト数は桁区切りなし、または 3 桁ごとにコンマで区切った整数を受け付けます。入力を再取得してから比較してください。欠けた行を「インスタンス 0」として採点しません。
@@ -187,6 +188,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 - `heap_histogram_before_<YYYYMMDD_HHMMSS>.txt`（`.txt.gz` 可）
 - `heap_histogram_after_<YYYYMMDD_HHMMSS>.txt`（`.txt.gz` 可）
 
+`after_20261215_110000.txt` のように、`histo` がなくても `before` または `after` と日時を含むヒストグラムは候補に含めます（`.txt`、`.txt.gz`、`.histo`、`.log`）。選択したファイルは展開後に内容を検査します。通常のログも同じ命名規則を使っている場合は、選択画面か `-ZipEntryPaths` で対象を絞ってください。
+
 **対応する ZIP 内フォルダ構成**
 
 - 原則として取得元フォルダごとに分析します。同じ形式の Before 同士または After 同士の 2 件と、日時付きの Before / After 3 件は、別フォルダ間の参考比較もできます。ZIP と外部ファイルは混在できません。
@@ -217,20 +220,33 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 ## ファイル名の日時順で3点の推移を確認する
 
-**同じ形式の3ファイル**にそれぞれ `before` または `after` と日時が含まれていれば、古い順に **Before → During → After** として比較します。3件とも同じラベルでも、両方のラベルが混在していても使えます。ここでの During は2番目の計測を表します。試験中やピークに採取したとは限らないため、残存率やリーク判定を読む際は採取条件を確認してください。
+**同じ形式の3ファイル**にそれぞれ `before` または `after` と日時が含まれていれば、ファイル名の日時が古い順に **Before（初回）→ During（中間）→ After（最終）** として比較します。大文字・小文字の違い、指定順、ファイルの更新日時は問いません。3件とも同じラベルでも、両方のラベルが混在していても使えます。During は2回目の計測です。負荷のピークに採取したとは限りません。
+
+例えば、次の3件を同じフォルダに入れて実行します。日時は同じ時刻基準でそろえてください。ツールはファイル名の日時を UTC として扱います。
+
+| ファイル名 | 比較上の役割 | 総ヒープの例 | 直前からの増減 |
+|---|---|---:|---:|
+| `heap_after_20261214_235000.hprof` | Before（初回） | 10 MB | — |
+| `heap_before_20261215_001000.hprof` | During（中間） | 16 MB | +6 MB |
+| `heap_after_20261215_003000.hprof.gz` | After（最終） | 12 MB | −4 MB |
+
+この例では、最終時点で初回より 2 MB 増えています。残存率は（12 − 10）÷（16 − 10）で約 33.3% です。
 
 ```powershell
-# 指定順やラベルにかかわらず、12月14日 23:50 → 12月15日 00:10 → 00:30 の順に比較
+# フォルダ内の3件を自動判定
+.\Analyze-HeapDumps.ps1 -InputDir .\dumps\run01 -ExcelEngine OpenXml -ExportJsonSummary
+
+# 同じ3件を個別に選ぶ場合（PowerShell から実行）
 .\Analyze-HeapDumps.ps1 `
-    -BeforeFiles .\heap_before_20261215_001000.hprof `
-    -AfterFiles .\heap_after_20261215_003000.hprof.gz,.\heap_after_20261214_235000.hprof `
+    -BeforeFiles .\dumps\run01\heap_before_20261215_001000.hprof `
+    -AfterFiles .\dumps\run01\heap_after_20261215_003000.hprof.gz,.\dumps\run01\heap_after_20261214_235000.hprof `
     -ExcelEngine OpenXml -ExportJsonSummary
 ```
 
 - HPROF 3件またはヒストグラム3件を選びます。GUI の同じ欄に3件追加する方法、対象の3件を入れた `-InputDir`、マニフェスト、ZIP 選択にも対応します。2件の比較や、HPROF とヒストグラムを併用した2時点の比較は従来どおりです。
 - 日時書式は下記の2件比較と共通です。日時の一部が欠けている場合、不正な日時や同時刻がある場合、指定された `captureGroup` が異なる場合は中止します。採取時刻との順序の食い違いは警告し、ファイル名の日時を優先します。3件とも日時のない場合は従来のフェーズ判定を使います。
-- Excel のシート 01 に総ヒープの推移、03 にクラスごとの3点の値・前半差分・後半差分・全体の純増、08 に元ファイル名と時刻の出典を表示します。例えば 10 → 16 → 12 MB なら、前半は +6 MB、後半は −4 MB、全体は +2 MB です。
-- `-ExportJsonSummary` では `comparisonMode` が `TIME_SERIES` となり、`duringSnapshot`、`duringTotalMB`、`deltaBeforeToDuringBytes`、`deltaDuringToAfterBytes` が加わります。コンソールでも中間ファイルと区間ごとの増減を確認できます。
+- Excel のシート 01 に総ヒープの推移と区間ごとの増減、03 にクラスごとの計測値と差分、08 に元ファイル名と時刻の出典を表示します。シート 03 は初回・中間・最終のうち最も大きい使用量でクラスを並べます。小さな差分も確認できるよう、MB の値は小数点以下最大6桁まで表示します。
+- `-ExportJsonSummary` では `comparisonMode` が `TIME_SERIES` となり、`duringSnapshot`、`duringTotalMB`、`deltaBeforeToDuringBytes`、`deltaDuringToAfterBytes` が加わります。正確なバイト数は `baselineTotalBytes`、`duringTotalBytes`、`finalTotalBytes`、`netHeapGrowthBytes`（最終 − 初回）で確認できます。従来の MB 項目は小数点以下2桁に丸めた値です。
 - ZIP 内で取得元フォルダをまたぐ3件を明示選択すると、参考差分（`INDEPENDENT_SERIES`）のみを出力します。リーク判定・残存率・単調増加率と MAT・jhat の追加分析は行いません。
 - HPROF 3件で MAT または jhat を指定すると、各ツールで中間ダンプの単体解析結果を再利用し、前半と後半の結果をツールごとに1シートにまとめます。
 

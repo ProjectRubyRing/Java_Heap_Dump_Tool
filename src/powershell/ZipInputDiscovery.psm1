@@ -225,7 +225,8 @@ function Resolve-ZipHeapDumpFileNameFallback {
         $srcType = 'HPROF'
     }
     elseif (($low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or $low.EndsWith('.histo') -or $low.EndsWith('.log')) -and
-            ($low -match 'histo')) {
+            ($low -match 'histo' -or ($low -match '(before|after)' -and $low -match $script:SnapshotTimestampPattern))) {
+        # The extracted files still have to pass the same content checks as -InputDir.
         $srcType = 'HISTOGRAM'
     }
     else {
@@ -426,9 +427,9 @@ function Invoke-ZipArchiveScan {
         if (-not $preferred) {
             $metadata = Resolve-ZipHeapDumpFileNameFallback -FileName $fileName -NormalizedDirPath $localDir
             if ($null -eq $metadata) { continue }
-            # A dated Before/After with separators is selectable alongside a
-            # standard name, even when the archive has at least one strict match.
-            $preferred = $null -ne $metadata.TimestampUtc -and $fileName -match '(before|after)'
+            # Keep invalid dates visible too. Dropping one here could turn a
+            # malformed triple into a valid-looking pair before date validation.
+            $preferred = $fileName -match '(before|after)' -and $fileName -match $script:SnapshotTimestampPattern
         }
 
         $itemObj = [PSCustomObject]@{
@@ -667,6 +668,22 @@ function Find-ZipHeapDumpTargets {
 
             return $gList.ToArray()
         }
+
+        # A missing date must be diagnosed together with the dated files in the same
+        # folder. Do not let an undated file create a new preferred group on its own.
+        $includeUndated = {
+            param($Preferred, $Fallback)
+            foreach ($dir in $Fallback.Keys) {
+                if (-not $Preferred.ContainsKey($dir)) { continue }
+                foreach ($item in $Fallback[$dir]) {
+                    if ($item.Phase -in @('Before','After') -and $item.FileName -match $item.Phase) {
+                        $Preferred[$dir].Add($item)
+                    }
+                }
+            }
+        }
+        & $includeUndated $strictHprofByDir $fallbackHprofByDir
+        & $includeUndated $strictHistoByDir $fallbackHistoByDir
 
         # まず標準命名規則 (heap_before_YYYYMMDD_HHMMSS.hprof 等) で探索
         $groupList = @(& $buildGroups $strictHprofByDir $strictHistoByDir $false)

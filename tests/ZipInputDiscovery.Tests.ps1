@@ -588,6 +588,32 @@ $pathDump = 'front/taskB/perf/heap_after_20261215_110000.hprof'
 $pathTie = 'front/taskB/perf/heap_histogram_after_20261214_100000.txt'
 $histSmall = "num #instances #bytes class name`n1: 1 16 com.example.Payload`nTotal 1 16`n"
 $histLarge = "num #instances #bytes class name`n1: 1 16000000 com.example.Payload`nTotal 1 16000000`n"
+$plainZip = Join-Path $tmpRoot 'plain-text-triple.zip'
+$plainOut = Join-Path $tmpRoot 'plain-text-triple.xlsx'
+$plainEntries = @(
+    @{Name='task/perf/z_AFTER_20261231_235000.txt';Text=$histSmall},
+    @{Name='task/perf/aBefore_2027-01-01_00-10-00.txt';Text=$histLarge},
+    @{Name='task/perf/heap_histogram_after_20270101_003000.txt';Text=$histSmall},
+    @{Name='task/perf/readme.txt';Text='unrelated'}
+)
+New-TestZip -ZipPath $plainZip -Entries $plainEntries
+& $mainScript -ZipPath $plainZip -NoDialog -ExcelEngine OpenXml -ExportJsonSummary -NoCharts -OutputPath $plainOut | Out-Null
+$plain = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($plainOut, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+Test-Case 'ZIP mixes plain dated text histograms with standard names without losing the middle measurement' {
+    $plain.comparisonMode -eq 'TIME_SERIES' -and $plain.beforeSnapshot.zipEntry -eq $plainEntries[0].Name -and
+    $plain.duringSnapshot.zipEntry -eq $plainEntries[1].Name -and $plain.afterSnapshot.zipEntry -eq $plainEntries[2].Name -and
+    $plain.deltaBeforeToDuringBytes -eq 15999984 -and $plain.deltaDuringToAfterBytes -eq -15999984
+}
+foreach ($badName in 'aBefore_2027-02-30_00-10-00.txt', 'heap_histogram_before.txt') {
+    $plainEntries[1].Name = "task/perf/$badName"
+    New-TestZip -ZipPath $plainZip -Entries $plainEntries
+    Test-Case "ZIP must not drop a measurement with a missing or invalid date ($badName)" {
+        $out = Join-Path $tmpRoot "$badName.xlsx"
+        try { & $mainScript -ZipPath $plainZip -NoDialog -ExcelEngine OpenXml -OutputPath $out | Out-Null }
+        catch { return $_.Exception.Message -like '*日時が不正*' -and -not (Test-Path -LiteralPath $out) }
+        return $false
+    }
+}
 New-TestZip -ZipPath $zipPair -Entries @(
     @{Name=$pathNew;Text=$histLarge}, @{Name=$pathOld;Text=$histSmall},
     @{Name=$pathBefore;Text=$histSmall}, @{Name=$pathBeforeNew;Text=$histLarge},

@@ -54,7 +54,7 @@ function ConvertTo-ExcelBgrColor {
 
 function ConvertTo-MbValue {
     param([long]$Bytes)
-    return [Math]::Round(([double]$Bytes / $script:XL_MB), 2)
+    return [double]$Bytes / $script:XL_MB
 }
 
 function Protect-ExcelCellText {
@@ -853,17 +853,17 @@ function Export-HeapAnalysisExcelCom {
             Release-ComObjectSafe $c4a; Release-ComObjectSafe $c4b; Release-ComObjectSafe $c5a; Release-ComObjectSafe $c5b
         }
 
-        # Row 6: 分析モード注記 (2時点 Before/After 比較など)。通常の時系列入力では出力しない。
-        if ((Get-ComSafeCount $Report.AnalysisNotes) -gt 0) {
+        $notes = [JavaHeapDumpTool.ReportText]::SummaryNotes($Report)
+        if ($notes.Length -gt 0) {
             $noteRng = $ws01.Range('A6:J6')
             $noteRng.Merge()
-            Set-ExcelCellValueSafe -TargetRange $noteRng -Value (Protect-ExcelCellText ('【分析モード注記】 ' + [string]::Join(' / ', [string[]]@($Report.AnalysisNotes))))
+            Set-ExcelCellValueSafe -TargetRange $noteRng -Value (Protect-ExcelCellText $notes)
             $noteFnt = $noteRng.Font; $noteFnt.Name = $FontName; $noteFnt.Size = 9.5; $noteFnt.Color = ConvertTo-ExcelBgrColor '#1F1F1F'
             $noteRng.WrapText = $true
             $noteRng.VerticalAlignment = $script:XL_VALIGN_CENTER
             $noteInt = $noteRng.Interior; $noteInt.Color = ConvertTo-ExcelBgrColor '#EDEDED'
             $noteBdr = $noteRng.Borders; $noteBdr.LineStyle = $script:XL_CONTINUOUS; $noteBdr.Color = ConvertTo-ExcelBgrColor '#BDBDBD'
-            $row6 = $ws01.Rows.Item(6); $row6.RowHeight = 46
+            $row6 = $ws01.Rows.Item(6); $row6.RowHeight = [JavaHeapDumpTool.ReportText]::SummaryNoteHeight($notes)
             Release-ComObjectSafe $row6; Release-ComObjectSafe $noteBdr; Release-ComObjectSafe $noteInt; Release-ComObjectSafe $noteFnt; Release-ComObjectSafe $noteRng
         }
 
@@ -942,7 +942,7 @@ function Export-HeapAnalysisExcelCom {
             $tr = Write-ExcelBulkMatrix -Sheet $ws01 -StartRow $trendStart -StartCol 1 -Matrix $mat -FontName $FontName
             Release-ComObjectSafe $tr
             $trendEnd = $trendStart + $sCount - 1
-            $ws01.Range("D${trendStart}:H${trendEnd}").NumberFormat = '#,##0.00'
+            $ws01.Range("D${trendStart}:H${trendEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws01.Range("I${trendStart}:I${trendEnd}").NumberFormat = '#,##0'
             Set-ExcelZebraShading -Sheet $ws01 -StartRow $trendStart -EndRow $trendEnd -LastCol 11
             $r01 = $trendEnd + 1
@@ -963,8 +963,8 @@ function Export-HeapAnalysisExcelCom {
             Release-ComObjectSafe $tr2
             $topEnd = $topStart + $topN - 1
             $ws01.Range("C${topStart}:C${topEnd}").NumberFormat = '#,##0'
-            $ws01.Range("E${topStart}:E${topEnd}").NumberFormat = '+#,##0.00;-#,##0.00;0.00'
-            $ws01.Range("F${topStart}:I${topEnd}").NumberFormat = '#,##0.00'
+            $ws01.Range("E${topStart}:E${topEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeDeltaFormat
+            $ws01.Range("F${topStart}:I${topEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws01.Range("J${topStart}:J${topEnd}").NumberFormat = '0.0%'
             Add-ExcelRiskConditionalFormatting -Sheet $ws01 -Col 4 -StartRow $topStart -EndRow $topEnd
             Set-ExcelZebraShading -Sheet $ws01 -StartRow $topStart -EndRow $topEnd -LastCol 10
@@ -1114,11 +1114,11 @@ function Export-HeapAnalysisExcelCom {
 
             $ws02.Range("A5:A${r02End}").NumberFormat = '#,##0'
             $ws02.Range("C5:C${r02End}").NumberFormat = '#,##0'
-            $ws02.Range("G5:I${r02End}").NumberFormat = '#,##0.00'
-            $ws02.Range("J5:J${r02End}").NumberFormat = '+#,##0.00;-#,##0.00;0.00'
+            $ws02.Range("G5:I${r02End}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
+            $ws02.Range("J5:J${r02End}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeDeltaFormat
             $ws02.Range("K5:K${r02End}").NumberFormat = '+#,##0;-#,##0;0'
             $ws02.Range("L5:N${r02End}").NumberFormat = '0.0%'
-            $ws02.Range("O5:O${r02End}").NumberFormat = '#,##0.00'
+            $ws02.Range("O5:O${r02End}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws02.Range("P5:P${r02End}").NumberFormat = '0.0%'
             $ws02.Range("Q5:R${r02End}").WrapText = $true
 
@@ -1164,11 +1164,11 @@ function Export-HeapAnalysisExcelCom {
             for ($s = 0; $s -lt $sCount; $s++) {
                 $mbCol = 7 + ($s * 2)
                 $inCol = 8 + ($s * 2)
-                $ws03.Range($ws03.Cells.Item(5, $mbCol), $ws03.Cells.Item($r03End, $mbCol)).NumberFormat = '#,##0.00'
+                $ws03.Range($ws03.Cells.Item(5, $mbCol), $ws03.Cells.Item($r03End, $mbCol)).NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
                 $ws03.Range($ws03.Cells.Item(5, $inCol), $ws03.Cells.Item($r03End, $inCol)).NumberFormat = '#,##0'
             }
             $dBase = 7 + ($sCount * 2)
-            $ws03.Range($ws03.Cells.Item(5, $dBase), $ws03.Cells.Item($r03End, $dBase + 2)).NumberFormat = '+#,##0.00;-#,##0.00;0.00'
+            $ws03.Range($ws03.Cells.Item(5, $dBase), $ws03.Cells.Item($r03End, $dBase + 2)).NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeDeltaFormat
             $ws03.Range($ws03.Cells.Item(5, $dBase + 3), $ws03.Cells.Item($r03End, $dBase + 4)).NumberFormat = '0.0%'
             Add-ExcelRiskConditionalFormatting -Sheet $ws03 -Col 1 -StartRow 5 -EndRow $r03End
             Add-ExcelDataBarSafe -Sheet $ws03 -Col ($dBase + 2) -StartRow 5 -EndRow $r03End -BarHexColor '#525252'
@@ -1219,7 +1219,7 @@ function Export-HeapAnalysisExcelCom {
             $r04End = 4 + $n04
             $rng04 = Write-ExcelBulkMatrix -Sheet $ws04 -StartRow 5 -StartCol 1 -Matrix $mat4 -FontName $FontName
             Release-ComObjectSafe $rng04
-            $ws04.Range("F5:G${r04End}").NumberFormat = '#,##0.00'
+            $ws04.Range("F5:G${r04End}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws04.Range("H5:H${r04End}").NumberFormat = '0.0%'
             $ws04.Range("J5:J${r04End}").NumberFormat = '#,##0'
             $ws04.Range("K5:M${r04End}").WrapText = $true
@@ -1271,7 +1271,7 @@ function Export-HeapAnalysisExcelCom {
             $rngCl = Write-ExcelBulkMatrix -Sheet $ws05 -StartRow $r05 -StartCol 1 -Matrix $matCl -FontName $FontName
             Release-ComObjectSafe $rngCl
             $ws05.Range("F${r05}:G${clEnd}").NumberFormat = '#,##0'
-            $ws05.Range("H${r05}:I${clEnd}").NumberFormat = '#,##0.00'
+            $ws05.Range("H${r05}:I${clEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws05.Range("J${r05}:J${clEnd}").NumberFormat = '0.0%'
             $ws05.Range("K${r05}:K${clEnd}").WrapText = $true
             Set-ExcelZebraShading -Sheet $ws05 -StartRow $r05 -EndRow $clEnd -LastCol 11
@@ -1303,9 +1303,9 @@ function Export-HeapAnalysisExcelCom {
             $rngL = Write-ExcelBulkMatrix -Sheet $ws05 -StartRow $r05 -StartCol 1 -Matrix $matL -FontName $FontName
             Release-ComObjectSafe $rngL
             $ws05.Range("B${r05}:C${lEnd}").NumberFormat = '#,##0'
-            $ws05.Range("D${r05}:D${lEnd}").NumberFormat = '#,##0.00'
+            $ws05.Range("D${r05}:D${lEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws05.Range("E${r05}:E${lEnd}").NumberFormat = '0.0%'
-            $ws05.Range("F${r05}:F${lEnd}").NumberFormat = '#,##0.00'
+            $ws05.Range("F${r05}:F${lEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $r05 = $lEnd + 2
         }
         else {
@@ -1335,9 +1335,9 @@ function Export-HeapAnalysisExcelCom {
             $rngP = Write-ExcelBulkMatrix -Sheet $ws05 -StartRow $r05 -StartCol 1 -Matrix $matP -FontName $FontName
             Release-ComObjectSafe $rngP
             $ws05.Range("C${r05}:D${pEnd}").NumberFormat = '#,##0'
-            $ws05.Range("E${r05}:E${pEnd}").NumberFormat = '#,##0.00'
+            $ws05.Range("E${r05}:E${pEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws05.Range("F${r05}:F${pEnd}").NumberFormat = '0.0%'
-            $ws05.Range("G${r05}:G${pEnd}").NumberFormat = '#,##0.00'
+            $ws05.Range("G${r05}:G${pEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             Set-ExcelZebraShading -Sheet $ws05 -StartRow $r05 -EndRow $pEnd -LastCol 7
         }
         else {
@@ -1381,7 +1381,7 @@ function Export-HeapAnalysisExcelCom {
             $sEnd = $r06 + $nS - 1
             $rngS = Write-ExcelBulkMatrix -Sheet $ws06 -StartRow $r06 -StartCol 1 -Matrix $matS -FontName $FontName
             Release-ComObjectSafe $rngS
-            $ws06.Range("H${r06}:I${sEnd}").NumberFormat = '#,##0.00'
+            $ws06.Range("H${r06}:I${sEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws06.Range("J${r06}:J${sEnd}").NumberFormat = '0.0%'
             $ws06.Range("K${r06}:K${sEnd}").WrapText = $true
             Add-ExcelDataBarSafe -Sheet $ws06 -Col 9 -StartRow $r06 -EndRow $sEnd -BarHexColor '#525252'
@@ -1421,7 +1421,7 @@ function Export-HeapAnalysisExcelCom {
             Release-ComObjectSafe $rngC
             $ws06.Range("D${r06}:E${cEnd}").NumberFormat = '#,##0'
             $ws06.Range("F${r06}:F${cEnd}").NumberFormat = '0.0%'
-            $ws06.Range("G${r06}:G${cEnd}").NumberFormat = '#,##0.00'
+            $ws06.Range("G${r06}:G${cEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws06.Range("H${r06}:H${cEnd}").NumberFormat = '0.0%'
             $ws06.Range("I${r06}:K${cEnd}").WrapText = $true
             Set-ExcelZebraShading -Sheet $ws06 -StartRow $r06 -EndRow $cEnd -LastCol 11
@@ -1465,7 +1465,7 @@ function Export-HeapAnalysisExcelCom {
             $tlEnd = $r07 + $nTl - 1
             $rngTl = Write-ExcelBulkMatrix -Sheet $ws07 -StartRow $r07 -StartCol 1 -Matrix $matTl -FontName $FontName
             Release-ComObjectSafe $rngTl
-            $ws07.Range("G${r07}:G${tlEnd}").NumberFormat = '#,##0.00'
+            $ws07.Range("G${r07}:G${tlEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws07.Range("I${r07}:I${tlEnd}").WrapText = $true
             Add-ExcelRiskConditionalFormatting -Sheet $ws07 -Col 1 -StartRow $r07 -EndRow $tlEnd
             Set-ExcelZebraShading -Sheet $ws07 -StartRow $r07 -EndRow $tlEnd -LastCol 9
@@ -1500,7 +1500,7 @@ function Export-HeapAnalysisExcelCom {
             $rngJ = Write-ExcelBulkMatrix -Sheet $ws07 -StartRow $r07 -StartCol 1 -Matrix $matJ -FontName $FontName
             Release-ComObjectSafe $rngJ
             $ws07.Range("D${r07}:D${jEnd}").NumberFormat = '#,##0'
-            $ws07.Range("E${r07}:G${jEnd}").NumberFormat = '#,##0.00'
+            $ws07.Range("E${r07}:G${jEnd}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws07.Range("H${r07}:I${jEnd}").WrapText = $true
             Add-ExcelRiskConditionalFormatting -Sheet $ws07 -Col 1 -StartRow $r07 -EndRow $jEnd
             Set-ExcelZebraShading -Sheet $ws07 -StartRow $r07 -EndRow $jEnd -LastCol 9
@@ -1544,10 +1544,10 @@ function Export-HeapAnalysisExcelCom {
             $r08End = 4 + $sCount
             $rng8 = Write-ExcelBulkMatrix -Sheet $ws08 -StartRow 5 -StartCol 1 -Matrix $mat8 -FontName $FontName
             Release-ComObjectSafe $rng8
-            $ws08.Range("F5:F${r08End}").NumberFormat = '#,##0.00'
+            $ws08.Range("F5:F${r08End}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws08.Range("H5:H${r08End}").WrapText = $true
             $ws08.Range("I5:I${r08End}").NumberFormat = '#,##0'
-            $ws08.Range("J5:K${r08End}").NumberFormat = '#,##0.00'
+            $ws08.Range("J5:K${r08End}").NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             $ws08.Range("L5:L${r08End}").NumberFormat = '#,##0'
             $ws08.Range("N5:N${r08End}").WrapText = $true
 
@@ -1562,8 +1562,8 @@ function Export-HeapAnalysisExcelCom {
             $sumFnt = $sumRng.Font; $sumFnt.Name = $FontName; $sumFnt.Bold = $true; $sumFnt.Color = ConvertTo-ExcelBgrColor '#171717'
             $sumInt = $sumRng.Interior; $sumInt.Color = ConvertTo-ExcelBgrColor '#E5E5E5'
             $sumBdr = $sumRng.Borders; $sumBdr.LineStyle = $script:XL_CONTINUOUS; $sumBdr.Color = ConvertTo-ExcelBgrColor '#BDBDBD'
-            $rF = $ws08.Range("F${sumRow}:F${sumRow}"); $rF.NumberFormat = '#,##0.00'
-            $rJK = $ws08.Range("J${sumRow}:K${sumRow}"); $rJK.NumberFormat = '#,##0.00'
+            $rF = $ws08.Range("F${sumRow}:F${sumRow}"); $rF.NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
+            $rJK = $ws08.Range("J${sumRow}:K${sumRow}"); $rJK.NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
             Release-ComObjectSafe $rJK; Release-ComObjectSafe $rF
             Release-ComObjectSafe $sumBdr; Release-ComObjectSafe $sumInt; Release-ComObjectSafe $sumFnt; Release-ComObjectSafe $sumRng
         }
@@ -1728,7 +1728,7 @@ function Export-HeapAnalysisExcelCom {
                 $susRng.VerticalAlignment = $script:XL_VALIGN_CENTER
                 $susBdr = $susRng.Borders; $susBdr.LineStyle = $script:XL_CONTINUOUS; $susBdr.Weight = $script:XL_THIN; $susBdr.Color = ConvertTo-ExcelBgrColor '#D4D4D4'
                 $susD = $ws10.Range("D${susStart}:D${susEnd}"); $susD.NumberFormat = '0.0%'
-                $susE = $ws10.Range("E${susStart}:E${susEnd}"); $susE.NumberFormat = '#,##0.00'
+                $susE = $ws10.Range("E${susStart}:E${susEnd}"); $susE.NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
                 Set-ExcelZebraShading -Sheet $ws10 -StartRow $susStart -EndRow $susEnd -LastCol 8
                 Add-ExcelRiskConditionalFormatting -Sheet $ws10 -Col 2 -StartRow $susStart -EndRow $susEnd
                 Release-ComObjectSafe $susE; Release-ComObjectSafe $susD
@@ -1789,8 +1789,8 @@ function Export-HeapAnalysisExcelCom {
                     $cmpG = $ws10.Range("G${cmpStart}:G${cmpEnd}")
                     $cmpG.NumberFormat = '0.0%'
                 }
-                $cmpDE.NumberFormat = '#,##0.00'
-                $cmpF.NumberFormat = '+#,##0.00;-#,##0.00;0.00'
+                $cmpDE.NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeFormat
+                $cmpF.NumberFormat = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::SizeDeltaFormat
                 Set-ExcelZebraShading -Sheet $ws10 -StartRow $cmpStart -EndRow $cmpEnd -LastCol 8
                 Release-ComObjectSafe $cmpG; Release-ComObjectSafe $cmpF; Release-ComObjectSafe $cmpDE; Release-ComObjectSafe $cmpA; Release-ComObjectSafe $cmpRng
             }

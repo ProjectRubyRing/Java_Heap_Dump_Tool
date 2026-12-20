@@ -109,10 +109,11 @@ function Get-XlsxSheetXml {
 
 function Get-XlsxCellText {
     param([string]$SheetXml, [string]$CellRef)
-    $m = [regex]::Match($SheetXml, ('<c r="{0}"[^>]*>(.*?)</c>' -f $CellRef))
+    # The summary notes and column headings can contain embedded line breaks.
+    $m = [regex]::Match($SheetXml, ('(?s)<c r="{0}"[^>]*>(.*?)</c>' -f $CellRef))
     if (-not $m.Success) { return $null }
     $inner = $m.Groups[1].Value
-    $t = [regex]::Match($inner, '<t[^>]*>(.*?)</t>')
+    $t = [regex]::Match($inner, '(?s)<t[^>]*>(.*?)</t>')
     if ($t.Success) { return $t.Groups[1].Value }
     $v = [regex]::Match($inner, '<v>(.*?)</v>')
     if ($v.Success) { return $v.Groups[1].Value }

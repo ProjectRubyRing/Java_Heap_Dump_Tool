@@ -92,6 +92,12 @@ try {
             ($r.analysisNotes -join ' ') -like "*元ラベルは両方 $phase*ファイル名の日時*") "$phase year boundary and delta"
         $r = Invoke-Case "$phase-conflict" @((New-Entry $new $phase $before),(New-Entry $old $phase $after))
         Check ($r.netHeapGrowthMB -eq 1 -and ($r.analysisNotes -join ' ') -like '*マニフェスト*順序が一致しない*') "$phase conflicting metadata is disclosed"
+        $r = Invoke-Case "$phase-agree" @((New-Entry $new $phase $after),(New-Entry $old $phase $before))
+        Check ($r.beforeSnapshot.timestampSource -eq 'FileName' -and $r.afterSnapshot.timestampSource -eq 'FileName' -and
+            ([datetime]$r.beforeSnapshot.timestampUtc).ToUniversalTime().Year -eq 2026 -and
+            ([datetime]$r.afterSnapshot.timestampUtc).ToUniversalTime().Year -eq 2027 -and
+            ([datetime]$r.beforeSnapshot.acquisitionTimestampUtc).ToUniversalTime() -eq $before -and
+            ($r.analysisNotes -join ' ') -notmatch '採取時刻を照合できない|採取時刻を確認できません|順序が一致しない') "$phase pair uses filename times even when metadata agrees on order"
         $last = Join-Path $dir ("last_{0}_20270101_0010.txt" -f $phase)
         [IO.File]::WriteAllLines($last, @('num #instances #bytes class name', '1: 1 524304 example.Payload', 'Total 1 524304'))
         foreach ($three in @(@{InputDir=$dir}, @{BeforeFiles=@($last,$new,$old)})) {
@@ -112,6 +118,11 @@ try {
             try { Get-SnapshotInputs -InputDir $dir | Out-Null }
             catch { $failed = $_.Exception.Message -like "*3時点*$newName*" }
             Check $failed 'an unreadable middle histogram cannot silently turn a dated triple into a pair'
+            [IO.File]::WriteAllText((Join-Path $dir 'readme.txt'), 'unrelated')
+            $failed = $false
+            try { Get-SnapshotInputs -InputDir $dir | Out-Null }
+            catch { $failed = $_.Exception.Message -like "*3時点*$newName*" }
+            Check $failed 'unrelated files cannot mask a damaged middle histogram'
             Copy-Item -LiteralPath $last -Destination $new -Force
         }
         $tie = Join-Path $dir "tie_${phase}_20270101_0000.txt"

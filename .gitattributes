@@ -1,3 +1,5 @@
 # Windows PowerShell sources include files stored with CRLF in the index.
 *.ps1  whitespace=cr-at-eol
 *.psm1 whitespace=cr-at-eol
+# Keep scripts executable when copied from a Windows checkout into a Linux container.
+*.sh text eol=lf

@@ -214,7 +214,9 @@ function Get-SnapshotInputs {
         [switch]$Recurse,
         [psobject]$PhaseConfig = $null,
         # Files to include without an explicit phase (phase inferred like -InputDir files)
-        [string[]]$UnlabeledFiles = @()
+        [string[]]$UnlabeledFiles = @(),
+        # CLI validation uses the same manifest and directory enumeration as discovery.
+        [switch]$ValidateRequestedFiles
     )
 
     $bpVal = Get-OptionalJsonValue -Object $PhaseConfig -Name 'beforePatterns'
@@ -226,17 +228,24 @@ function Get-SnapshotInputs {
 
     $items = New-Object System.Collections.ArrayList
     $seenPaths = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+    $skippedExplicit = New-Object 'System.Collections.Generic.List[string]'
 
     $addEntry = {
-        param([string]$Path, [string]$ExplicitPhase, [string]$ExplicitId, [Nullable[DateTime]]$ExplicitTs, [int]$ManualOrder, [string]$CaptureGroup, [bool]$IsFromManifest = $false)
+        param([string]$Path, [string]$ExplicitPhase, [string]$ExplicitId, [Nullable[DateTime]]$ExplicitTs, [int]$ManualOrder, [string]$CaptureGroup, [bool]$IsFromManifest = $false, [switch]$FromDirectory)
         if (-not (Test-Path -LiteralPath $Path)) {
             throw "入力ファイルが存在しません: $Path"
         }
         $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
-        if (-not $seenPaths.Add($full)) { return }
+        if (-not $seenPaths.Add($full)) {
+            if ($ValidateRequestedFiles -and -not $FromDirectory) {
+                throw "同一のファイルが複数回指定されています: $full。各時点に異なるファイルを指定してください。"
+            }
+            return
+        }
 
         $srcType = Resolve-InputFileType -FilePath $full
         if ($null -eq $srcType) {
+            if (-not $FromDirectory) { $skippedExplicit.Add($full) }
             Write-Warning "未対応形式またはヒストグラムヘッダ未検出のためスキップします: $full"
             return
         }
@@ -345,8 +354,17 @@ function Get-SnapshotInputs {
         $candidates = Get-ChildItem @gciParams | Sort-Object FullName
         foreach ($fi in $candidates) {
             if (Test-IsSnapshotCandidateName -FileName $fi.Name) {
-                & $addEntry $fi.FullName '' '' $null 1000
+                & $addEntry $fi.FullName '' '' $null 1000 -FromDirectory
             }
+        }
+    }
+
+    if ($ValidateRequestedFiles) {
+        if ($seenPaths.Count -ge 2 -and $items.Count -lt 2) {
+            throw ("指定された {0} 件のうち解析できる入力が {1} 件のため、比較できません。空ファイルや未対応の形式がないか、上の警告を確認してください。" -f $seenPaths.Count, $items.Count)
+        }
+        if ($skippedExplicit.Count -gt 0) {
+            throw "明示指定した入力ファイルを解析できません: $($skippedExplicit[0])。比較対象を置き換えずに中止します。"
         }
     }
 
@@ -360,7 +378,7 @@ function Get-SnapshotInputs {
 
     $sortedCount = Get-InputSafeCount $sorted
     # A damaged histogram in a dated set must not silently downgrade a directory run to two points.
-    if ($sortedCount -eq 2 -and $seenPaths.Count -eq 3 -and @($sorted | Where-Object {
+    if ($sortedCount -eq 2 -and $seenPaths.Count -gt 2 -and @($sorted | Where-Object {
         $_.SourceType -eq 'HISTOGRAM' -and $_.HasFileNameTimestamp -and $_.FileNamePhase -in @('Before','After') -and
         $_.FileName -match $_.FileNamePhase
     }).Count -eq 2) {

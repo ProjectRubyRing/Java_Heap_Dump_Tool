@@ -153,7 +153,7 @@ function Get-OptionalProp {
 function ConvertTo-SnapshotJson {
     # timestampUtc is the time that ordered the snapshot (null when the HPROF header was out of
     # range); timestampSource says where it came from; acquisitionTimestampUtc is the HPROF header
-    # or manifest time, kept when a same-label pair was ordered by the file name times.
+    # or manifest time, kept when a pair or triple was ordered by the file names.
     param($Snapshot, [hashtable]$ZipEntries)
     $epoch = [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
     $hasTime = $Snapshot.TimestampSource -ne 'Unknown' -and $Snapshot.TimestampUtc -gt $epoch
@@ -338,7 +338,7 @@ try {
         Write-Host ("ZIP アーカイブを走査しています: {0}" -f $effectiveZipPath) -ForegroundColor Cyan
         $zipDiscovery = Find-ZipHeapDumpTargets -ZipPath $effectiveZipPath
         if ((Get-SafeCount $zipDiscovery.AllItems) -eq 0) {
-            throw ("ZIP 内に解析対象ファイルが見つかりませんでした: {0}。対象パターン: heap_before_YYYYMMDD_HHMMSS.hprof / heap_after_YYYYMMDD_HHMMSS.hprof および同一起点フォルダ内の heap_histogram_before_YYYYMMDD_HHMMSS.txt / heap_histogram_after_YYYYMMDD_HHMMSS.txt" -f $zipDiscovery.ZipPath)
+            throw ("ZIP 内に解析対象ファイルが見つかりませんでした: {0}。HPROF またはヒストグラムのファイル名と格納先を確認してください。例: heap_before_20261215_100000.hprof、after_20261215_110000.txt" -f $zipDiscovery.ZipPath)
         }
 
         Write-Host ("ZIP 内から {0} フォルダ / {1} ファイルを自動認識しました。" -f (Get-SafeCount $zipDiscovery.Groups), (Get-SafeCount $zipDiscovery.AllItems)) -ForegroundColor Green
@@ -388,20 +388,7 @@ try {
 
     $didStartWork = $true
 
-    # 同じファイルをマニフェスト・-BeforeFiles/-DuringFiles/-AfterFiles で 2 回以上指定した場合は、件数に関係なく止める
-    # (例: マニフェストの Before と After に同じ path、マニフェストの Before と -AfterFiles に同じファイル、
-    #  -BeforeFiles B -AfterFiles B に別のファイルを含む -InputDir を加えた場合。黙って片方を無視しない)
-    $dupFile = Find-DuplicateSnapshotPath `
-        -BeforeFiles $effectiveBeforeFiles `
-        -DuringFiles $effectiveDuringFiles `
-        -AfterFiles $effectiveAfterFiles `
-        -UnlabeledFiles $effectiveUnlabeledFiles `
-        -ManifestPath $effectiveManifestPath
-    if ($null -ne $dupFile) {
-        throw ("同一のファイルが Before と After (または複数フェーズ) に指定されています: {0}。Before/After 比較には異なる 2 ファイルが必要です。" -f $dupFile)
-    }
-
-    # 入力ファイル探索
+    # 探索と同時に明示指定の重複・読み飛ばしを検査し、同じマニフェストやフォルダの再読込を避ける。
     $phaseCfg = Get-OptionalProp -Object $cfg -Name 'phaseDetection'
     $inputs = @(Get-SnapshotInputs `
         -InputDir $effectiveInputDir `
@@ -411,6 +398,7 @@ try {
         -UnlabeledFiles $effectiveUnlabeledFiles `
         -ManifestPath $effectiveManifestPath `
         -Recurse:$effectiveRecurse `
+        -ValidateRequestedFiles `
         -PhaseConfig $phaseCfg)
 
     $inputCount = Get-SafeCount $inputs
@@ -420,34 +408,6 @@ try {
     if ($inputCount -eq 0) {
         throw '解析対象の .hprof / .hprof.gz または GC.class_histogram (.txt) ファイルが見つかりませんでした。-ZipPath / -InputDir または -BeforeFiles/-DuringFiles/-AfterFiles を指定してください。'
     }
-
-    # 解析候補を 2 件以上指定 (-BeforeFiles/-DuringFiles/-AfterFiles・-ManifestPath・-InputDir 内の候補ファイル) したのに
-    # 有効な入力が 1 件しか残らない場合は、比較できない理由を示して中止する
-    # (従来は単一スナップショット解析に黙って切り替わり、Before だけの結果が試験後の結果のように出力されていた)
-    $requestedFiles = @(Get-SnapshotCandidatePaths `
-        -InputDir $effectiveInputDir `
-        -BeforeFiles $effectiveBeforeFiles `
-        -DuringFiles $effectiveDuringFiles `
-        -AfterFiles $effectiveAfterFiles `
-        -UnlabeledFiles $effectiveUnlabeledFiles `
-        -ManifestPath $effectiveManifestPath `
-        -Recurse:$effectiveRecurse)
-# マニフェスト・明示指定どうしの重複は冒頭の Find-DuplicateSnapshotPath で止めている。
-# $requestedFiles は -InputDir 由来の重複だけ除去済み (同じファイルを明示指定と -InputDir の両方で指定しても 1 件)
-$requestedCount = Get-SafeCount $requestedFiles
-if ($requestedCount -ge 2 -and $inputCount -lt 2) {
-    throw ("指定された {0} 件のうち解析できる入力が {1} 件のみのため、Before/After 比較ができません。空ファイル・未対応形式・ヒストグラムヘッダ未検出のファイルがないか、上記の警告を確認してください。" -f $requestedCount, $inputCount)
-}
-
-# Never substitute an inferred endpoint when an explicitly requested file was skipped.
-$resolvedFiles = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
-foreach ($it in $inputs) { [void]$resolvedFiles.Add($it.FilePath) }
-$explicitFiles = @(Get-SnapshotRequestedPaths -BeforeFiles $effectiveBeforeFiles -DuringFiles $effectiveDuringFiles -AfterFiles $effectiveAfterFiles -UnlabeledFiles $effectiveUnlabeledFiles -ManifestPath $effectiveManifestPath)
-foreach ($path in $explicitFiles) {
-    if (-not $resolvedFiles.Contains($path)) {
-        throw "明示指定した入力ファイルを解析できません: $path。比較対象を置き換えずに中止します。"
-    }
-}
 
 Write-Host ("検出された入力スナップショット: {0} 件" -f $inputCount) -ForegroundColor Green
 for ($i = 0; $i -lt $inputCount; $i++) {
@@ -567,50 +527,37 @@ for ($i = 0; $i -lt $inputCount; $i++) {
 Write-Progress -Activity 'Java ヒープダンプ解析中' -Completed
 
 $orderNote = ''
-if ($inputs[0].IsDatedTriple) {
+$conflict = ''
+$datedPair = $inputCount -eq 2 -and $inputs[0].PairPhase -and $inputs[0].HasFileNameTimestamp -and $inputs[1].HasFileNameTimestamp
+if ($inputs[0].IsDatedTriple -or $datedPair) {
     $names = @()
     $lastAcquired = $null
-    $conflict = ''
-    for ($j = 0; $j -lt 3; $j++) {
+    for ($j = 0; $j -lt $inputCount; $j++) {
         $point = $snapshotList[$j]
         if ($point.HasAcquisitionTimestamp) {
             if ($null -ne $lastAcquired -and $lastAcquired -ge $point.AcquisitionTimestampUtc) {
                 $source = if ($point.SourceType -eq 'HPROF') { 'HPROF ヘッダー' } else { 'マニフェスト' }
-                $conflict = "$source の採取時刻と順序が一致しないため、ファイル名の日時を優先しました。"
+                $conflict = ("{0} の採取時刻（{1:o} → {2:o}）と順序が一致しないため、ファイル名の日時を優先しました。" -f $source, $lastAcquired, $point.AcquisitionTimestampUtc)
             }
             $lastAcquired = $point.AcquisitionTimestampUtc
         }
-        # Retain the header/manifest time separately. All three rows use one clock.
+        # Keep the acquisition time separately, even if it confirms the filename order.
         $point.TimestampUtc = $inputs[$j].FileNameTimestampUtc
         $point.TimestampSource = 'FileName'
         $point.HasReliableTimestamp = $false
-        $names += $(if ($zipInputByPath.ContainsKey($point.FilePath)) { $zipInputByPath[$point.FilePath] } else { $point.FileName })
+        if (-not $datedPair) {
+            $names += $(if ($zipInputByPath.ContainsKey($point.FilePath)) { $zipInputByPath[$point.FilePath] } else { $point.FileName })
+        }
     }
     if ($conflict) { Write-Warning $conflict }
-    $orderNote = "3時点比較はファイル名の日時順です。Before → During → After は計測順を表します。$($names -join ' → ')。$conflict"
+    if (-not $datedPair) {
+        $orderNote = "ファイル名の日時順に3時点を比較しました。During は2回目の計測で、負荷のピークとは限りません。$($names -join ' → ')。$conflict"
+    }
 }
-elseif ($inputCount -eq 2 -and $inputs[0].PairPhase) {
+if ($inputCount -eq 2 -and $inputs[0].PairPhase) {
     $pairPhase = $inputs[0].PairPhase
-    $conflict = ''
-    if ($inputs[0].HasFileNameTimestamp -and $inputs[1].HasFileNameTimestamp) {
-        # Discovery already ordered both files by name. Preserve corroborating
-        # acquisition times in the audit sheet; never mix clocks between rows.
+    if ($datedPair) {
         $orderEvidence = 'ファイル名の日時'
-        $bothVerified = $snapshotList[0].HasReliableTimestamp -and $snapshotList[1].HasReliableTimestamp
-        if ($bothVerified -and $snapshotList[0].TimestampUtc -ge $snapshotList[1].TimestampUtc) {
-            $source = if ($inputs[0].SourceType -eq 'HPROF') { 'HPROF ヘッダー' } else { 'マニフェスト' }
-            $conflict = ("{0}の採取時刻（{1:o} → {2:o}）と順序が一致しないため、ファイル名の日時を優先しました。" -f $source, $snapshotList[0].TimestampUtc, $snapshotList[1].TimestampUtc)
-            Write-Warning $conflict
-        }
-        if (-not $bothVerified -or $conflict) {
-            # Both rows show the file name time that decided the order. A header or manifest time
-            # stays in AcquisitionTimestampUtc and is shown beside it, not discarded.
-            for ($j = 0; $j -lt 2; $j++) {
-                $snapshotList[$j].TimestampUtc = $inputs[$j].FileNameTimestampUtc
-                $snapshotList[$j].HasReliableTimestamp = $false
-                $snapshotList[$j].TimestampSource = 'FileName'
-            }
-        }
     }
     elseif ($inputs[0].SourceType -eq 'HPROF') {
         if (-not ($snapshotList[0].HasReliableTimestamp -and $snapshotList[1].HasReliableTimestamp)) {
@@ -793,6 +740,9 @@ if ($effectiveExportJsonSummary) {
         overallVerdict     = $report.OverallVerdict
         overallVerdictJa   = $report.OverallVerdictJa
         detectedWars       = @($report.DetectedWars)
+        baselineTotalBytes = $report.BaselineTotalBytes
+        finalTotalBytes    = $report.FinalTotalBytes
+        netHeapGrowthBytes = $(if ($report.HasComparableShallow) { $report.NetTotalHeapGrowthBytes } else { $null })
         baselineTotalMB    = [Math]::Round($report.BaselineTotalBytes / 1MB, 2)
         finalTotalMB       = [Math]::Round($report.FinalTotalBytes / 1MB, 2)
         netHeapGrowthMB    = $(if ($report.HasComparableShallow) { [Math]::Round($report.NetTotalHeapGrowthBytes / 1MB, 2) } else { $null })
@@ -837,6 +787,7 @@ if ($effectiveExportJsonSummary) {
     if ($null -ne $middle) {
         $summaryObj | Add-Member -NotePropertyMembers ([ordered]@{
             duringSnapshot = ConvertTo-SnapshotJson -Snapshot $middle -ZipEntries $zipInputByPath
+            duringTotalBytes = $middle.TotalBytes
             duringTotalMB = [Math]::Round($middle.TotalBytes / 1MB, 2)
             deltaBeforeToDuringBytes = $middle.TotalBytes - $report.BaselineTotalBytes
             deltaDuringToAfterBytes = $report.FinalTotalBytes - $middle.TotalBytes
@@ -901,13 +852,7 @@ if ((Get-SafeCount $report.Snapshots) -ge 2) {
     Write-Host (" After           : {0}" -f $report.Snapshots[$report.AfterSnapshotIndex].FileName)
 }
 if ($null -ne $middle) {
-    Write-Host (" 総ヒープ推移    : {0} -> {1} ({2}) -> {3} ({4})  純増 {5}" -f `
-        [JavaHeapDumpTool.ReportText]::FormatSize($report.BaselineTotalBytes, $false),
-        [JavaHeapDumpTool.ReportText]::FormatSize($middle.TotalBytes, $false),
-        [JavaHeapDumpTool.ReportText]::FormatSize(($middle.TotalBytes - $report.BaselineTotalBytes), $true),
-        [JavaHeapDumpTool.ReportText]::FormatSize($report.FinalTotalBytes, $false),
-        [JavaHeapDumpTool.ReportText]::FormatSize(($report.FinalTotalBytes - $middle.TotalBytes), $true),
-        [JavaHeapDumpTool.ReportText]::FormatSize($report.NetTotalHeapGrowthBytes, $true))
+    Write-Host (" 総ヒープ推移    : {0}" -f [JavaHeapDumpTool.ReportText]::ThreePointTrend($report))
 }
 elseif ($report.HasComparableShallow) {
     Write-Host (" 総ヒープ推移    : {0} -> {1} (純増 {2})" -f [JavaHeapDumpTool.ReportText]::FormatSize($report.BaselineTotalBytes, $false), [JavaHeapDumpTool.ReportText]::FormatSize($report.FinalTotalBytes, $false), [JavaHeapDumpTool.ReportText]::FormatSize($report.NetTotalHeapGrowthBytes, $true))

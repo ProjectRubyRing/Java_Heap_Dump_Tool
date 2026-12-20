@@ -662,8 +662,9 @@ namespace JavaHeapDumpTool
                 throw new InvalidDataException(string.Format(
                     "採取時刻が逆順または同時刻のため前後比較を中止しました: Before {0:o} / After {1:o}。",
                     beforeTime.TimestampUtc, afterTime.TimestampUtc));
-            if (ordered.Count >= 2 && (!beforeTime.HasReliableTimestamp || !afterTime.HasReliableTimestamp))
-                report.AnalysisNotes.Add("Before / After のどちらかで採取時刻を確認できません。比較の順序が実際の採取順と合っているか確認してください。");
+            if (ordered.Count >= 2 && ((!beforeTime.HasReliableTimestamp && !beforeTime.HasAcquisitionTimestamp) ||
+                (!afterTime.HasReliableTimestamp && !afterTime.HasAcquisitionTimestamp)))
+                report.AnalysisNotes.Add("採取時刻を照合できないファイルがあります。シート 08 の「時刻の出典」を参照し、実際の採取順と合っているか確認してください。");
             for (int i = 0; i < ordered.Count; i++)
             {
                 if (string.Equals(ordered[i].Phase, "During", StringComparison.OrdinalIgnoreCase))
@@ -702,7 +703,12 @@ namespace JavaHeapDumpTool
                     !SameShallowSource(beforeTime, point) || ConflictingCaptureGroups(beforeTime, point) ||
                     ConflictingCaptureGroups(afterTime, point))
                 {
-                    report.AnalysisNotes.Add("次の During は Before / After と入力種別が異なるか、採取時刻が Before〜After の範囲外のため、ピーク集計から除外しました: " + DescribeSnapshot(point));
+                    string reason = !report.HasComparableShallow || !SameShallowSource(beforeTime, point)
+                        ? "前後と入力形式がそろっていないため"
+                        : ConflictingCaptureGroups(beforeTime, point) || ConflictingCaptureGroups(afterTime, point)
+                            ? "前後と採取元（captureGroup）が異なるため"
+                            : "採取順が Before と After の間に収まらないため";
+                    report.AnalysisNotes.Add(DescribeSnapshot(point) + " は" + reason + "、ピーク集計から除外しました。");
                     duringIndices.RemoveAt(i);
                 }
             }
@@ -759,7 +765,7 @@ namespace JavaHeapDumpTool
             {
                 report.ComparisonMode = "BEFORE_AFTER";
                 report.AnalysisNotes.Add(string.Format(
-                    "2時点比較モード（試験前 {0} → 試験後 {1}）。試験中の比較データがないため、残存率、試験中の最大値、試験中との差分、単調増加率は N/A です。試験前後の増減と新たに出現したクラスを確認してください。",
+                    "2時点比較モード（Before {0} → After {1}）。中間の計測値がないため、During の最大値・区間差分・残存率・単調増加率は N/A です。前後の増減と新たに出現したクラスを確認してください。",
                     DescribeSnapshot(ordered[beforeIdx]), DescribeSnapshot(ordered[afterIdx])));
                 if (beforeIdx > afterIdx)
                 {
@@ -953,7 +959,6 @@ namespace JavaHeapDumpTool
             {
                 TimeSeriesClassRow row = new TimeSeriesClassRow();
                 row.ClassName = clsName;
-                row.PackagePrefix = ClassClassifier.ExtractPackagePrefix(clsName, 3);
                 row.SnapshotInstances = new long[snapCount];
                 row.SnapshotBytes = new long[snapCount];
 
@@ -1091,7 +1096,6 @@ namespace JavaHeapDumpTool
                     collectionOwnerClasses.Contains(clsName));
                 row.LeakScore = row.ScoreBreakdown.Score;
                 row.RiskLevel = opts.IndependentCapturePair ? "N/A" : ScoreToRisk(row.LeakScore, opts);
-                row.Diagnosis = opts.IndependentCapturePair ? "採取元が異なるため参考差分のみ" : BuildClassDiagnosis(row, opts);
 
                 allRows.Add(row);
             }
@@ -1122,30 +1126,27 @@ namespace JavaHeapDumpTool
                 report.LeakSuspects.Add(suspects[i]);
             }
 
-            // Build Time-Series Table (Top N by max(NetGrowth, AfterBytes, PeakDuringBytes) + ALL WAR/APP classes!)
+            // Include the initial footprint even when the entire class disappears during the test.
             allRows.Sort(delegate(TimeSeriesClassRow a, TimeSeriesClassRow b)
             {
-                long va = Math.Max(Math.Max(a.NetGrowthBytes, a.AfterBytes), a.PeakDuringBytes);
-                long vb = Math.Max(Math.Max(b.NetGrowthBytes, b.AfterBytes), b.PeakDuringBytes);
+                long va = Math.Max(Math.Max(a.BeforeBytes, a.AfterBytes), a.PeakDuringBytes);
+                long vb = Math.Max(Math.Max(b.BeforeBytes, b.AfterBytes), b.PeakDuringBytes);
                 int c = vb.CompareTo(va);
                 return c != 0 ? c : b.LeakScore.CompareTo(a.LeakScore);
             });
-            HashSet<string> included = new HashSet<string>(StringComparer.Ordinal);
             int maxHisto = Math.Max(50, opts.TopHistogramClasses);
-            for (int i = 0; i < allRows.Count && report.TimeSeriesRows.Count < maxHisto; i++)
-            {
-                report.TimeSeriesRows.Add(allRows[i]);
-                included.Add(allRows[i].ClassName);
-            }
-            // Ensure all WAR/APP classes with non-trivial footprint are always included in Time-Series sheet
+            // Only rows returned in either table need display strings. Rank is set exclusively
+            // for selected suspects, and each class occurs once in allRows.
             for (int i = 0; i < allRows.Count; i++)
             {
-                if (!included.Contains(allRows[i].ClassName) &&
-                    ClassClassifier.IsActionableAppLayer(allRows[i].Layer) &&
-                    (allRows[i].AfterBytes >= 4096 || allRows[i].NetGrowthBytes > 0))
-                {
-                    report.TimeSeriesRows.Add(allRows[i]);
-                }
+                TimeSeriesClassRow row = allRows[i];
+                if (i < maxHisto || (ClassClassifier.IsActionableAppLayer(row.Layer) &&
+                    (row.AfterBytes >= 4096 || row.NetGrowthBytes > 0)))
+                    report.TimeSeriesRows.Add(row);
+                else if (row.Rank == 0) continue;
+
+                row.PackagePrefix = ClassClassifier.ExtractPackagePrefix(row.ClassName, 3);
+                row.Diagnosis = opts.IndependentCapturePair ? "採取元が異なるため参考差分のみ" : BuildClassDiagnosis(row, opts);
             }
 
             // Synthesize Executive Findings & Overall Verdict
@@ -1367,21 +1368,21 @@ namespace JavaHeapDumpTool
 
             if (row.NetGrowthBytes > 0)
             {
-                sb.AppendFormat("試験前からの増加量は {0}（インスタンス数の増減は {1:+#,0;-#,0;0} 件）です。", ReportText.FormatSize(row.NetGrowthBytes, false), row.NetGrowthInstances);
+                sb.AppendFormat("初回から最終回までに使用量が {0} 増えました（インスタンス数の増減は {1:+#,0;-#,0;0} 件）。", ReportText.FormatSize(row.NetGrowthBytes, false), row.NetGrowthInstances);
                 if (row.HasUnreclaimedRatio)
                 {
-                    sb.AppendFormat("試験後残存率は {0:0.0}% です。", row.UnreclaimedRatio * 100.0);
+                    sb.AppendFormat("残存率は {0:0.0}% です。", row.UnreclaimedRatio * 100.0);
                     if (row.UnreclaimedRatio >= opts.HighUnreclaimedRatioThreshold)
                         sb.Append("残存率が基準以上です。負荷停止後も増加が続くか、保持元と併せて確認してください。");
                     else if (row.UnreclaimedRatio < 0.20)
-                        sb.Append("試験中の増加分の大半が減少しており、一時的な負荷の影響が考えられます。");
+                        sb.Append("途中で増えた分のうち、最終時点まで残ったのは2割未満です。一時的な負荷の影響が考えられます。");
                     else
                         sb.Append("キャッシュの有効期限やセッションの終了時期を確認してください。");
                 }
             }
             else if (row.HasRetainedDelta && row.RetainedDeltaBytes > opts.MinGrowthBytesForAlert)
             {
-                sb.AppendFormat("オブジェクト自体のサイズは増えていませんが、保持量は {0:0.00} MB 増えました。参照先のコレクションなどを確認してください。", row.RetainedDeltaBytes / (1024.0 * 1024.0));
+                sb.AppendFormat("オブジェクト自体の合計サイズは増えていませんが、保持量は {0} 増えました。参照先のコレクションなどを確認してください。", ReportText.FormatSize(row.RetainedDeltaBytes, false));
             }
             else if (retMb >= 1.0)
             {

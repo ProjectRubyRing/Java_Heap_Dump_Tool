@@ -155,6 +155,22 @@ function New-ScoreSnapshot([string]$Phase, [int]$Order, [hashtable]$Bytes, [hash
     return $s
 }
 function Get-ScoreRow($Report, [string]$Name) { return @($Report.TimeSeriesRows | Where-Object { $_.ClassName -eq $Name })[0] }
+
+# A large class can disappear before the second measurement. It must not drop out of the top N.
+$background = @{}
+foreach ($i in 1..50) { $background["java.test.Fixed$i"] = 1024 }
+$initial = $background.Clone()
+$initial['java.test.Released'] = 1MB
+$series = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
+$series.Add((New-ScoreSnapshot Before 1 $initial @{} (1MB + 50KB)))
+$series.Add((New-ScoreSnapshot During 2 $background @{} 50KB))
+$series.Add((New-ScoreSnapshot After 3 $background @{} 50KB))
+$limited = New-Object JavaHeapDumpTool.ScoringOptions
+$limited.TopHistogramClasses = 50
+$largest = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($series, $limited).TimeSeriesRows[0]
+Assert-Case ($largest.ClassName -eq 'java.test.Released' -and $largest.DeltaBeforeToDuringBytes -eq -1MB -and
+    $largest.DeltaDuringToAfterBytes -eq 0 -and $largest.PackagePrefix -eq 'java.test') 'Before-only footprint participates in the three-point ranking'
+
 function Test-BreakdownMatchesScore($Report) {
     foreach ($row in $Report.TimeSeriesRows) {
         $b = $row.ScoreBreakdown

@@ -153,6 +153,9 @@ namespace JavaHeapDumpTool
 
     public sealed class OpenXmlWorkbookWriter
     {
+        // Six fractional MB digits distinguish a one-byte change from zero in both Excel engines.
+        public const string SizeFormat = "#,##0.00####";
+        public const string SizeDeltaFormat = "+#,##0.00####;-#,##0.00####;0.00";
         private readonly List<XlsxSheet> _sheets = new List<XlsxSheet>();
         private readonly string _fontName;
 
@@ -408,8 +411,8 @@ namespace JavaHeapDumpTool
             // Custom Number Formats
             sb.Append("<numFmts count=\"4\">");
             sb.Append("<numFmt numFmtId=\"164\" formatCode=\"#,##0\"/>");
-            sb.Append("<numFmt numFmtId=\"165\" formatCode=\"#,##0.00\"/>");
-            sb.Append("<numFmt numFmtId=\"166\" formatCode=\"+#,##0.00;-#,##0.00;0.00\"/>");
+            sb.Append("<numFmt numFmtId=\"165\" formatCode=\"" + SizeFormat + "\"/>");
+            sb.Append("<numFmt numFmtId=\"166\" formatCode=\"" + SizeDeltaFormat + "\"/>");
             sb.Append("<numFmt numFmtId=\"167\" formatCode=\"0.0%\"/>");
             sb.Append("</numFmts>");
 
