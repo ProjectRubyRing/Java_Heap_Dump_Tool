@@ -9,6 +9,7 @@ $work = Join-Path ([IO.Path]::GetTempPath()) ('HeapDumpCaptureTests-' + [guid]::
 $mock = @{
     Calls = New-Object 'System.Collections.Generic.List[object]'
     Reply = 'success'
+    Tasks = @()
     Table = @(' num  #instances  #bytes class name (module)', '-----', ' 1: 1 16 example.Test', 'Total 1 16')
 }
 
@@ -22,6 +23,7 @@ Set-Item -Path Function:aws -Value ({
     $mock.Calls.Add(@($args))
     $global:LASTEXITCODE = 0
     if ($args[0] -eq 's3') { return }
+    if ($args[1] -eq 'list-tasks') { return (@{ taskArns = $mock.Tasks } | ConvertTo-Json -Compress) }
     $command = [string]$args[[Array]::IndexOf($args, '--command') + 1]
     if ($command.Contains('GC.class_histogram')) { $mock.Table }
     switch ($mock.Reply) {
@@ -63,6 +65,17 @@ try {
     })
 
     Assert-True (@($commands | Where-Object { $_ -notmatch '^sh -c ' -or $_ -match '["\r\n]' }).Count -eq 0) 'command transport contains no raw inner double quotes or line breaks'
+
+    $service = @{ Cluster = 'test'; Service = 'orders'; Container = 'front'; Phase = 'After'; Force = $true }
+    $mock.Calls.Clear()
+    $failure = ''
+    try { & $entry @service -LocalOutputDir $local } catch { $failure = $_.Exception.Message }
+    Assert-True ($failure -like '*実行中の ECS タスクが見つかりません*' -and $mock.Calls.Count -eq 1) 'empty service stops before execute-command'
+    $mock.Calls.Clear()
+    $mock.Tasks = @($common.TaskId)
+    & $entry @service -LocalOutputDir (Join-Path $work 'from service')
+    $callArgs = $mock.Calls[1]
+    Assert-True ($mock.Calls.Count -eq 2 -and $callArgs[[Array]::IndexOf($callArgs, '--task') + 1] -eq '0123456789abcdef') 'use the entire task ID of a single running task'
 
     foreach ($case in @(
         @{ Reply = 'missing'; Pattern = '終了マーカー 0 件' },

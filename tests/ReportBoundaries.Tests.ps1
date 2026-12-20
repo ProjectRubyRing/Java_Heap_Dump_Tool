@@ -54,6 +54,15 @@ try {
     Expect-Rejection { Assert-ZipSingleCaptureGroup -SelectedTargets $many } '*ZIP*' 'different ZIP source groups cannot be combined'
     Expect-Rejection { & $entry @common -ZipPath (Join-Path $root 'capture.zip') -AfterFiles $after -OutputPath $out } '*ZIP*' 'ZIP and direct files cannot be merged implicitly'
 
+    [IO.File]::WriteAllText($manifest, $validJson)
+    Push-Location -LiteralPath $root
+    try {
+        & $entry @common -ManifestPath './report.summary.json' -OutputPath './relative.xlsx' | Out-Null
+        Check ([IO.File]::Exists((Join-Path $root 'relative.xlsx'))) 'relative manifest, input and report follow the PowerShell location'
+        & $entry @common -BeforeFiles './before.txt' -AfterFiles './after.txt' -OutputPath './direct.xlsx' -ExportJsonSummary | Out-Null
+        Check ([IO.File]::Exists((Join-Path $root 'direct.summary.json'))) 'relative explicit files and summary follow the PowerShell location'
+    } finally { Pop-Location }
+
     $com = Import-Module (Join-Path $repo 'src/powershell/ExcelComReport.psm1') -PassThru -Force
     & $com {
         $cell = [pscustomobject]@{ Value2 = $null }

@@ -346,6 +346,15 @@ Test-Case '異なるフォルダの同名ファイルを衝突せず個別パス
     @($extRes.BeforeFiles).Count -eq 2 -and @($extRes.AfterFiles).Count -eq 0
 }
 
+Test-Case '既存の展開先ファイルを上書きしない' {
+    $path = $extRes.ExtractedFiles[0].FilePath
+    [IO.File]::WriteAllText($path, 'existing')
+    $rejected = $false
+    try { $null = Expand-ZipSelectedTargets -ZipPath $zipMulti -SelectedTargets $sameNamePair -DestinationRoot $extractDir }
+    catch { $rejected = $true }
+    $rejected -and [IO.File]::ReadAllText($path) -ceq 'existing'
+}
+
 if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
     Write-Section '=== 6. Windows Forms 解析対象選択ダイアログ (New-ZipTargetSelectionForm) ==='
     $form = New-ZipTargetSelectionForm -DiscoveryResult $dMulti
@@ -565,7 +574,7 @@ $pairA2 = [PSCustomObject]@{ BaseDir = 'task_01/perf'; Phase = 'After'; SourceTy
 $pairB1 = [PSCustomObject]@{ BaseDir = 'task_02/perf'; Phase = 'After'; SourceType = 'HISTOGRAM' }
 Test-Case 'ペア比較: 同一フォルダの 2 件は許可される' { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairA2); $true }
 Test-Case 'ペア比較: フォルダをまたぐ 2 件はペア比較として許可される' { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairB1); $true }
-Test-Case 'ペア比較: フォルダをまたぐ 3 件は従来どおり拒否される' {
+Test-Case 'フォルダをまたぐ日時不明の 3 件は拒否される' {
     try { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairA2, $pairB1); $false } catch { $true }
 }
 Test-Case 'ペア比較: 単一フォルダの 3 件は許可される' { Assert-ZipSingleCaptureGroup -SelectedTargets @($pairA1, $pairA2, $pairA1); $true }
@@ -607,6 +616,27 @@ Test-Case 'Before pair across ZIP folders uses both filename formats and preserv
     $beforeReport.beforeSnapshot.zipEntry -eq $pathBefore -and $beforeReport.afterSnapshot.zipEntry -eq $pathBeforeNew -and
     $beforeReport.overallVerdict -eq 'INFO' -and $beforeReport.findingsCount -eq 0 -and
     ($beforeReport.analysisNotes -join ' ') -like '*元ラベルは両方 Before*ファイル名の日時*'
+}
+$tripleOut = Join-Path $tmpRoot 'independent-three.xlsx'
+& $mainScript @cmdPair -ZipEntryPaths @($pathNew,$pathBefore,$pathOld) -OutputPath $tripleOut | Out-Null
+$tripleReport = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($tripleOut, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
+Test-Case 'dated ZIP triple spanning folders preserves order and differences without a leak verdict' {
+    $tripleReport.comparisonMode -eq 'INDEPENDENT_SERIES' -and $tripleReport.beforeSnapshot.zipEntry -eq $pathBefore -and
+    $tripleReport.duringSnapshot.zipEntry -eq $pathOld -and $tripleReport.afterSnapshot.zipEntry -eq $pathNew -and
+    $tripleReport.deltaBeforeToDuringBytes -eq 0 -and $tripleReport.deltaDuringToAfterBytes -eq 15999984 -and
+    $tripleReport.overallVerdict -eq 'INFO' -and $tripleReport.findingsCount -eq 0 -and -not $tripleReport.hasTrendMetrics
+}
+$tripleZip = Join-Path $tmpRoot 'dated-histograms.zip'
+New-TestZip -ZipPath $tripleZip -Entries @(
+    @{Name='a/heap_histogram_before_20261215_000001.txt';Text=$histLarge},
+    @{Name='z/heap_histogram_before_20261214_235959.txt';Text=$histSmall},
+    @{Name='0/heap_histogram_after_20261215_001500.txt';Text=$histSmall}
+)
+$tripleOnly = Find-ZipHeapDumpTargets -ZipPath $tripleZip
+Test-Case 'three dated histograms in separate ZIP folders remain separately selectable' {
+    $tripleOnly.Groups.Count -eq 3 -and $tripleOnly.AllItems.Count -eq 3 -and
+    @(Get-DefaultZipSelectedItems -DiscoveryResult $tripleOnly).Count -eq 1 -and
+    (Get-DefaultZipSelectedItems -DiscoveryResult $tripleOnly).BaseDir -eq 'a'
 }
 $zipHistOnly = Join-Path $tmpRoot 'before-only.zip'
 New-TestZip -ZipPath $zipHistOnly -Entries @(

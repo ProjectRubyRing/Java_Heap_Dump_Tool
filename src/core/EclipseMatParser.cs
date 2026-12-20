@@ -50,6 +50,11 @@ namespace JavaHeapDumpTool
         public string Unit { get; set; }
         public string BeforeDisplay { get; set; }
         public string AfterDisplay { get; set; }
+        public string DuringDisplay { get; set; }
+        public string FirstDeltaDisplay { get; set; }
+        public string SecondDeltaDisplay { get; set; }
+        public string FirstRateDisplay { get; set; }
+        public string SecondRateDisplay { get; set; }
         public string DeltaDisplay { get; set; }
         public string ChangePercentDisplay { get; set; }
         public string Assessment { get; set; }
@@ -76,6 +81,9 @@ namespace JavaHeapDumpTool
         public string ComponentName { get; set; }
         public long BeforeBytes { get; set; }
         public bool HasBefore { get; set; }
+        public long? DuringBytes { get; set; }
+        public long? DeltaBeforeToDuringBytes { get; set; }
+        public long? DeltaDuringToAfterBytes { get; set; }
         public long AfterBytes { get; set; }
         public bool HasAfter { get; set; }
         public long DeltaBytes { get; set; }
@@ -94,6 +102,16 @@ namespace JavaHeapDumpTool
         public string LauncherUsed { get; set; }
         public string BeforeHprofFile { get; set; }
         public string AfterHprofFile { get; set; }
+        public string DuringHprofFile { get; set; }
+        public EclipseMatSnapshotOverview DuringOverview { get; set; }
+        public string IntervalStatus
+        {
+            get { return "suspects2 前半 (Before→During) " + (HasFirstSuspects2 ? "取得済" : "未取得") +
+                    " / 後半 (During→After) " + (HasSecondSuspects2 ? "取得済" : "未取得"); }
+        }
+        public bool HasFirstSuspects2 { get; set; }
+        public bool HasSecondSuspects2 { get; set; }
+        public bool IsSeries { get { return !string.IsNullOrEmpty(DuringHprofFile); } }
         public double ExecutionSeconds { get; set; }
         public bool HasSuspects2Comparison { get; set; }
         public bool HasCompareReport { get; set; }
@@ -104,6 +122,38 @@ namespace JavaHeapDumpTool
         public List<EclipseMatMetricDelta> OverviewDeltas { get; set; }
         public List<EclipseMatSuspectItem> Suspects { get; set; }
         public List<EclipseMatComponentItem> Components { get; set; }
+
+        // Both Excel writers use the same column order and N/A rules for three measurements.
+        public const string SeriesTitle = "Eclipse MAT  |  3時点比較（前半 Before→During、後半 During→After）";
+        public const string SeriesOverviewTitle = "1. Eclipse MAT システム概要";
+        public const string SeriesComponentsTitle = "3. 上位コンポーネント / Top Consumers（前半・後半の差分の絶対値の大きい順）";
+        public static readonly string[] SeriesOverviewHeaders = { "指標名 (Eclipse MAT)", "Before", "During", "After", "前半差分", "後半差分", "前半増減率", "後半増減率" };
+        public static readonly string[] SeriesComponentHeaders = { "順位", "分類", "コンポーネント / クラス名", "Before (MB)", "During (MB)", "After (MB)", "前半差分 (MB)", "後半差分 (MB)" };
+        public string SeriesSubtitle
+        {
+            get { return "Before  " + BeforeHprofFile + "  |  During  " + DuringHprofFile + "  |  After  " + AfterHprofFile; }
+        }
+
+        public string[] SeriesOverviewRow(int index)
+        {
+            EclipseMatMetricDelta d = OverviewDeltas[index];
+            return new[] { d.MetricName, d.BeforeDisplay, d.DuringDisplay, d.AfterDisplay, d.FirstDeltaDisplay,
+                d.SecondDeltaDisplay, d.FirstRateDisplay, d.SecondRateDisplay };
+        }
+
+        private static object Megabytes(long? bytes)
+        {
+            return bytes.HasValue ? (object)Math.Round(bytes.Value / 1048576.0, 2) : "N/A";
+        }
+
+        public object[] SeriesComponentRow(int index)
+        {
+            EclipseMatComponentItem item = Components[index];
+            return new object[] { (double)item.Rank, item.Category + "\n" + item.DetailNote, item.ComponentName,
+                Megabytes(item.HasBefore ? (long?)item.BeforeBytes : null), Megabytes(item.DuringBytes),
+                Megabytes(item.HasAfter ? (long?)item.AfterBytes : null),
+                Megabytes(item.DeltaBeforeToDuringBytes), Megabytes(item.DeltaDuringToAfterBytes) };
+        }
 
         public EclipseMatComparisonResult()
         {
@@ -129,6 +179,8 @@ namespace JavaHeapDumpTool
         public bool HasShare;
         public string Note;
     }
+
+    public enum MatInterval { BeforeAfter, BeforeDuring, DuringAfter }
 
     public static class EclipseMatReportParser
     {
@@ -172,6 +224,17 @@ namespace JavaHeapDumpTool
             string compareZip,
             double executionSeconds)
         {
+            return BuildInterval(matInstallPath, launcherUsed, beforeHprofFile, afterHprofFile,
+                beforeOverviewZip, beforeSuspectsZip, beforeTopComponentsZip, afterOverviewZip,
+                afterSuspectsZip, afterTopComponentsZip, suspects2Zip, compareZip, executionSeconds, MatInterval.BeforeAfter);
+        }
+
+        public static EclipseMatComparisonResult BuildInterval(string matInstallPath, string launcherUsed,
+            string beforeHprofFile, string afterHprofFile, string beforeOverviewZip, string beforeSuspectsZip,
+            string beforeTopComponentsZip, string afterOverviewZip, string afterSuspectsZip,
+            string afterTopComponentsZip, string suspects2Zip, string compareZip, double executionSeconds, MatInterval interval)
+        {
+            bool early = interval == MatInterval.BeforeDuring, late = interval == MatInterval.DuringAfter;
             EclipseMatComparisonResult res = new EclipseMatComparisonResult();
             res.MatInstallPath = matInstallPath ?? "";
             res.LauncherUsed = launcherUsed ?? "";
@@ -188,7 +251,7 @@ namespace JavaHeapDumpTool
             // 1. Parse Before snapshot reports
             if (!string.IsNullOrEmpty(beforeOverviewZip) && File.Exists(beforeOverviewZip))
             {
-                res.BeforeOverview = ParseSystemOverviewZip(beforeOverviewZip, "Before", beforeHprofFile, beforeComps);
+                res.BeforeOverview = ParseSystemOverviewZip(beforeOverviewZip, late ? "During" : "Before", beforeHprofFile, beforeComps);
             }
             if (!string.IsNullOrEmpty(beforeSuspectsZip) && File.Exists(beforeSuspectsZip))
             {
@@ -204,11 +267,11 @@ namespace JavaHeapDumpTool
             // 2. Parse After snapshot reports
             if (!string.IsNullOrEmpty(afterOverviewZip) && File.Exists(afterOverviewZip))
             {
-                res.AfterOverview = ParseSystemOverviewZip(afterOverviewZip, "After", afterHprofFile, afterComps);
+                res.AfterOverview = ParseSystemOverviewZip(afterOverviewZip, early ? "During" : "After", afterHprofFile, afterComps);
             }
             if (!string.IsNullOrEmpty(afterSuspectsZip) && File.Exists(afterSuspectsZip))
             {
-                afterSuspects.AddRange(ParseLeakSuspectsZip(afterSuspectsZip, "試験後 (After)"));
+                afterSuspects.AddRange(ParseLeakSuspectsZip(afterSuspectsZip, early ? "中間 (During)" : "試験後 (After)"));
                 EnsureOverview(ref res, false, afterHprofFile).ParsedReports.Add("Leak_Suspects");
             }
             if (!string.IsNullOrEmpty(afterTopComponentsZip) && File.Exists(afterTopComponentsZip))
@@ -220,7 +283,8 @@ namespace JavaHeapDumpTool
             // 3. Parse two-snapshot comparison reports (suspects2 / compare)
             if (!string.IsNullOrEmpty(suspects2Zip) && File.Exists(suspects2Zip))
             {
-                List<EclipseMatSuspectItem> s2 = ParseLeakSuspectsZip(suspects2Zip, "前後差分 (suspects2)");
+                List<EclipseMatSuspectItem> s2 = ParseLeakSuspectsZip(suspects2Zip,
+                    early ? "前半差分 (suspects2)" : late ? "後半差分 (suspects2)" : "前後差分 (suspects2)");
                 if (s2.Count > 0)
                 {
                     res.HasSuspects2Comparison = true;
@@ -255,14 +319,15 @@ namespace JavaHeapDumpTool
                 EclipseMatSuspectItem item = afterSuspects[i];
                 if (beforeSuspects.Count > 0 && !string.IsNullOrEmpty(item.Keywords) && !beforeTitles.Contains(item.Keywords.Trim()))
                 {
-                    item.Title = "[Beforeの出力に記載なし] " + item.Title;
+                    item.Title = (late ? "[Duringの出力に記載なし] " : "[Beforeの出力に記載なし] ") + item.Title;
                 }
                 res.Suspects.Add(item);
             }
-            for (int i = 0; i < beforeSuspects.Count; i++) res.Suspects.Add(beforeSuspects[i]);
+            // The second baseline is already listed once as the first interval's During.
+            if (!late) res.Suspects.AddRange(beforeSuspects);
 
             // 6. Merge Components (Before vs. After) + Compare table items
-            MergeComponents(res, beforeComps, afterComps, compareTableItems);
+            MergeComponents(res, beforeComps, afterComps, compareTableItems, early || late);
 
             res.HasData = (res.OverviewDeltas.Count > 0) || (res.Suspects.Count > 0) || (res.Components.Count > 0) || res.HasSuspects2Comparison;
             if (res.HasData)
@@ -276,6 +341,113 @@ namespace JavaHeapDumpTool
             }
 
             return res;
+        }
+
+        // Each interval uses MAT's own baseline. Merge by metric and measurement kind,
+        // keeping absent components unknown even when they appear in the other interval.
+        public static EclipseMatComparisonResult MergeSeries(EclipseMatComparisonResult first, EclipseMatComparisonResult second)
+        {
+            if (string.IsNullOrEmpty(first.AfterHprofFile) || first.AfterHprofFile != second.BeforeHprofFile)
+                throw new ArgumentException("MAT の前半と後半で中間ファイルが一致しません。");
+
+            EclipseMatComparisonResult result = new EclipseMatComparisonResult {
+                MatInstallPath = first.MatInstallPath, LauncherUsed = first.LauncherUsed,
+                BeforeHprofFile = first.BeforeHprofFile, DuringHprofFile = first.AfterHprofFile, AfterHprofFile = second.AfterHprofFile,
+                BeforeOverview = first.BeforeOverview, DuringOverview = first.AfterOverview, AfterOverview = second.AfterOverview,
+                HasFirstSuspects2 = first.HasSuspects2Comparison, HasSecondSuspects2 = second.HasSuspects2Comparison,
+                HasSuspects2Comparison = first.HasSuspects2Comparison && second.HasSuspects2Comparison,
+                HasData = first.HasData || second.HasData
+            };
+            if (result.DuringOverview != null) result.DuringOverview.Phase = "During";
+            if (!result.HasData)
+            {
+                result.Status = "FallbackError";
+                result.WarningMessage = "Eclipse MAT の両区間で解析結果を取得できませんでした。通常分析のみを出力します。";
+                return result;
+            }
+
+            result.Status = first.Status == "Success" && second.Status == "Success" && result.HasSuspects2Comparison
+                ? "Success" : "PartialSuccess";
+            result.Notes.Add(result.IntervalStatus);
+            if (result.Status == "PartialSuccess")
+                result.WarningMessage = "Eclipse MAT の一部の結果が未取得です。未計測の差分は N/A と表示します。";
+
+            Dictionary<string, EclipseMatMetricDelta> metrics = new Dictionary<string, EclipseMatMetricDelta>(StringComparer.Ordinal);
+            Dictionary<string, EclipseMatComponentItem> components = new Dictionary<string, EclipseMatComponentItem>(StringComparer.Ordinal);
+            foreach (EclipseMatComparisonResult interval in new[] { first, second })
+            {
+                bool early = interval == first;
+                string label = early ? "前半" : "後半";
+                foreach (string note in interval.Notes) result.Notes.Add(label + " " + note);
+                result.Suspects.AddRange(interval.Suspects);
+                foreach (EclipseMatMetricDelta d in interval.OverviewDeltas)
+                {
+                    EclipseMatMetricDelta row;
+                    if (!metrics.TryGetValue(d.MetricName, out row))
+                    {
+                        row = new EclipseMatMetricDelta { MetricName = d.MetricName, Unit = d.Unit,
+                            BeforeDisplay = "N/A", DuringDisplay = "N/A", AfterDisplay = "N/A",
+                            FirstDeltaDisplay = "N/A", SecondDeltaDisplay = "N/A", FirstRateDisplay = "N/A", SecondRateDisplay = "N/A" };
+                        metrics.Add(d.MetricName, row);
+                        result.OverviewDeltas.Add(row);
+                    }
+                    if (early)
+                    {
+                        row.BeforeDisplay = d.BeforeDisplay;
+                        row.DuringDisplay = d.AfterDisplay;
+                        row.FirstDeltaDisplay = d.DeltaDisplay;
+                        row.FirstRateDisplay = d.ChangePercentDisplay;
+                    }
+                    else
+                    {
+                        row.DuringDisplay = d.BeforeDisplay;
+                        row.AfterDisplay = d.AfterDisplay;
+                        row.SecondDeltaDisplay = d.DeltaDisplay;
+                        row.SecondRateDisplay = d.ChangePercentDisplay;
+                    }
+                }
+                foreach (EclipseMatComponentItem item in interval.Components)
+                {
+                    string key = item.Category + "\u001f" + item.DetailNote + "\u001f" + item.ComponentName;
+                    EclipseMatComponentItem row;
+                    if (!components.TryGetValue(key, out row))
+                    {
+                        row = new EclipseMatComponentItem { Category = item.Category, DetailNote = item.DetailNote, ComponentName = item.ComponentName };
+                        components.Add(key, row);
+                    }
+                    if (early)
+                    {
+                        row.HasBefore = item.HasBefore;
+                        row.BeforeBytes = item.BeforeBytes;
+                        if (item.HasAfter) row.DuringBytes = item.AfterBytes;
+                        if (item.HasDelta) row.DeltaBeforeToDuringBytes = item.DeltaBytes;
+                    }
+                    else
+                    {
+                        if (item.HasBefore) row.DuringBytes = item.BeforeBytes;
+                        row.HasAfter = item.HasAfter;
+                        row.AfterBytes = item.AfterBytes;
+                        if (item.HasDelta) row.DeltaDuringToAfterBytes = item.DeltaBytes;
+                    }
+                }
+            }
+            List<EclipseMatComponentItem> ranked = new List<EclipseMatComponentItem>(components.Values);
+            ranked.Sort(delegate(EclipseMatComponentItem x, EclipseMatComponentItem y) {
+                int cmp = LargestChange(y).CompareTo(LargestChange(x));
+                return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(x.ComponentName, y.ComponentName);
+            });
+            for (int i = 0; i < Math.Min(40, ranked.Count); i++)
+            {
+                ranked[i].Rank = i + 1;
+                result.Components.Add(ranked[i]);
+            }
+            return result;
+        }
+
+        private static long LargestChange(EclipseMatComponentItem item)
+        {
+            if (!item.DeltaBeforeToDuringBytes.HasValue && !item.DeltaDuringToAfterBytes.HasValue) return -1;
+            return Math.Max(Math.Abs(item.DeltaBeforeToDuringBytes ?? 0), Math.Abs(item.DeltaDuringToAfterBytes ?? 0));
         }
 
         private static EclipseMatSnapshotOverview EnsureOverview(ref EclipseMatComparisonResult res, bool isBefore, string hprofFile)
@@ -805,7 +977,7 @@ namespace JavaHeapDumpTool
             EclipseMatComparisonResult res,
             List<ParsedComponentEntry> beforeComps,
             List<ParsedComponentEntry> afterComps,
-            List<EclipseMatComponentItem> compareTableItems)
+            List<EclipseMatComponentItem> compareTableItems, bool series)
         {
             Dictionary<string, EclipseMatComponentItem> merged = new Dictionary<string, EclipseMatComponentItem>(StringComparer.Ordinal);
 
@@ -909,7 +1081,7 @@ namespace JavaHeapDumpTool
                 return y.AfterBytes.CompareTo(x.AfterBytes);
             });
 
-            int limit = Math.Min(list.Count, 40);
+            int limit = series ? list.Count : Math.Min(list.Count, 40);
             for (int i = 0; i < limit; i++)
             {
                 list[i].Rank = i + 1;

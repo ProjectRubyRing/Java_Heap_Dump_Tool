@@ -1,6 +1,6 @@
 # Java Heap Dump & Leak Analysis Tool (OpenJDK 21 / JBoss EAP 8.1.9 / AWS ECS)
 
-AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイされた **WAR アプリケーション** を対象に、性能試験の **試験前 (Before)・試験中 (During)・試験後 (After)** に `ecs exec` 経由で取得した以下のファイルを分析し、**リークしている原因プログラム（クラス・Staticフィールド・保持コレクション・ThreadLocal・ClassLoader・GC Root 最短経路）を特定する Excel レポート (`.xlsx`)** を自動生成するツールです。
+AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイされた **WAR アプリケーション** を対象に、性能試験の **試験前 (Before)・試験中 (During)・試験後 (After)** に `ecs exec` 経由で取得した以下のファイルを分析し、**メモリリークの調査候補をクラス、static フィールド、コレクション、ThreadLocal、ClassLoader、GC Root 経路から絞り込む Excel レポート (`.xlsx`)** を自動生成するツールです。
 
 - `jcmd <pid> GC.heap_dump` 出力ファイル (`.hprof` / `.hprof.gz`)
 - `jcmd <pid> GC.class_histogram` リダイレクト出力ファイル (`.txt` / `.txt.gz` — PowerShell 5.1 の `>` リダイレクトによる UTF-16LE 出力や ECS Exec バナー・ANSI コード混入にも対応)
@@ -18,15 +18,16 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
      - `Full-Graph`: 全オブジェクトを対象に **非再帰 Lengauer-Tarjan Dominator Tree** を構築し、強参照グラフに基づいて **Retained Size** と **GC Root 最短経路 (Java フィールド名付き)** を算出。弱・ソフト・ファントム参照の `Reference.referent` は強参照経路に含めません。
      - GC Root 最短経路は、すべての GC Root からの幅優先探索を 1 回だけ行って求めます。インスタンスが数十万件あるクラスを経由する経路でも探索が打ち切られず、到達可能なオブジェクトには必ず経路を表示します。Java フレームのローカル変数がルートの場合は、スタック先頭ではなく該当フレームのメソッドと行番号を表示します。`report.maxGcRootPathDepth`（既定 25）を超える経路は、途中を `...(N 段省略)...` として GC Root 側と対象側を残します。
      - `Pruned-Leaf-Graph` (自動切替): 2GB〜4GB 超の大規模 HPROF で単一の親だけが強く参照する葉のプリミティブ配列を集約。共有配列は特定の親へ配賦せず、警告を表示します。このモードの保持量は下限推計です。
-     - `Streaming`: 超大規模ヒープ向けにクラス集計・WAR 帰属・Static 保持・肥大化コレクション（要素数・容量・空きスロット率）・ThreadLocal 診断を省メモリ実行。Retained Size と GC Root 経路は算出しません。
+     - `Streaming`: 超大規模ヒープ向けにクラス集計・WAR 帰属・Static 保持・肥大化コレクション（要素数・容量・空きスロット率）・ThreadLocal 診断を省メモリ実行。到達可能性、Retained Size、GC Root 経路は算出しません。シート 04～07 では未計測の項目を説明文または `N/A` で示します。
    - `.hprof.gz` / `.txt.gz` を一時展開せずに透過デコード。
 
 2. **試験前・中・後の時系列比較＆リークスコア判定 (0〜100 点)**
    - HPROF 複数時点、ヒストグラム複数時点、または **ヒストグラム多点＋HPROF 数点のハイブリッド入力** に対応。
    - **試験前 (Before)・試験後 (After) の 2 ファイルだけ** でも「2時点比較モード」で分析できます（[後述](#2ファイル-before--after-だけで分析する)）。
-   - **試験後残存率 (`Unreclaimed Ratio = (After - Before) / (During Peak - Before)`、算出値は 0.0〜2.0 にクランプ)** と **単調増加率** により、一過性の負荷スパイクと真のメモリリークを高精度に分離。During Peak が Before 以下で分母が成立しない場合や、対象クラスに During データがない場合は算出不能として **N/A** 表示になります（擬似的な 100% は出しません）。
+   - **試験後残存率 (`Unreclaimed Ratio = (After - Before) / (During Peak - Before)`、算出値は 0.0〜2.0 にクランプ)** と **単調増加率** を使い、一時的な増加と継続的な増加を見分ける手掛かりを示します。During Peak が Before 以下で分母が成立しない場合や、対象クラスに During データがない場合は算出不能として **N/A** 表示になります（擬似的な 100% は出しません）。
    - 時系列の **試験後所見・Retained Size・GC Root 経路には After の HPROF** を使用します。Before / During しかない場合は履歴として監査表に残し、試験後の保持量は Excel で `N/A`、JSON で `null` になります。保持量の差分には比較可能な Before と After のグラフが必要です。
-   - ヒストグラムの Total 行の欠落・合計不一致・不正なクラス行を検出すると解析を中止します。入力を再取得してから比較してください。欠けた行を「インスタンス 0」として採点しません。
+   - ヒストグラムの Total 行の欠落・合計不一致・不正なクラス行・見出しの重複を検出すると解析を中止します。件数とバイト数は桁区切りなし、または 3 桁ごとにコンマで区切った整数を受け付けます。入力を再取得してから比較してください。欠けた行を「インスタンス 0」として採点しません。
+   - ラムダ式などのクラス名に付く一時的なアドレス（`/0x…`、`+0x…` など）は、HPROF とヒストグラムの照合前に除去します。クラス別の保持量では、同名の別クラスが同じオブジェクトを保持していても、その容量を一度だけ数えます。
 
 3. **JBoss EAP 8.1.9 / WAR 特化診断**
    - `org.jboss.modules.ModuleClassLoader` (`module.name = deployment.<app>.war`) から **デプロイ済み WAR とそのクラスを自動判別**。文字列の多い大規模ヒープで名前解決用キャッシュが上限に達し、モジュール名を取得できなかった場合は、不足している文字列だけを HPROF から読み直して判別します（読み直しは必要なときだけ実行）。
@@ -138,6 +139,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 ### 3. CLI から実務の性能試験ダンプを分析する
 
+入力・出力に指定した相対パスは、PowerShell の現在のディレクトリを基準に解決します。マニフェスト内の相対パスは、その JSON ファイルがあるディレクトリを基準にします。
+
 #### パターン A: フォルダ自動認識（推奨）
 
 ファイル名に `before` / `during` / `after`（または `pre` / `peak` / `post` 等）を含めて 1 フォルダに配置し、実行します:
@@ -186,7 +189,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 **対応する ZIP 内フォルダ構成**
 
-- 原則として取得元フォルダごとに分析します。同じ形式の Before 同士または After 同士を 2 件選んだ場合は、別フォルダ間の参考比較もできます。ZIP と外部ファイルは混在できません。
+- 原則として取得元フォルダごとに分析します。同じ形式の Before 同士または After 同士の 2 件と、日時付きの Before / After 3 件は、別フォルダ間の参考比較もできます。ZIP と外部ファイルは混在できません。
 
 - perf/ がある ZIP では、入れ子 ZIP も含め、最寄りの perf/ 単位で配下の対象をグループ化します。以下は perf/ がない場合のフォールバックです。
 
@@ -211,6 +214,25 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 選択したファイルのみ一時フォルダへ展開して解析し、処理終了時（エラー時を含む）に一時ファイルは自動削除されます。
 
 ---
+
+## ファイル名の日時順で3点の推移を確認する
+
+**同じ形式の3ファイル**にそれぞれ `before` または `after` と日時が含まれていれば、古い順に **Before → During → After** として比較します。3件とも同じラベルでも、両方のラベルが混在していても使えます。ここでの During は2番目の計測を表します。試験中やピークに採取したとは限らないため、残存率やリーク判定を読む際は採取条件を確認してください。
+
+```powershell
+# 指定順やラベルにかかわらず、12月14日 23:50 → 12月15日 00:10 → 00:30 の順に比較
+.\Analyze-HeapDumps.ps1 `
+    -BeforeFiles .\heap_before_20261215_001000.hprof `
+    -AfterFiles .\heap_after_20261215_003000.hprof.gz,.\heap_after_20261214_235000.hprof `
+    -ExcelEngine OpenXml -ExportJsonSummary
+```
+
+- HPROF 3件またはヒストグラム3件を選びます。GUI の同じ欄に3件追加する方法、対象の3件を入れた `-InputDir`、マニフェスト、ZIP 選択にも対応します。2件の比較や、HPROF とヒストグラムを併用した2時点の比較は従来どおりです。
+- 日時書式は下記の2件比較と共通です。日時の一部が欠けている場合、不正な日時や同時刻がある場合、指定された `captureGroup` が異なる場合は中止します。採取時刻との順序の食い違いは警告し、ファイル名の日時を優先します。3件とも日時のない場合は従来のフェーズ判定を使います。
+- Excel のシート 01 に総ヒープの推移、03 にクラスごとの3点の値・前半差分・後半差分・全体の純増、08 に元ファイル名と時刻の出典を表示します。例えば 10 → 16 → 12 MB なら、前半は +6 MB、後半は −4 MB、全体は +2 MB です。
+- `-ExportJsonSummary` では `comparisonMode` が `TIME_SERIES` となり、`duringSnapshot`、`duringTotalMB`、`deltaBeforeToDuringBytes`、`deltaDuringToAfterBytes` が加わります。コンソールでも中間ファイルと区間ごとの増減を確認できます。
+- ZIP 内で取得元フォルダをまたぐ3件を明示選択すると、参考差分（`INDEPENDENT_SERIES`）のみを出力します。リーク判定・残存率・単調増加率と MAT・jhat の追加分析は行いません。
+- HPROF 3件で MAT または jhat を指定すると、各ツールで中間ダンプの単体解析結果を再利用し、前半と後半の結果をツールごとに1シートにまとめます。
 
 ## 2ファイル (Before / After) だけで分析する
 
@@ -261,15 +283,15 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 | 指標 | 2ファイル時 |
 |---|---|
 | クラス別 Before / After のサイズ・インスタンス数、純増 (MB・件数)、増加率、新規出現 (NEW) / 消滅クラス | 算出 |
-| リークスコア・リスク・リーク容疑ランキング・総合判定 | Before→After の純増・増加率・新規クラス・WAR/APP 帰属・HPROF Retained Size から算出 |
+| リークスコア・リスク・調査候補の順位・総合判定 | 試験前後の純増・増加率、新たに出現したクラス、WAR/APP への帰属などを基に判定。試験後の HPROF で保持量を計測できた場合は、その値も考慮します |
 | HPROF の Retained Size・GC Root 経路・WAR/ClassLoader/Static/ThreadLocal/JBoss 診断 | HPROF を指定した場合に算出（After が HPROF なら試験後時点の値） |
 | 試験後残存率・During Peak・Before→During / During→After 差分・単調増加率 | **N/A**（試験中を含む 3 時点以上が必要なため。0 除算や擬似的な 100% は出しません） |
 
 - Excel の `01_エグゼクティブサマリー` 6 行目に「分析モード注記」を表示し、`02` / `03` シートの該当列は `N/A` になります。
-- JSON サマリー (`-ExportJsonSummary`) には `comparisonMode` (`BEFORE_AFTER` / `TIME_SERIES` / `SINGLE` / `REFERENCE_ONLY` / `INDEPENDENT_PAIR`)、`hasDuringPhase`、`hasTrendMetrics`、`beforeSnapshot` / `afterSnapshot`（ファイル名・フェーズ・種別・時刻と時刻の出典）、`analysisNotes` を追加しています。2時点比較では `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は `null` です。
+- JSON サマリー (`-ExportJsonSummary`) には `comparisonMode` (`BEFORE_AFTER` / `TIME_SERIES` / `SINGLE` / `REFERENCE_ONLY` / `INDEPENDENT_PAIR` / `INDEPENDENT_SERIES`)、`hasDuringPhase`、`hasTrendMetrics`、`beforeSnapshot` / `afterSnapshot`（ファイル名・フェーズ・種別・時刻と時刻の出典）、`analysisNotes` を追加しています。2時点比較では `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は `null` です。
 - JSON の残存率の単位: 全体の `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は、どちらも 0〜2 の比率（1.0 = 100%、小数 6 桁以内）です。同じ値をパーセント（小数 1 桁）で読む場合は、全体の `unreclaimedPercent` と `topSuspects[].UnreclaimedPercent` を使います。During がない、During ピークが Before 以下、単一スナップショット、前後の入力種別が異なる、またはそのクラスに During の増加がないときは、比率とパーセントの両方が `null` です（0 は書きません）。`topSuspects[].ScoreBreakdown` には後述のリークスコアの項目別の点数が入ります。
 - Before / After をそれぞれ HPROF とヒストグラムの両方で取得した場合 (4 ファイル・2 フェーズ) も、During がないため 2時点比較モードになります（従来は After 側のファイルを During と誤って扱い、残存率を算出していました）。
-- 一過性の負荷とリークを確実に分離したい場合は、試験中のヒストグラム (`-DuringFiles`) を 1 点以上追加してください。同じ測定方式で、Before と After の間にある During だけをピーク・残存率の計算に使います。
+- 一時的な増加と継続的な増加を見分けるには、試験中のヒストグラム (`-DuringFiles`) を 1 点以上追加してください。同じ測定方式で、Before と After の間にある During だけをピーク・残存率の計算に使います。
 - 両フェーズにヒストグラムがそろう場合は実測値を優先し、そろわず両フェーズに HPROF がある場合は推定値同士を比較します。異種の前後ファイルしかない場合は `REFERENCE_ONLY` とし、測定モデルの違いを純増と誤認しないよう、純増・増加率・残存率は Excel で `N/A`、JSON で対応する項目は `null` になります。同種の前後比較にマニフェストは必須ではありません。
 - 時系列入力でも、During のピーク合計が Before 以下で分母が成立しない場合は、全体の試験後残存率は **N/A** になります（0.0% とは表示しません）。
 
@@ -284,7 +306,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 | 対象 | 従来 | 本版 |
 |---|---|---|
-| During を含まない 3 件以上の入力（例: Before×2 / After×2 の 4 ファイル、`[Before, After, After]`） | 中間の Before / After を During と推定し、残存率・単調増加率を算出 | 2時点比較 (`BEFORE_AFTER`) として扱い、残存率・単調増加率は N/A。単調増加のスコア加点がなくなるため、スコア・所見が変わります（例: LeakSimulator が出力した実サンプルのダンプ（HPROF・ヒストグラム）を Before×2 / After×2 として入力した場合、所見 11 件 → 6 件、WarOrderDto のスコア 76 → 64） |
+| During を含まない 3 件以上の入力（例: Before×2 / After×2 の 4 ファイル。上記の日時付き3件を除く） | 中間の Before / After を During と推定し、残存率・単調増加率を算出 | 2時点比較 (`BEFORE_AFTER`) として扱い、残存率・単調増加率は N/A。単調増加のスコア加点がなくなるため、スコア・所見が変わります（例: LeakSimulator が出力した実サンプルのダンプ（HPROF・ヒストグラム）を Before×2 / After×2 として入力した場合、所見 11 件 → 6 件、WarOrderDto のスコア 76 → 64） |
 | 3 件以上の入力で、Before / After のスナップショットのクラス行が 0 件 | そのまま解析 | エラーで停止 |
 | `-InputDir` / `-ManifestPath` で候補ファイルが 2 件以上あるのに有効な入力が 1 件 | 単一スナップショット解析（終了コード 0） | エラーで停止（`-BeforeFiles` / `-AfterFiles` 指定時と同じ）。ダンプ以外の `.txt`（メモ等）を同じフォルダに置いている場合も候補に数えるため、移動するか `-BeforeFiles` / `-AfterFiles` で指定してください |
 | 入力 1 件（単一スナップショット解析） | 残存率・During Peak 等も数値で出力 | Excel は N/A、JSON の `unreclaimedRatio` / `topSuspects[].UnreclaimedRatio` は `null` |
@@ -297,7 +319,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 | シート 06 の配列容量・空きスロット率・Retained | 未計測でも `0` / `0.0%` / `0.00` | 未計測は `N/A`（LinkedList の容量、Streaming の Retained など） |
 | シート 01 のスナップショット表・シート 08 の時刻 | 列名「取得日時(UTC)」。ファイル更新日時やファイル名の日時も区別なく表示し、HPROF ヘッダーが範囲外なら `1970-01-01` | 列名「時刻(UTC)」の隣に「時刻の出典」列を追加。範囲外は `不明`。シート 08 は「時刻の出典」の挿入で H 列以降が 1 列ずつ右にずれます |
 | シート 01・02 の「During Peak (MB)」、シート 02 最終列 | 「During Peak (MB)」「GC Root 最短経路 / 診断コメント」 | 「クラス別 During 最大 (MB)」「診断と GC Root 最短経路」。シート 09 の末尾に残存率の分母の説明行を追加 |
-| シート 01 の容疑クラス所見の「推奨対策アクション」 | 診断文（残存率・純増）を表示 | 「対策は特定できていません。シート 02 の保持元と GC Root 経路を確認してください。」。診断の数値は「エビデンス概要」に表示 |
+| シート 01 のクラス別所見の「次に確認すること」 | 診断文（残存率・純増）を表示 | 「対策は特定できていません。シート 02 の保持元と GC Root 経路を確認してください。」。診断の数値は「判定の根拠」に表示 |
 | シート 01 の容疑クラス TOP10 グラフ | Retained を持つ行が 1 件でもあれば Retained 系列を表示（N/A の行は長さ 0 の棒） | TOP10 のすべての行が Retained を持つときだけ Retained 系列を表示 |
 | コンソールの「試験後 残存率」が N/A のとき | 常に「During なし、または During ピークが Before 以下」 | シート 01 の KPI と同じ理由（単一スナップショット・前後の入力種別が異なる・During なし・During ピーク ≦ Before） |
 
@@ -305,7 +327,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 ### リークスコア (0〜100) の算出方法
 
-リークスコアは `LeakAnalyzer.ComputeLeakScore`（`src/core/HistogramParser.cs`）が以下の配点の合計として算出し、0〜100 にクランプします。リスクレベルの閾値は `config` の `scoring` で変更できます（`criticalThreshold` 既定 75 / `highThreshold` 既定 55 / `mediumThreshold` 既定 35、スコア 15 以上が LOW、未満は INFO）。
+リークスコアは `LeakAnalyzer.ComputeLeakScore`（`src/core/HistogramParser.cs`）が以下の配点の合計として算出し、0〜100 にクランプします。クラスごとのリスク判定には設定 JSON の `analysis` を使います。`criticalLeakScoreThreshold`（既定 75）、`highLeakScoreThreshold`（55）、`mediumLeakScoreThreshold`（35）を高い順に適用し、いずれにも該当しない場合は 15 点以上を LOW、15 点未満を INFO とします。`analysis.highUnreclaimedRatioThreshold`（既定 0.70）は残存率の加点、クラス別の診断、サマリーの強調表示、分析ガイドに反映されます。
 
 **複数スナップショット時**（クラスごとに加点）
 
@@ -373,15 +395,15 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 
 | # | シート名 | 内容・リーク特定での見方 |
 |---|---|---|
-| 1 | `01_エグゼクティブサマリー` | 総合判定・総ヒープ純増・試験後残存率・WAR 領域純増の KPI カード、最優先原因候補と推奨対策一覧、ヒープ推移グラフ＆容疑クラス TOP10 グラフ |
-| 2 | `02_リーク容疑ランキング` | リークスコア (0-100) 順にランク付け。WAR/APP クラス、Before / クラス別 During 最大 / After、純増、残存率、Retained Size、推定保持元 (Holder)、診断と GC Root 最短経路を一望。「クラス別 During 最大」はそのクラス自身の During 各点の最大で、全体の残存率の分母（総ヒープが最大だった During 1 時点）とは別の時点の値のことがあります |
+| 1 | `01_エグゼクティブサマリー` | 総合判定・総ヒープ純増・試験後残存率・WAR 領域純増の KPI カード、優先して調べる項目と確認方法、ヒープ推移と調査候補の上位 10 クラスのグラフ |
+| 2 | `02_リーク容疑ランキング` | リークスコア (0-100) 順にランク付け。WAR/APP クラス、Before / クラス別 During 最大 / After、純増、残存率、Retained Size、推定保持元 (Holder)、診断と GC Root 最短経路を一望。「クラス別 During 最大」はそのクラス自身の During 各点の最大で、全体の残存率の分母（試験中の総ヒープの最大値 − 試験前の総ヒープ）に使う最大値とは、取得時点が異なることがあります |
 | 3 | `03_ヒストグラム時系列推移` | 全スナップショット横並び比較表。Before→During、During→After、Before→After 差分と残存率・単調増加率をデータバー付きで表示 |
 | 4 | `04_HPROF_Dominator分析` | Dominator Tree に基づく Retained Size 上位オブジェクト、**蓄積点 (Accumulation Point)**、支配子クラス構成、Java フィールド名付き GC Root 最短経路（表記の読み方はシート 09 の「GC Root 最短経路」行を参照） |
 | 5 | `05_WAR_ClassLoader分析` | JBoss EAP 8.1.9 `ModuleClassLoader` 一覧（同一 WAR 重複リーク検出）、レイヤー別内訳、パッケージ別占有 TOP |
 | 6 | `06_Static保持_コレクション分析` | WAR/APP の Static フィールド保持 TOP、および肥大化した `HashMap` / `ConcurrentHashMap` / `ArrayList` 等の要素数・配列容量・空きスロット率・格納型・保持元経路。配列容量・空きスロット率・Retained が未計測のセル（LinkedList の容量、Streaming モードの Retained など）は `N/A`。要素数が分からないコレクションは載せません |
 | 7 | `07_JBoss_WAR特化診断` | Undertow ワーカースレッド (`default task-*`) 上の ThreadLocal 残存、HTTP Session、Weld CDI、Hibernate JPA、JDBC/JCA、ECS OOMKill 要因の `DirectByteBuffer` オフヒープ診断 |
 | 8 | `08_スナップショット比較一覧` | 入力ファイル一覧・サイズ・時刻(UTC) と時刻の出典（HPROFヘッダー / マニフェスト / ファイル名 / ファイル更新日時 / 不明）・総オブジェクト数・解析モード・所要時間（性能試験エビデンス監査ログ） |
-| 9 | `09_分析ガイド・凡例` | Shallow/Retained Size・残存率・GC Root 最短経路の表記・JBoss EAP 8.1.9 / ECS OOMKill 調査プレイブック |
+| 9 | `09_分析ガイド・凡例` | Shallow / Retained Size・残存率・GC Root 最短経路の読み方と、JBoss / ECS 環境での確認手順 |
 | 任意 | `10_Eclipse_MAT分析結果` | Eclipse MAT の概要・リーク容疑・上位コンポーネント比較 |
 | 任意 | `java8_jhat分析結果` | Java 8 jhat のオブジェクト数、サイズ、GC Root 数、クラスごとの前後差分 |
 
@@ -441,13 +463,13 @@ JDK のルート、`bin`、`bin\javaw.exe`、`bin\jhat.exe`、JDK 内の `jre\bi
 
 **結果の読み方**
 - 全体のオブジェクト数、合計サイズ、インスタンスのあるクラス名数、クラス定義数、GC Root 数を比較します。同名クラスは ClassLoader をまたいで合算します。サイズは jhat の `getSize()` による推定値で、通常分析や `GC.class_histogram` とは算出方法が異なります。
-- クラスごとに件数、合計サイズ、最大オブジェクトサイズ、件数差、サイズ差、サイズ増減率を表示します。差分は After から Before を引き、サイズ差の絶対値の大きい順に `analysis.topHistogramClasses` 件（既定 500 件）まで表示します。集計は順位で絞る前に行います。
-- 両方の解析が完了した場合に限り、片側で観測されなかったクラスの件数と合計サイズを 0 とします。新規出現時の増減率や、単一 HPROF 入力時の差分は `N/A` です。個体の追跡やリークの確定には使わず、通常のリークスコアも変更しません。
+- クラスごとに件数、合計サイズ、最大オブジェクトサイズ、件数差、サイズ差、サイズ増減率を表示します。2点では After − Before、3点では During − Before と After − During を計算します。サイズ差の絶対値（3点では両区間の大きい方）の大きい順に `analysis.topHistogramClasses` 件（既定 500 件）まで表示します。集計は順位で絞る前に行います。
+- 全時点の解析が完了した場合に限り、その時点で観測されなかったクラスの件数と合計サイズを 0 とします。新規出現時の増減率や、単一 HPROF 入力時の差分は `N/A` です。個体の追跡やリークの確定には使わず、通常のリークスコアも変更しません。
 
 **動作条件と失敗時の扱い**
 - `java.exe`、`jhat.exe`、`javac.exe`、`lib\tools.jar` が揃った JDK 8 が必要です。Eclipse 同梱の JRE 単体や JDK 9 以降では利用できません。ダイアログではファイルの有無を確認し、実行時に `java -version` と `jhat -version` を確認します。
-- Before と After の HPROF を順番に処理します。jhat 2.0 の HTTP リスナーを子 JVM 内でのみ集計用の `QueryListener` に差し替え、待ち受けポートを開きません。JDK 自体は書き換えません。`.hprof.gz` は一時展開するため、非圧縮ファイル 1 件分のディスク空き容量が必要です。
-- HPROF がない、比較対象の採取順や採取元が矛盾する、別フォルダの Before 同士または After 同士を参考比較する、jhat が失敗する、ダンプ 1 件につき 30 分を超える、通常分析と総オブジェクト数が一致しない、などの場合は jhat シートを追加しません。警告と通常分析への切り替え理由をコンソールとシート 01 の注記に表示します。`-ExportJsonSummary` では `java8Jhat` に実行状態と集計結果を記録します。
+- Before、3点比較時の During、After の HPROF を順番に処理します。jhat 2.0 の HTTP リスナーを子 JVM 内でのみ集計用の `QueryListener` に差し替え、待ち受けポートを開きません。JDK 自体は書き換えません。`.hprof.gz` は一時展開するため、非圧縮ファイル 1 件分のディスク空き容量が必要です。
+- HPROF がない、比較対象の採取順や採取元が矛盾する、別フォルダの入力を参考比較する、jhat が失敗する、ダンプ 1 件につき 30 分を超える、通常分析と総オブジェクト数が一致しない、などの場合は jhat シートを追加しません。警告と通常分析への切り替え理由をコンソールとシート 01 の注記に表示します。`-ExportJsonSummary` では `java8Jhat` に実行状態と集計結果を記録します。3点比較の `java8Jhat` には中間集計 `during` と前半・後半のサイズ差（バイト）とオブジェクト数の差も入ります。
 - 通常分析の入力自体が破損している場合は、不完全な差分を出さないよう処理を停止します。
 
 検証には `.\tests\Java8Jhat.Tests.ps1 -Java8Path 'C:\pleiades\java\8\bin\java.exe'` を使用できます。パスを省略すると JDK 不要のテストだけを実行します。
@@ -458,7 +480,7 @@ Windows 11 環境に展開した **Eclipse MAT (Memory Analyzer Tool 1.17.0)** �
 
 - **ダウンロードリンク**: https://www.eclipse.org/downloads/download.php?file=/mat/1.17.0/rcp/MemoryAnalyzer-1.17.0.20260601-win32.win32.x86_64.zip
 - **指定方法**: 展開先フォルダ（例: `C:\tools\mat`）または `ParseHeapDump.bat` / `MemoryAnalyzer.exe` のフルパスを指定してください。
-- **実行内容**: Before / After の `.hprof` に対して `overview`・`suspects`・`top_components` をバッチ実行し、Before / After の両方が揃っている場合は `-baseline` による2スナップショット差分比較 (`suspects2`) も併せて実行します。
+- **実行内容**: 各 HPROF で `overview`・`suspects`・`top_components` を実行します。`suspects2` は2点では Before → After の1回、3点では Before → During と During → After の2回実行します。概要と上位コンポーネントは3点の値と両区間の差分を並べ、リーク候補は各時点・各区間を区別します。区間ごとの取得状況はシート 01、MAT シートと JSON に記録します。
 - **差分の扱い**: MAT の一覧に片側しか出ていない項目は、ゼロ・新規・解消とはせず、差分を N/A と表示します。MAT の前後差分と標準分析は別の根拠であり、同じ JVM・同じ採取条件だったことを確認してください。
 - **入力の確認**: 明示指定したファイルが解析できない場合、別フェーズのファイルで代用しません。マニフェストは省略できますが、記載した採取時刻が不正、または HPROF ヘッダーと矛盾する場合は確認を求めます。
 - **作業領域**: MAT のインデックスなどは一時領域に出力します。元の HPROF と一時領域が別ドライブの場合はコピーを作るため、一時領域の空き容量を確認してください。

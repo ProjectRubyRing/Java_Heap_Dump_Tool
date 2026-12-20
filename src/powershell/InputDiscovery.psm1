@@ -33,7 +33,7 @@ function Test-IsHistogramTextFile {
         while ($linesChecked -lt 80 -and (-not $sr.EndOfStream)) {
             $line = $sr.ReadLine()
             $linesChecked++
-            if ($line -match '#instances\s+#bytes\s+class name' -or $line -match '^\s*1:\s+\d+\s+\d+\s+\S+') {
+            if ($line -match '#instances\s+#bytes\s+class name' -or $line -match '^\s*1:\s+[0-9,]+\s+[0-9,]+\s+\S+') {
                 return $true
             }
         }
@@ -126,17 +126,17 @@ function Get-SnapshotRequestedPaths {
     )
     $paths = New-Object System.Collections.Generic.List[string]
     if (-not [string]::IsNullOrEmpty($ManifestPath) -and (Test-Path -LiteralPath $ManifestPath)) {
-        $manifestDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ManifestPath))
+        $manifestDir = [System.IO.Path]::GetDirectoryName($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ManifestPath))
         $json = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         foreach ($entry in @(Get-OptionalJsonValue -Object $json -Name 'snapshots')) {
             $p = [string](Get-OptionalJsonValue -Object $entry -Name 'path')
             if ([string]::IsNullOrEmpty($p)) { continue }
             if (-not [System.IO.Path]::IsPathRooted($p)) { $p = Join-Path $manifestDir $p }
-            $paths.Add([System.IO.Path]::GetFullPath($p))
+            $paths.Add($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($p))
         }
     }
     foreach ($f in @(@($BeforeFiles) + @($DuringFiles) + @($AfterFiles) + @($UnlabeledFiles))) {
-        if (-not [string]::IsNullOrEmpty($f)) { $paths.Add([System.IO.Path]::GetFullPath($f)) }
+        if (-not [string]::IsNullOrEmpty($f)) { $paths.Add($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($f)) }
     }
     return $paths.ToArray()
 }
@@ -232,7 +232,7 @@ function Get-SnapshotInputs {
         if (-not (Test-Path -LiteralPath $Path)) {
             throw "入力ファイルが存在しません: $Path"
         }
-        $full = [System.IO.Path]::GetFullPath($Path)
+        $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($Path)
         if (-not $seenPaths.Add($full)) { return }
 
         $srcType = Resolve-InputFileType -FilePath $full
@@ -266,6 +266,7 @@ function Get-SnapshotInputs {
             HasFileNameTimestamp = ($null -ne $nameTs)
             FileNameTimestampUtc = $nameTs
             FileNamePhase = $namePhase
+            IsDatedTriple = $false
             PairPhase     = ''
             IsAfterPair   = $false  # Compatibility for callers of Get-SnapshotInputs
             CaptureGroup = $CaptureGroup
@@ -279,7 +280,7 @@ function Get-SnapshotInputs {
         if (-not (Test-Path -LiteralPath $ManifestPath)) {
             throw "マニフェストファイルが見つかりません: $ManifestPath"
         }
-        $manifestDir = [System.IO.Path]::GetDirectoryName([System.IO.Path]::GetFullPath($ManifestPath))
+        $manifestDir = [System.IO.Path]::GetDirectoryName($ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ManifestPath))
         $json = Get-Content -LiteralPath $ManifestPath -Raw -Encoding UTF8 | ConvertFrom-Json
         $manifestSnapshots = Get-OptionalJsonValue -Object $json -Name 'snapshots'
         if ($null -eq $manifestSnapshots) {
@@ -357,12 +358,48 @@ function Get-SnapshotInputs {
         @{ Expression = { $_.FileName } }, `
         @{ Expression = { $_.FilePath } })
 
-    # 2 snapshots only (試験前・試験後の2ファイル比較): always Before -> After.
-    #  - manifest order After -> Before is swapped back by phase label
-    #  - only one side labelled Before/After: keep that label, the other side becomes the opposite
-    #  - no Before/After label (Unknown / During) or duplicated labels: earlier = Before, later = After
-    #  - a warning is written whenever a phase is relabelled or the order is changed
     $sortedCount = Get-InputSafeCount $sorted
+    # A damaged histogram in a dated set must not silently downgrade a directory run to two points.
+    if ($sortedCount -eq 2 -and $seenPaths.Count -eq 3 -and @($sorted | Where-Object {
+        $_.SourceType -eq 'HISTOGRAM' -and $_.HasFileNameTimestamp -and $_.FileNamePhase -in @('Before','After') -and
+        $_.FileName -match $_.FileNamePhase
+    }).Count -eq 2) {
+        foreach ($path in $seenPaths) {
+            if ($path -in $sorted.FilePath) { continue }
+            $name = [IO.Path]::GetFileName($path)
+            if ($name -match '(before|after)' -and $name -match $script:SnapshotTimestampPattern) {
+                throw "3時点比較のヒストグラムを読み取れません: $name。2時点に切り替えずに中止します。"
+            }
+        }
+    }
+    # Three collector files may repeat either label, even across a date boundary.
+    # Never promote a second format from the same capture to a separate time point.
+    if ($sortedCount -eq 3 -and @($sorted | Where-Object {
+        $_.SourceType -ne $sorted[0].SourceType -or $_.FileNamePhase -notin @('Before','After') -or
+        $_.FileName -notmatch $_.FileNamePhase
+    }).Count -eq 0 -and @($sorted | Where-Object { $_.FileName -match $script:SnapshotTimestampPattern }).Count -gt 0) {
+        $groups = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::Ordinal)
+        $times = New-Object 'System.Collections.Generic.HashSet[DateTime]'
+        foreach ($item in $sorted) {
+            if (-not $item.HasFileNameTimestamp) {
+                throw "3時点比較のファイル名の日時が不正または未指定です: $($item.FileName)。3 件とも採取日時を含めてください。"
+            }
+            if (-not $times.Add($item.FileNameTimestampUtc)) {
+                throw "3時点比較のファイル名に同時刻の入力があります: $($item.FileName)。比較順を決められません。"
+            }
+            if ($item.CaptureGroup) { [void]$groups.Add($item.CaptureGroup) }
+        }
+        if ($groups.Count -gt 1) { throw '3時点の captureGroup が異なるため比較できません。' }
+
+        $sorted = @($sorted | Sort-Object FileNameTimestampUtc)
+        for ($i = 0; $i -lt 3; $i++) {
+            $sorted[$i].Phase = @('Before', 'During', 'After')[$i]
+            $sorted[$i].PhaseRank = Get-PhaseSortRank $sorted[$i].Phase
+            $sorted[$i].IsDatedTriple = $true
+        }
+    }
+
+    # Two snapshots keep their existing phase rules, including same-label pairs.
     if ($sortedCount -eq 2) {
         $p0 = [string]$sorted[0].Phase
         $p1 = [string]$sorted[1].Phase

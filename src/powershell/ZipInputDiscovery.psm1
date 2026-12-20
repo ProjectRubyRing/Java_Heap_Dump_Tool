@@ -164,7 +164,7 @@ function Open-ZipArchiveForRead {
     Add-Type -AssemblyName System.IO.Compression
     Add-Type -AssemblyName System.IO.Compression.FileSystem
 
-    $fullPath = [System.IO.Path]::GetFullPath($ZipPath)
+    $fullPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ZipPath)
     $zip = $null
     try {
         $zip = [System.IO.Compression.ZipFile]::OpenRead($fullPath)
@@ -282,9 +282,10 @@ function Open-NestedZipForRead {
         [System.IO.Compression.ZipArchiveEntry]$Entry
     )
     $tmpPath = Join-Path ([System.IO.Path]::GetTempPath()) ('JavaHeapDumpTool_NestedZip_{0}.zip' -f ([Guid]::NewGuid().ToString('N').Substring(0, 12)))
+    $outStream = $null
     $inStream = $Entry.Open()
     try {
-        $outStream = New-Object System.IO.FileStream($tmpPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
+        $outStream = New-Object System.IO.FileStream($tmpPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
         try {
             $inStream.CopyTo($outStream, 1048576)
         }
@@ -293,7 +294,7 @@ function Open-NestedZipForRead {
         }
     }
     catch {
-        if (Test-Path -LiteralPath $tmpPath) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
+        if ($null -ne $outStream) { Remove-Item -LiteralPath $tmpPath -Force -ErrorAction SilentlyContinue }
         throw
     }
     finally {
@@ -471,7 +472,7 @@ function Find-ZipHeapDumpTargets {
         [string]$ZipPath
     )
 
-    $fullZipPath = [System.IO.Path]::GetFullPath($ZipPath)
+    $fullZipPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($ZipPath)
     $zip = Open-ZipArchiveForRead -ZipPath $fullZipPath
     try {
         $strictHprofByDir   = New-Object 'System.Collections.Generic.Dictionary[string, System.Collections.Generic.List[object]]' ([System.StringComparer]::OrdinalIgnoreCase)
@@ -499,6 +500,7 @@ function Find-ZipHeapDumpTargets {
 
             $anchors = New-Object 'System.Collections.Generic.Dictionary[string, object]' ([System.StringComparer]::OrdinalIgnoreCase)
 
+            $additionalFolders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
             $ensureAnchor = {
                 param([string]$BaseDir, [string]$SearchDir, [bool]$IsPerfLayout, [bool]$IsHprofSubfolder = $false)
                 if (-not $anchors.ContainsKey($BaseDir)) {
@@ -567,11 +569,28 @@ function Find-ZipHeapDumpTargets {
                             }
                         }
                     }
+                    # A dated triple may be split over two or three folders. Keep the
+                    # original groups first so -NoDialog still selects the same source.
+                    $dated = @($HistoMap.Values | ForEach-Object { $_ } | Where-Object {
+                        $_.Phase -in @('Before','After') -and $_.FileName -match $_.Phase -and
+                        $null -ne (Resolve-TimestampFromName $_.FileName)
+                    })
+                    if ($dated.Count -ge 3) {
+                        foreach ($entry in $dated) {
+                            if (-not $anchors.ContainsKey($entry.EntryDir)) {
+                                [void]$additionalFolders.Add($entry.EntryDir)
+                                & $ensureAnchor $entry.EntryDir $entry.EntryDir $false
+                            }
+                        }
+                    }
                 }
             }
 
             $gList = New-Object 'System.Collections.Generic.List[object]'
-            $sortedBaseDirs = @($anchors.Keys | Sort-Object @{ Expression = { if ([string]::IsNullOrEmpty($_)) { 0 } else { 1 } } }, @{ Expression = { $_.ToLowerInvariant() } })
+            $sortedBaseDirs = @($anchors.Keys | Sort-Object `
+                @{ Expression = { $additionalFolders.Contains($_) } }, `
+                @{ Expression = { if ([string]::IsNullOrEmpty($_)) { 0 } else { 1 } } }, `
+                @{ Expression = { $_.ToLowerInvariant() } })
 
             foreach ($baseKey in $sortedBaseDirs) {
                 $anc = $anchors[$baseKey]
@@ -693,10 +712,21 @@ function Assert-ZipSingleCaptureGroup {
     $folders = New-Object 'System.Collections.Generic.HashSet[string]' ([StringComparer]::OrdinalIgnoreCase)
     foreach ($item in $SelectedTargets) { [void]$folders.Add([string]$item.BaseDir) }
     if ($folders.Count -le 1) { return }
+    if ((Get-ZipSafeCount $SelectedTargets) -eq 3) {
+        foreach ($item in $SelectedTargets) {
+            if (-not $item.PSObject.Properties['FileName'] -or -not $item.PSObject.Properties['SourceType'] -or
+                -not $item.PSObject.Properties['Phase'] -or $item.SourceType -ne $SelectedTargets[0].SourceType -or
+                $item.Phase -notin @('Before','After') -or $item.FileName -notmatch $item.Phase -or
+                $null -eq (Resolve-TimestampFromName $item.FileName)) {
+                throw 'ZIP の複数フォルダでの3時点比較には、同じ形式で before または after と日時を含む 3 件を選択してください。'
+            }
+        }
+        return
+    }
     if ((Get-ZipSafeCount $SelectedTargets) -ne 2 -or
         $SelectedTargets[0].Phase -notin @('Before', 'After') -or $SelectedTargets[0].Phase -ne $SelectedTargets[1].Phase -or
         $SelectedTargets[0].SourceType -ne $SelectedTargets[1].SourceType) {
-        throw 'ZIP の複数フォルダをまたげるのは同じ形式の After 同士または Before 同士の 2 件の参考比較だけです。それ以外は1フォルダ内で選択してください。'
+        throw 'ZIP の複数フォルダをまたげるのは同じ形式の After 同士または Before 同士の 2 件、または日時付きの Before / After 3 件の参考比較だけです。それ以外は1フォルダ内で選択してください。'
     }
 }
 
@@ -800,7 +830,7 @@ function Show-ZipFileOpenDialog {
             $dlg.CheckPathExists = $true
             $dlg.Multiselect = $false
             if (-not [string]::IsNullOrEmpty($InitDir) -and (Test-Path -LiteralPath $InitDir -PathType Container)) {
-                $dlg.InitialDirectory = [System.IO.Path]::GetFullPath($InitDir)
+                $dlg.InitialDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($InitDir)
             }
             $result = $dlg.ShowDialog($owner)
             if ($result -eq [System.Windows.Forms.DialogResult]::OK) {
@@ -1068,7 +1098,7 @@ function New-ZipTargetSelectionForm {
         if ((Get-ZipSafeCount $folderSet) -gt 1) {
             try {
                 Assert-ZipSingleCaptureGroup -SelectedTargets @($checked | ForEach-Object { $_.Tag })
-                $msg += '  ※ フォルダをまたぐ同じフェーズの 2 件は参考差分のみです。リーク判定は保留します。'
+                $msg += '  ※ フォルダをまたぐ比較は参考差分のみです。リーク判定は保留します。'
                 $st.SummaryLabel.ForeColor = [System.Drawing.Color]::DarkOrange
             }
             catch {
@@ -1354,13 +1384,14 @@ function Expand-ZipSelectedTargets {
 
     # 展開前の空き容量チェック: 数GB級の hprof を展開し切れずに途中失敗すると原因の
     # 分かりにくい I/O エラーになるため、必要量を確保できない場合は明確な理由で停止する。
+    $DestinationRoot = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($DestinationRoot)
     $totalUncompressedBytes = [long]0
     foreach ($t in $targets) {
         $ubProp = $t.PSObject.Properties['UncompressedBytes']
         if ($null -ne $ubProp -and $null -ne $ubProp.Value) { $totalUncompressedBytes += [long]$ubProp.Value }
     }
     if ($totalUncompressedBytes -gt 0) {
-        $driveRoot = [System.IO.Path]::GetPathRoot([System.IO.Path]::GetFullPath($DestinationRoot))
+        $driveRoot = [System.IO.Path]::GetPathRoot($DestinationRoot)
         if (-not [string]::IsNullOrEmpty($driveRoot) -and (-not $driveRoot.StartsWith('\\'))) {
             $drive = $null
             try { $drive = New-Object System.IO.DriveInfo($driveRoot) } catch { $drive = $null }
@@ -1374,8 +1405,8 @@ function Expand-ZipSelectedTargets {
         New-Item -ItemType Directory -Path $DestinationRoot -Force | Out-Null
         $createdRoot = $true
     }
-    $destRootFull = [System.IO.Path]::GetFullPath($DestinationRoot).TrimEnd('\', '/')
-    $destRootPrefix = $destRootFull + [System.IO.Path]::DirectorySeparatorChar
+    $destRootFull = $DestinationRoot
+    $destRootPrefix = $destRootFull.TrimEnd('\', '/') + [System.IO.Path]::DirectorySeparatorChar
 
     $zip = $null
     $extracted = New-Object 'System.Collections.Generic.List[object]'
@@ -1461,7 +1492,7 @@ function Expand-ZipSelectedTargets {
 
             $inStream = $entry.Open()
             try {
-                $outStream = New-Object System.IO.FileStream($outPath, [System.IO.FileMode]::Create, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
+                $outStream = New-Object System.IO.FileStream($outPath, [System.IO.FileMode]::CreateNew, [System.IO.FileAccess]::Write, [System.IO.FileShare]::None, 1048576)
                 try {
                     $inStream.CopyTo($outStream, 1048576)
                 }

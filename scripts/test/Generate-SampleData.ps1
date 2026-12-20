@@ -33,7 +33,7 @@ $ErrorActionPreference = 'Stop'
 
 $scriptRoot = Split-Path -Parent (Split-Path -Parent (Split-Path -Parent $MyInvocation.MyCommand.Path))
 $testDir    = Join-Path $scriptRoot 'scripts\test'
-$absOutDir  = [System.IO.Path]::GetFullPath($OutputDir)
+$absOutDir  = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputDir)
 
 if (-not (Test-Path -LiteralPath $absOutDir)) {
     New-Item -ItemType Directory -Path $absOutDir -Force | Out-Null

@@ -6,7 +6,7 @@
 #  - ZIP entries: the strict names of Resolve-ZipHeapDumpFileName first (heap_before_*,
 #    heap_histogram_before_*, ECS yyyyMMdd_HHmmss_before_*); other names by the file name,
 #    and only when that is Unknown by the folder path (Resolve-SnapshotDirectoryPhase).
-#  - Get-SnapshotInputs then applies the two-file Before/After rule and orders three or
+#  - Get-SnapshotInputs then handles pairs, dated Before/After triples and orders three or
 #    more Unknown inputs by time as Before / During ... / After.
 $script:SnapshotTimestampPattern = '(?<![0-9])20[0-9]{2}[-_]?[0-9]{2}[-_]?[0-9]{2}[Tt_\-]?[0-9]{2}[-_:]?[0-9]{2}(?:[-_:]?[0-9]{2})?(?![0-9])'
 

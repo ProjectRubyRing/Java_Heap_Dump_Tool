@@ -143,7 +143,7 @@ function Invoke-Java8JhatAnalysis {
     try {
         $jdk = Resolve-Java8JhatInstallation -Path $Java8Path
         if ($jdk.State -ne 'Available') { throw '指定先に JDK 8 の java・jhat・javac・lib\tools.jar が揃っていません。' }
-        if ($Report.ComparisonMode -eq 'INDEPENDENT_PAIR') { throw '異なる ZIP 採取元の参考比較は対象外です。' }
+        if ($Report.ComparisonMode -in @('INDEPENDENT_PAIR','INDEPENDENT_SERIES')) { throw '異なる ZIP 採取元の参考比較は対象外です。' }
         $selected = Select-ComparisonHprofs -Report $Report
         if ($selected.Warning) { throw $selected.Warning }
         if ($null -eq $selected.Before -and $null -eq $selected.After) { throw '分析対象の HPROF がありません。' }
@@ -164,7 +164,11 @@ function Invoke-Java8JhatAnalysis {
         $source = Join-Path $PSScriptRoot '../java/QueryListener.java'
         Invoke-JhatProcess -File $jdk.Javac -Arguments @('-proc:none','-encoding','UTF-8','-classpath',$jdk.ToolsJar,'-d','classes',$source) -WorkDir $work -TimeoutSeconds 60
         $before = Read-JhatSnapshot $selected.Before $jdk $work $TimeoutSeconds
+        $during = Read-JhatSnapshot $selected.During $jdk $work $TimeoutSeconds
         $after = Read-JhatSnapshot $selected.After $jdk $work $TimeoutSeconds
+        if ($null -ne $during) {
+            return [JavaHeapDumpTool.JhatComparison]::BuildSeries($before, $during, $after, $version, $TopClasses)
+        }
         return [JavaHeapDumpTool.JhatComparison]::Build($before, $after, $version, $TopClasses)
     }
     catch {

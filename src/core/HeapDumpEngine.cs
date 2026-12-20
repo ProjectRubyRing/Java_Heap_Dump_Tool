@@ -67,36 +67,26 @@ namespace JavaHeapDumpTool
         public static string NormalizeHiddenClassSuffix(string formatted)
         {
             if (string.IsNullOrEmpty(formatted)) return formatted;
-            string s = formatted;
-
-            int li = s.IndexOf("$$Lambda$0x", StringComparison.Ordinal);
-            if (li < 0) li = s.IndexOf("$$Lambda+0x", StringComparison.Ordinal);
-            if (li >= 0)
-            {
-                int keep = li + "$$Lambda$".Length; // same length (9) for "$$Lambda+"
-                int end = keep + 2; // skip "0x"
-                while (end < s.Length && IsHexDigit(s[end])) end++;
-                if (end > keep + 2) s = s.Substring(0, li) + "$$Lambda$" + s.Substring(end);
-            }
-
-            int si = s.LastIndexOf("/0x", StringComparison.Ordinal);
-            if (si >= 0 && si + 3 < s.Length)
-            {
-                bool allHex = true;
-                for (int i = si + 3; i < s.Length; i++)
-                {
-                    if (!IsHexDigit(s[i])) { allHex = false; break; }
-                }
-                if (allHex) s = s.Substring(0, si);
-            }
-            return s;
+            // jcmd prints /0x..., HPROF uses +0x..., and newer lambdas can use $0x....
+            // Only a terminal hexadecimal address is disposable. Keep numbered lambda IDs.
+            int address = formatted.LastIndexOf("0x", StringComparison.Ordinal);
+            if (address <= 0 || address + 2 == formatted.Length) return formatted;
+            char separator = formatted[address - 1];
+            const string marker = "$$Lambda";
+            int start = address - 1 - marker.Length;
+            bool lambda = start >= 0 && string.CompareOrdinal(formatted, start, marker, 0, marker.Length) == 0;
+            if (separator != '/' && separator != '+' && !(lambda && separator == '$')) return formatted;
+            for (int i = address + 2; i < formatted.Length; i++)
+                if (!IsHexDigit(formatted[i])) return formatted;
+            return formatted.Substring(0, address - 1) + (lambda ? "$" : "");
         }
 
         public static string FormatJvmClassName(string raw)
         {
             if (string.IsNullOrEmpty(raw)) return "<unknown>";
-            string s = raw.Replace('/', '.');
-            if (!s.StartsWith("[")) return NormalizeHiddenClassSuffix(s);
+            // Strip the address before converting JVM package separators.
+            if (raw[0] != '[') return NormalizeHiddenClassSuffix(raw).Replace('/', '.');
+            string s = raw;
 
             int dims = 0;
             while (dims < s.Length && s[dims] == '[') dims++;
@@ -110,11 +100,11 @@ namespace JavaHeapDumpTool
             else if (rest == "J") baseName = "long";
             else if (rest == "S") baseName = "short";
             else if (rest == "Z") baseName = "boolean";
-            else if (rest.StartsWith("L") && rest.EndsWith(";"))
+            else if (rest.StartsWith("L", StringComparison.Ordinal) && rest.EndsWith(";", StringComparison.Ordinal))
                 baseName = rest.Substring(1, rest.Length - 2);
             else
                 baseName = rest;
-            baseName = NormalizeHiddenClassSuffix(baseName);
+            baseName = NormalizeHiddenClassSuffix(baseName).Replace('/', '.');
 
             StringBuilder sb = new StringBuilder(baseName.Length + dims * 2);
             sb.Append(baseName);
@@ -126,7 +116,7 @@ namespace JavaHeapDumpTool
         {
             if (string.IsNullOrEmpty(formattedName)) return "";
             string s = formattedName;
-            while (s.EndsWith("[]")) s = s.Substring(0, s.Length - 2);
+            while (s.EndsWith("[]", StringComparison.Ordinal)) s = s.Substring(0, s.Length - 2);
             return s;
         }
 
@@ -185,9 +175,9 @@ namespace JavaHeapDumpTool
             // Heuristic fallback: non-JDK, non-JBoss, non-common-3rd-party classes in an app dump
             if (baseName.IndexOf('.') > 0)
             {
-                if (baseName.StartsWith("org.eclipse.") || baseName.StartsWith("org.antlr.") ||
-                    baseName.StartsWith("org.objectweb.") || baseName.StartsWith("io.grpc.") ||
-                    baseName.StartsWith("com.github.") || baseName.StartsWith("org.bouncycastle."))
+                if (baseName.StartsWith("org.eclipse.", StringComparison.Ordinal) || baseName.StartsWith("org.antlr.", StringComparison.Ordinal) ||
+                    baseName.StartsWith("org.objectweb.", StringComparison.Ordinal) || baseName.StartsWith("io.grpc.", StringComparison.Ordinal) ||
+                    baseName.StartsWith("com.github.", StringComparison.Ordinal) || baseName.StartsWith("org.bouncycastle.", StringComparison.Ordinal))
                     return "3RD_PARTY";
                 return "APP_CANDIDATE";
             }
@@ -198,7 +188,7 @@ namespace JavaHeapDumpTool
         public static bool IsActionableAppLayer(string layer)
         {
             if (string.IsNullOrEmpty(layer)) return false;
-            return layer.StartsWith("WAR:") || layer == "APP" || layer == "APP_CANDIDATE";
+            return layer.StartsWith("WAR:", StringComparison.Ordinal) || layer == "APP" || layer == "APP_CANDIDATE";
         }
 
         public static bool IsJdkClass(string baseName)
@@ -209,14 +199,14 @@ namespace JavaHeapDumpTool
                 baseName == "double" || baseName == "boolean")
                 return true;
 
-            return baseName.StartsWith("java.") ||
-                   baseName.StartsWith("javax.") ||
-                   baseName.StartsWith("jdk.") ||
-                   baseName.StartsWith("sun.") ||
-                   baseName.StartsWith("com.sun.") ||
-                   baseName.StartsWith("org.w3c.") ||
-                   baseName.StartsWith("org.xml.") ||
-                   baseName.StartsWith("org.ietf.");
+            return baseName.StartsWith("java.", StringComparison.Ordinal) ||
+                   baseName.StartsWith("javax.", StringComparison.Ordinal) ||
+                   baseName.StartsWith("jdk.", StringComparison.Ordinal) ||
+                   baseName.StartsWith("sun.", StringComparison.Ordinal) ||
+                   baseName.StartsWith("com.sun.", StringComparison.Ordinal) ||
+                   baseName.StartsWith("org.w3c.", StringComparison.Ordinal) ||
+                   baseName.StartsWith("org.xml.", StringComparison.Ordinal) ||
+                   baseName.StartsWith("org.ietf.", StringComparison.Ordinal);
         }
 
         private static bool MatchesAnyPrefix(string name, string[] prefixes)
@@ -852,6 +842,9 @@ namespace JavaHeapDumpTool
         public long InstanceCount { get; set; }
         public long ShallowBytes { get; set; }
         public long RetainedBytes { get; set; }
+        // A class may be loaded more than once. Only the union is additive by display name.
+        internal long SameNameOverlapBytes;
+        internal long RetainedContribution { get { return RetainedBytes - SameNameOverlapBytes; } }
     }
 
     public class DominatorSuspect
@@ -994,6 +987,14 @@ namespace JavaHeapDumpTool
         public int IdSize { get; set; }
         public DateTime TimestampUtc { get; set; }
         public string AnalysisModeUsed { get; set; }
+        internal bool IsPrunedGraph
+        {
+            get { return (AnalysisModeUsed ?? "").StartsWith("Pruned-Leaf-Graph", StringComparison.Ordinal); }
+        }
+        public bool HasComputedRetained
+        {
+            get { return AnalysisModeUsed == "Full-Graph" || IsPrunedGraph; }
+        }
         public double ParseSeconds { get; set; }
 
         public long TotalObjects { get; set; }
@@ -1084,6 +1085,7 @@ namespace JavaHeapDumpTool
         public long InstanceCount;
         public long ShallowBytes;
         public long RetainedBytes;
+        public long SameNameOverlapBytes;
         public bool HasClassDump;
         public bool FieldsResolved;
         public bool IsCollectionClass;
@@ -3294,8 +3296,6 @@ namespace JavaHeapDumpTool
             else
             {
                 // Streaming fallback mode: still produce Static Holders, Collections, ThreadLocals, ClassLoaders!
-                result.ReachableObjects = totalObjs;
-                result.ReachableShallowBytes = totalShallow;
                 BuildStreamingDiagnostics(
                     result, classList, classLoaderNames, collectionCandidates, arrayLengths,
                     threadsByObjId, threadLocalMapToTableId, tlTableElements, tlEntryKeyVal);
@@ -4284,6 +4284,11 @@ namespace JavaHeapDumpTool
             List<long> denseToCl = new List<long>(256);
             int[] classToClDense = new int[classList.Count];
 
+            // Only distinct class IDs sharing a display name need an additional depth counter.
+            Dictionary<string, int> firstByName = new Dictionary<string, int>(classList.Count, StringComparer.Ordinal);
+            int[] sharedName = new int[classList.Count];
+            int[] nameDepth = new int[classList.Count + 1];
+
             Dictionary<string, int> layerToDense = new Dictionary<string, int>(32);
             List<string> denseToLayer = new List<string>(32);
             int[] classToLayerDense = new int[classList.Count];
@@ -4295,6 +4300,12 @@ namespace JavaHeapDumpTool
             for (int i = 0; i < classList.Count; i++)
             {
                 ClassMeta cm = classList[i];
+                int first;
+                if (firstByName.TryGetValue(cm.FormattedName, out first))
+                    sharedName[i] = sharedName[first] = first + 1;
+                else
+                    firstByName.Add(cm.FormattedName, i);
+
                 long clId = cm.ClassLoaderId;
                 int d;
                 if (!clToDense.TryGetValue(clId, out d))
@@ -4353,9 +4364,13 @@ namespace JavaHeapDumpTool
                     int cIdx = nodeClassIdx[child];
                     if (cIdx >= 0 && cIdx < classList.Count)
                     {
-                        if (classDepthCount[cIdx] == 0)
+                        if (classDepthCount[cIdx]++ == 0)
+                        {
                             classList[cIdx].RetainedBytes += retainedBytes[child];
-                        classDepthCount[cIdx]++;
+                            int group = sharedName[cIdx];
+                            if (group != 0 && nameDepth[group]++ > 0)
+                                classList[cIdx].SameNameOverlapBytes += retainedBytes[child];
+                        }
 
                         int clD = classToClDense[cIdx];
                         if (clDepthCount[clD] == 0)
@@ -4391,7 +4406,8 @@ namespace JavaHeapDumpTool
                         int cIdx = nodeClassIdx[leaving];
                         if (cIdx >= 0 && cIdx < classList.Count)
                         {
-                            classDepthCount[cIdx]--;
+                            if (--classDepthCount[cIdx] == 0 && sharedName[cIdx] != 0)
+                                nameDepth[sharedName[cIdx]]--;
                             clDepthCount[classToClDense[cIdx]]--;
                             layerDepthCount[classToLayerDense[cIdx]]--;
                             pkgDepthCount[classToPkgDense[cIdx]]--;
@@ -5248,7 +5264,7 @@ namespace JavaHeapDumpTool
                         if (isStale)
                             tld.Note = "プールスレッドに、キーが GC 済みの Stale ThreadLocal エントリが残っています。remove() 漏れによるメモリ / ClassLoader リークの可能性があります。";
                         else if (isAppRelated)
-                            tld.Note = "JBoss Undertow のワーカースレッドに WAR 関連の ThreadLocal 値が残っています。リクエスト終了時の finally ブロックで ThreadLocal.remove() を必ず呼んでください。";
+                            tld.Note = "ワーカースレッドの ThreadLocal がアプリに関連付いています。処理終了時に finally で ThreadLocal.remove() を呼んでいるか確認してください。";
                         else
                             tld.Note = "ワーカースレッドに 1 MB 以上の ThreadLocal 値が残っています。スレッドの再利用で解放されないため、remove() の呼び出しを確認してください。";
                     }
@@ -5433,7 +5449,7 @@ namespace JavaHeapDumpTool
                 tld.IsUndertowOrWorkerThread = isWorker;
                 tld.ThreadTopFrame = tr.TopFrame ?? "";
                 tld.ThreadLocalKeyClass = "(Streaming モードのため未解決)";
-                tld.ValueClassName = string.Format("(ThreadLocal エントリ {0} 件 / Stale {1} 件)", live, stale);
+                tld.ValueClassName = string.Format("値あり {0} 件（うちキー解放済み {1} 件）", live + stale, stale);
                 tld.ValueLayer = "N/A";
                 tld.ValueShallowBytes = 0;
                 tld.ValueRetainedBytes = 0;
@@ -5508,7 +5524,8 @@ namespace JavaHeapDumpTool
                     ClassLoaderName = cm.ClassLoaderName,
                     InstanceCount = cm.InstanceCount,
                     ShallowBytes = cm.ShallowBytes,
-                    RetainedBytes = cm.RetainedBytes
+                    RetainedBytes = cm.RetainedBytes,
+                    SameNameOverlapBytes = cm.SameNameOverlapBytes
                 };
                 result.ClassStats.Add(st);
 
@@ -5569,6 +5586,13 @@ namespace JavaHeapDumpTool
             for (int i = 0; i < maxPkg; i++) result.PackageSummaries.Add(pkgs[i]);
         }
 
+        private static string DescribeResource(HprofAnalysisResult result, string label, ClassMeta cm)
+        {
+            string retained = result.HasComputedRetained
+                ? string.Format("{0:N2} MB", cm.RetainedBytes / (1024.0 * 1024.0)) : "N/A";
+            return string.Format("{0} {1:N0} 件（Retained {2}）", label, cm.InstanceCount, retained);
+        }
+
         private void BuildJBossResourceDiagnostics(HprofAnalysisResult result, List<ClassMeta> classList, long directBufferCap)
         {
             // Duplicate WAR ClassLoader check
@@ -5612,7 +5636,7 @@ namespace JavaHeapDumpTool
                         ShallowBytes = cm.ShallowBytes,
                         RetainedBytes = cm.RetainedBytes,
                         RiskLevel = risk,
-                        Detail = string.Format("HTTPセッション {0:N0} 件（Retained {1:N2} MB）", cm.InstanceCount, cm.RetainedBytes / (1024.0 * 1024.0)),
+                        Detail = DescribeResource(result, "HTTP セッション", cm),
                         Remediation = "session-timeout の設定値、不要なセッション属性の削除、session.invalidate() の呼び忘れ、ステートレス化の余地を確認してください。"
                     });
                 }
@@ -5629,7 +5653,7 @@ namespace JavaHeapDumpTool
                             ShallowBytes = cm.ShallowBytes,
                             RetainedBytes = cm.RetainedBytes,
                             RiskLevel = cm.RetainedBytes >= 50L * 1024 * 1024 ? "HIGH" : "MEDIUM",
-                            Detail = string.Format("Weld CDIスコープ管理オブジェクト {0:N0} 件（Retained {1:N2} MB）", cm.InstanceCount, cm.RetainedBytes / (1024.0 * 1024.0)),
+                            Detail = DescribeResource(result, "Weld CDI のスコープ管理オブジェクト", cm),
                             Remediation = "@ApplicationScoped/@SessionScoped/@ConversationScoped Bean内のコレクション蓄積や@Dependentリークを確認してください。"
                         });
                     }
@@ -5647,7 +5671,7 @@ namespace JavaHeapDumpTool
                             ShallowBytes = cm.ShallowBytes,
                             RetainedBytes = cm.RetainedBytes,
                             RiskLevel = (cm.RetainedBytes >= 50L * 1024 * 1024 || cm.InstanceCount >= 500) ? "HIGH" : "MEDIUM",
-                            Detail = string.Format("JPA/Hibernate永続化コンテキスト {0:N0} 件（Retained {1:N2} MB）", cm.InstanceCount, cm.RetainedBytes / (1024.0 * 1024.0)),
+                            Detail = DescribeResource(result, "JPA / Hibernate の永続化コンテキスト", cm),
                             Remediation = "バッチ処理中のEntityManager.flush()/clear()不足、未クローズのEntityManager、長時間トランザクションを確認してください。"
                         });
                     }
@@ -5665,7 +5689,7 @@ namespace JavaHeapDumpTool
                             ShallowBytes = cm.ShallowBytes,
                             RetainedBytes = cm.RetainedBytes,
                             RiskLevel = cm.InstanceCount >= 1000 ? "HIGH" : "MEDIUM",
-                            Detail = string.Format("JDBC/JCAリソース {0:N0} 件残存（Retained {1:N2} MB）", cm.InstanceCount, cm.RetainedBytes / (1024.0 * 1024.0)),
+                            Detail = DescribeResource(result, "JDBC / JCA リソース", cm),
                             Remediation = "try-with-resourcesによるConnection/PreparedStatement/ResultSetのクローズ漏れ、IronJacamarプール設定を確認してください。"
                         });
                     }

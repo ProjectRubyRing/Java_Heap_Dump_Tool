@@ -88,6 +88,82 @@ try {
     $unknown = [JavaHeapDumpTool.EclipseMatReportParser]::BuildComparison('', '', '', '', '', '', '', '', '', '', $opaque, '', 0)
     Assert-Case (-not $unknown.HasData -and -not $unknown.HasSuspects2Comparison) 'Unknown report format is not proof that no leak suspects exist'
 
+    # Simulate only MAT's native command. Use the real workspace, ZIP parser, merge and workbook writer.
+    $snapshots = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
+    foreach ($phase in 'Before','During','After') {
+        $snap = New-Object JavaHeapDumpTool.SnapshotData
+        $snap.FileName = "$phase.hprof"
+        $snap.FilePath = Join-Path $dir $snap.FileName
+        $snap.SourceType = 'HPROF'
+        $snap.Phase = $phase
+        $snap.SequenceOrder = $snapshots.Count + 1
+        $snap.SnapshotId = $phase
+        [IO.File]::WriteAllText($snap.FilePath, $phase)
+        $snapshots.Add($snap)
+    }
+    $analysis = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshots, $null)
+    [IO.File]::WriteAllText((Join-Path $dir 'ParseHeapDump.bat'), '')
+    foreach ($scenario in 'Complete','MissingSecond','Pair') {
+        $trace = New-Object 'System.Collections.Generic.List[string]'
+        if ($scenario -eq 'Pair') {
+            $snapshots.RemoveAt(1)
+            $analysis = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshots, $null)
+        }
+        $merged = & $mat {
+            param($report, $path, $calls, $mode, $writeReport)
+            function Invoke-EclipseMatCli {
+                param($Installation, $MatArguments, $TimeoutMinutes)
+                $inputPath = $MatArguments[0]
+                $name = [IO.File]::ReadAllText($inputPath)
+                $base = [IO.Path]::ChangeExtension($inputPath, [NullString]::Value)
+                if ($MatArguments[-1] -eq 'org.eclipse.mat.api:suspects2') {
+                    $from = [IO.File]::ReadAllText($MatArguments[1].Substring('-baseline='.Length))
+                    $calls.Add("$from-$name")
+                    if ($mode -eq 'MissingSecond' -and $name -eq 'After') {
+                        return [pscustomobject]@{ Success=$false; ExitCode=2 }
+                    }
+                    & $writeReport ($base + '_Leak_Suspects_Delta.zip') '<h2>Problem Suspect 1</h2><p>Retains 100 bytes</p>'
+                } else {
+                    $calls.Add($name)
+                    $n = @{Before=1; During=4; After=2}[$name]
+                    & $writeReport ($base + '_System_Overview.zip') "<table><tr><td>Objects</td><td>$n</td></tr></table>"
+                    & $writeReport ($base + '_Leak_Suspects.zip') '<h2>Problem Suspect 2</h2><p>Retains 1024 bytes</p>'
+                    $other = if ($name -ne 'During') { '<tr><td>example.MissingMiddle</td><td>123456</td></tr>' } else { '' }
+                    & $writeReport ($base + '_Top_Components.zip') "<table><tr><th>Class</th><th>Shallow Heap</th></tr><tr><td>example.Common</td><td>$($n * 1MB)</td></tr>$other</table>"
+                }
+                return [pscustomobject]@{ Success=$true }
+            }
+            Invoke-EclipseMatAnalysis -Report $report -EclipseMatPath $path
+        } $analysis $dir $trace $scenario ${function:Write-Report}
+        if ($scenario -eq 'Pair') {
+            Assert-Case (($trace -join ',') -eq 'Before,After,Before-After' -and $merged.HasData -and
+                -not $merged.IsSeries -and $merged.Components[0].DeltaBytes -eq 1MB) 'two inputs still run one MAT comparison'
+            continue
+        }
+        Assert-Case (($trace -join ',') -eq 'Before,During,Before-During,After,During-After') 'MAT processes each dump once and uses two consecutive baselines'
+        Assert-Case ($merged.IsSeries -and $merged.Components[0].DeltaBeforeToDuringBytes -eq 3MB -and
+            $merged.Components[0].DeltaDuringToAfterBytes -eq -2MB -and $merged.SeriesComponentRow(1)[6] -eq 'N/A' -and
+            $merged.SeriesComponentRow(1)[7] -eq 'N/A') 'MAT merges signed component changes without inventing a missing measurement'
+        if ($scenario -eq 'MissingSecond') {
+            Assert-Case ($merged.Status -eq 'PartialSuccess' -and $merged.HasFirstSuspects2 -and -not $merged.HasSecondSuspects2 -and
+                -not $merged.HasSuspects2Comparison -and $merged.WarningMessage) 'missing second suspects2 is disclosed without discarding the first interval'
+            continue
+        }
+        Assert-Case ($merged.Suspects.Count -eq 5 -and $merged.HasSuspects2Comparison -and
+            ($merged.SeriesOverviewRow(0)[1..5] -join ',') -eq '1,4,2,+3,-2') 'one middle suspect and both overview changes'
+        $analysis.EclipseMatResult = $merged
+        $xlsx = Join-Path $dir 'series.xlsx'
+        [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($analysis, $xlsx, 'Meiryo UI', $false)
+        $z = [IO.Compression.ZipFile]::OpenRead($xlsx)
+        try {
+            $r = New-Object IO.StreamReader($z.GetEntry('xl/worksheets/sheet10.xml').Open())
+            try { $sheet = [xml]$r.ReadToEnd() } finally { $r.Dispose() }
+        } finally { $z.Dispose() }
+        $row = $sheet.SelectSingleNode("//*[local-name()='row'][*[local-name()='c'][3]='example.Common']")
+        Assert-Case ($row.c[3].InnerText -eq '1' -and $row.c[4].InnerText -eq '4' -and $row.c[5].InnerText -eq '2' -and
+            $row.c[6].InnerText -eq '3' -and $row.c[7].InnerText -eq '-2') 'MAT workbook shows all three measurements and both differences'
+    }
+
     # A timed-out ParseHeapDump.bat must not leave MemoryAnalyzer.exe (a child of cmd.exe) running.
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         $pidFile = Join-Path $dir 'child.pid'

@@ -91,6 +91,35 @@ $afterStream = New-EvidenceSnapshot After 3 $true 'Streaming'
 $r = Invoke-TestCompare @($before, $afterStream)
 $entry = @($r.TimeSeriesRows | Where-Object ClassName -eq 'example.Subject')[0]
 Assert-Case (-not $entry.HasLatestRetained -and -not $entry.HasRetainedDelta) 'Streaming is not a zero-retained measurement'
+$stream = $afterStream.HprofDetail
+$stream.ClassLoaders.Add((New-Object JavaHeapDumpTool.ClassLoaderDiagnostic))
+$stream.LayerSummaries.Add((New-Object JavaHeapDumpTool.LayerSummary))
+$stream.PackageSummaries.Add((New-Object JavaHeapDumpTool.PackageSummary))
+$stream.StaticHolders.Add((New-Object JavaHeapDumpTool.StaticHolderDiagnostic))
+$stream.ThreadLocals.Add((New-Object JavaHeapDumpTool.ThreadLocalDiagnostic))
+$stream.JBossDiagnostics.Add((New-Object JavaHeapDumpTool.JBossResourceDiagnostic))
+$streamFile = Join-Path ([IO.Path]::GetTempPath()) ('heap-stream-' + [Guid]::NewGuid().ToString('N') + '.xlsx')
+try {
+    Add-Type -AssemblyName System.IO.Compression.FileSystem
+    [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($r, $streamFile, 'Meiryo UI', $false)
+    $archive = [IO.Compression.ZipFile]::OpenRead($streamFile)
+    try {
+        $cells = @{ 5 = 'I6','J6','F10','G14'; 6 = 'H6','I6','J6'; 7 = 'G6','F10' }
+        foreach ($num in 4..7) {
+            $reader = New-Object IO.StreamReader($archive.GetEntry("xl/worksheets/sheet$num.xml").Open())
+            try { [xml]$sheet = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            if ($num -eq 4) {
+                Assert-Case ($sheet.DocumentElement.InnerText -match '到達可能性.*未計測' -and $sheet.DocumentElement.InnerText -notmatch '0.00 MB') 'Streaming does not claim all objects are reachable'
+                continue
+            }
+            foreach ($cell in $cells[$num]) {
+                $value = $sheet.SelectSingleNode("//*[local-name()='c' and @r='$cell']")
+                Assert-Case ($null -ne $value -and $value.InnerText -eq 'N/A') "Streaming sheet $num $cell is unmeasured"
+            }
+        }
+    } finally { $archive.Dispose() }
+} finally { [IO.File]::Delete($streamFile) }
+
 $r = Invoke-TestCompare @($before)
 Assert-Case ($null -ne $r.PrimaryHprof -and $r.ComparisonMode -eq 'SINGLE') 'Single-dump postmortem still works'
 
@@ -150,6 +179,16 @@ function Get-BarChartSeriesCount([string]$Xlsx) {
     return -1
 }
 
+$smallBefore = New-ScoreSnapshot Before 1 @{ 'app.Cache' = 16 } @{} 16
+$smallAfter = New-ScoreSnapshot After 2 @{ 'app.Cache' = 32 } @{} 32
+foreach ($snap in $smallBefore, $smallAfter) {
+    $snap.Classes['app.Cache'].Layer = 'APP_CANDIDATE'
+    $snap.HprofDetail.ClassStats[0].Layer = 'APP_CANDIDATE'
+}
+$small = Invoke-TestCompare @($smallBefore, $smallAfter)
+Assert-Case ($small.Findings[0].Category -match '推定' -and $small.Findings[0].Category -notmatch 'WAR') 'An inferred application class is not a confirmed WAR'
+Assert-Case ($small.Findings[0].EvidenceSummary.Contains('+16 バイト') -and $small.LeakSuspects[0].Diagnosis.Contains('16 バイト')) 'Small nonzero growth is not displayed as 0.00 MB'
+
 $sb = New-ScoreSnapshot Before 1 @{ 'app.Owner' = 32; 'byte[]' = 10MB; 'app.TlKey' = 16; 'app.TlValue' = 16; 'app.Holder' = 32 } @{ 'app.Holder' = 10MB } 100MB
 $sa = New-ScoreSnapshot After 2 @{ 'app.Owner' = 64; 'byte[]' = 20MB; 'app.TlKey' = 32; 'app.TlValue' = 48; 'app.Holder' = 32; 'app.HistogramOnly' = 5MB } @{ 'app.Holder' = 10MB } 100MB @('app.HistogramOnly')
 foreach ($pair in @(@('app.Owner', 'byte[]'), @('app.Holder', 'java.util.HashMap'))) {
@@ -194,6 +233,27 @@ $transient = Get-ScoreRow $rt 'java.util.Transient'
 Assert-Case ($rt.ComparisonMode -eq 'TIME_SERIES' -and $leak.ScoreBreakdown.Total -eq 124 -and $leak.ScoreBreakdown.Score -eq 100 -and $leak.LeakScore -eq 100) 'Breakdown keeps the unclamped total (124) and the score is clamped to 100'
 Assert-Case ($transient.ScoreBreakdown.RetentionPatternPoints -eq -22 -and $transient.ScoreBreakdown.Total -eq -10 -and $transient.LeakScore -eq 0) 'Transient-load penalty stays in the breakdown and the score is clamped to 0'
 Assert-Case (Test-BreakdownMatchesScore $rt) 'Each breakdown adds up to its score (time series)'
+$a3.HprofDetail.ClassSampleHolders['app.Leak'] = 'app.Leak.cache'
+$sh3.FieldName = 'cache'
+$sh3.Layer = 'APP'
+$sh3.RetainedPercent = 6
+$dedup = Invoke-TestCompare @($b3, $d3, $a3)
+Assert-Case ($dedup.Findings.Count -eq 1 -and $dedup.Findings[0].Severity -eq 'HIGH' -and $dedup.OverallVerdict -eq 'CRITICAL') 'A duplicate target in the findings does not hide a CRITICAL class risk'
+$custom = New-Object JavaHeapDumpTool.ScoringOptions
+$custom.HighUnreclaimedRatioThreshold = 0.85
+$points = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
+$points.Add((New-ScoreSnapshot Before 1 @{ 'app.Cache' = 1MB } @{} 10MB))
+$points.Add((New-ScoreSnapshot During 2 @{ 'app.Cache' = 5MB } @{} 14MB))
+$points.Add((New-ScoreSnapshot After 3 @{ 'app.Cache' = 4MB } @{} 13MB))
+$customReport = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($points, $custom)
+$customRow = Get-ScoreRow $customReport 'app.Cache'
+Assert-Case ($customRow.UnreclaimedRatio -eq 0.75 -and $customRow.ScoreBreakdown.RetentionPatternPoints -eq 11 -and
+    $customRow.Diagnosis -notmatch '強いリーク|基準以上' -and $customRow.Diagnosis -match '75.0%') 'class diagnosis respects the configured 85% threshold'
+$guide = [JavaHeapDumpTool.ReportText]::GuideRows($customReport)
+Assert-Case (-not $customReport.IsTotalUnreclaimedHigh -and $guide[2,2] -match '85%') 'summary and guide use the same threshold'
+$custom.HighUnreclaimedRatioThreshold = 0.75
+$atThreshold = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($points, $custom)
+Assert-Case ($atThreshold.IsTotalUnreclaimedHigh -and (Get-ScoreRow $atThreshold 'app.Cache').Diagnosis -match '基準以上') 'highlight at the exact configured threshold'
 $seriesXlsx = Join-Path ([IO.Path]::GetTempPath()) ('heap-score-series-' + [Guid]::NewGuid().ToString('N') + '.xlsx')
 try {
     [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($rt, $seriesXlsx, 'Meiryo UI', $true)
@@ -213,6 +273,12 @@ try {
         @{ Name='mismatched Total'; Lines=@($header,$row,'Total 11 176') },
         @{ Name='malformed class row'; Lines=@($header,$row,'2: 3 broken example.Other','Total 10 160') },
         @{ Name='duplicate Total'; Lines=@($header,$row,'Total 10 160','Total 10 160') },
+        @{ Name='malformed count'; Lines=@($header,'1: 1,,0 160 example.Subject','Total 10 160') },
+        @{ Name='malformed total'; Lines=@($header,$row,'Total 10 1,60') },
+        @{ Name='damaged headerless row'; Lines=@($row,'2: 3 broken example.Other','Total 10 160') },
+        @{ Name='damaged first headerless row'; Lines=@('1: 3 broken example.Other','2: 10 160 example.Subject','Total 10 160') },
+        @{ Name='repeated header'; Lines=@($header,$row,$header,'Total 10 160') },
+        @{ Name='overflow'; Lines=@($header,$row,'2: 1 9223372036854775807 example.Other','Total 10 160') },
         @{ Name='blank class row'; Lines=@($header,$row,'2:','Total 10 160') }
     )) {
         [IO.File]::WriteAllLines($invalid, [string[]]$case.Lines)
@@ -222,6 +288,23 @@ try {
         try { $null = Invoke-TestCompare @($inputBad,$inputGood) } catch { $errorText = $_.Exception.Message }
         Assert-Case ($inputBad.IsIncompleteHistogram -and -not $inputGood.IsIncompleteHistogram -and $errorText.Contains('before.txt')) ("No misleading comparison for " + $case.Name)
     }
+    [IO.File]::WriteAllLines($valid, @('12:30:45 ready','12345:', $header, $row, 'Total 10 160', 'Total time: 1.234 s'))
+    $logged = [JavaHeapDumpTool.HistogramParser]::ParseFile($valid, 'After', 'a', $null, $null)
+    Assert-Case (-not $logged.IsIncompleteHistogram) 'Ignore timestamp and timing log around a complete histogram'
+    [IO.File]::WriteAllLines($invalid, @($header,
+        '1: 1,000 16,000 example/Factory$$Lambda$23/0x0000000000abcd12 (app@1)',
+        '2: 10 160 example.Factory$$Lambda$23+0x0000000000ef3456',
+        '3: 1 16 [Ljava/lang/invoke/LambdaForm$MH/0xaaaa;',
+        '4: 1 16 [B (java.base@21)', 'Total 1,012 16,192'))
+    $parsed = [JavaHeapDumpTool.HistogramParser]::ParseFile($invalid, 'Before', 'b', $null, $null)
+    $lambda = $parsed.Classes['example.Factory$$Lambda$23']
+    Assert-Case (-not $parsed.IsIncompleteHistogram -and $parsed.ClassCount -eq 3 -and $lambda.Instances -eq 1010 -and
+        $lambda.Bytes -eq 16160 -and $lambda.ModuleName -eq 'app@1' -and $parsed.Classes.ContainsKey('java.lang.invoke.LambdaForm$MH[]')) 'merge hidden classes by logical name, including descriptors and grouped numbers'
+    Assert-Case ([JavaHeapDumpTool.ClassClassifier]::FormatJvmClassName('example.Foo$$Lambda$0xabc') -ceq 'example.Foo$$Lambda$' -and
+        [JavaHeapDumpTool.ClassClassifier]::FormatJvmClassName('example.Foo$$Lambda+0x123') -ceq 'example.Foo$$Lambda$' -and
+        [JavaHeapDumpTool.ClassClassifier]::FormatJvmClassName('example.Foo$Lambda$0xabc') -ceq 'example.Foo$Lambda$0xabc') 'only JVM lambda address variants share a key'
+    Assert-Case ([JavaHeapDumpTool.ClassClassifier]::FormatJvmClassName('org/sample/Foo/0xBAD_suffix') -ceq 'org.sample.Foo.0xBAD_suffix') 'keep names without a terminal hexadecimal address'
+
     # The command-line entry point must fail without creating an XLSX or JSON.
     [IO.File]::WriteAllLines($invalid, @($header,$row))
     $outFile = Join-Path $work 'must-not-exist.xlsx'

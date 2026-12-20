@@ -71,7 +71,8 @@ public static class RetentionGraphFixture
         string[] classes = {
             "java/lang/Object", "java/lang/ref/Reference", "java/lang/ref/WeakReference",
             "fixture/ShadowReference", "fixture/WeakOnly", "fixture/StrongShadow",
-            "fixture/WeakShadow", "fixture/HolderA", "fixture/HolderB", "[Ljava/lang/Object;"
+            "fixture/WeakShadow", "fixture/HolderA", "fixture/HolderB", "[Ljava/lang/Object;",
+            "fixture/Same", "fixture/Same"
         };
         string[] fields = { "referent", "shared", "unique", "alias", "directRoot", "staticShared", "byObjectArray" };
         using (var w = new BinaryWriter(File.Create(path)))
@@ -88,7 +89,7 @@ public static class RetentionGraphFixture
                 Record(w, 0x01, sub => { Id(sub, 40 + i); sub.Write(Encoding.UTF8.GetBytes(fields[i])); });
             Record(w, 0x1C, sub =>
             {
-                foreach (int id in new[] { 200, 201, 202, 203, 204, 205, 402 })
+                foreach (int id in new[] { 200, 201, 202, 203, 204, 205, 206, 402 })
                     { sub.Write((byte)0xFF); Id(sub, id); }
                 ClassDump(sub, 100, 0, 0, 0);
                 ClassDump(sub, 101, 100, 0, 0, 40);
@@ -100,6 +101,11 @@ public static class RetentionGraphFixture
                 ClassDump(sub, 107, 100, 45, 403, 41, 42, 43, 44, 46);
                 ClassDump(sub, 108, 100, 0, 0, 41, 45);
                 ClassDump(sub, 109, 100, 0, 0);
+                // The first instance dominates the second instance of a distinct class with the same name.
+                ClassDump(sub, 110, 100, 0, 0, 41);
+                ClassDump(sub, 111, 100, 0, 0);
+                Instance(sub, 206, 110, 207);
+                Instance(sub, 207, 111);
                 Instance(sub, 200, 102, 300);
                 Instance(sub, 201, 103, 301, 302); // nearest referent is strong; inherited referent is not
                 Instance(sub, 202, 107, 400, 401, 401, 402, 404);
@@ -149,6 +155,16 @@ try {
         $classes = @{}
         foreach ($stat in $h.ClassStats) { $classes[$stat.ClassName] = $stat }
         # Class mirrors remain rooted; the 16-byte instance must not contribute.
+        $snap = [JavaHeapDumpTool.HistogramParser]::FromHprofResult($h)
+        $same = $snap.Classes['fixture.Same']
+        Assert-Equal 72 $same.Bytes "$mode two class objects and two instances"
+        Assert-Equal 72 $same.RetainedBytes "$mode retained size of same-name classes excludes nested subtrees"
+        $snapshots = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
+        $snapshots.Add($snap)
+        $report = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshots, $null)
+        $row = $report.TimeSeriesRows | Where-Object { $_.ClassName -eq 'fixture.Same' }
+        Assert-Equal 72 $row.LatestRetainedBytes "$mode leak scoring uses the merged retained size"
+
         Assert-Equal ($classes['fixture.WeakOnly'].ShallowBytes - 16) $classes['fixture.WeakOnly'].RetainedBytes "$mode weak-only retained bytes"
         Assert-Equal ($classes['fixture.WeakShadow'].ShallowBytes - 16) $classes['fixture.WeakShadow'].RetainedBytes "$mode inherited weak retained bytes"
         Assert-Equal $false $h.ClassSampleGcRootPaths.ContainsKey('fixture.WeakOnly') "$mode weak-only GC root path"

@@ -92,10 +92,35 @@ try {
             ($r.analysisNotes -join ' ') -like "*元ラベルは両方 $phase*ファイル名の日時*") "$phase year boundary and delta"
         $r = Invoke-Case "$phase-conflict" @((New-Entry $new $phase $before),(New-Entry $old $phase $after))
         Check ($r.netHeapGrowthMB -eq 1 -and ($r.analysisNotes -join ' ') -like '*マニフェスト*順序が一致しない*') "$phase conflicting metadata is disclosed"
+        $last = Join-Path $dir ("last_{0}_20270101_0010.txt" -f $phase)
+        [IO.File]::WriteAllLines($last, @('num #instances #bytes class name', '1: 1 524304 example.Payload', 'Total 1 524304'))
+        foreach ($three in @(@{InputDir=$dir}, @{BeforeFiles=@($last,$new,$old)})) {
+            $ordered = @(Get-SnapshotInputs @three)
+            Check (($ordered.FilePath -join '|') -eq (@($old,$new,$last) -join '|') -and
+                ($ordered.Phase -join '/') -eq 'Before/During/After' -and ($ordered.PhaseRank -join '/') -eq '1/2/3') "$phase triple follows filename time"
+        }
+        $r = Invoke-Case "$phase-triple" @((New-Entry $last $phase $before),(New-Entry $old $phase $after),@{path=$new})
+        Check ($r.comparisonMode -eq 'TIME_SERIES' -and $r.hasTrendMetrics -and $r.duringSnapshot.fileName -eq $newName -and
+            $r.duringSnapshot.timestampSource -eq 'FileName' -and $r.beforeSnapshot.acquisitionTimestampUtc -and
+            $r.duringTotalMB -eq 1 -and $r.deltaBeforeToDuringBytes -eq 1048576 -and $r.deltaDuringToAfterBytes -eq -524288 -and
+            $r.netHeapGrowthMB -eq 0.5 -and $r.unreclaimedRatio -eq 0.5 -and
+            ($r.analysisNotes -join ' ') -like '*マニフェスト*順序が一致しない*') "$phase triple preserves acquisition times and both signed changes"
+        Invoke-Case "$phase-triple-missing-date" @(@{path=$new},@{path=$old},@{path='after.txt'}) $true '*日時が不正*'
+        if ($phase -eq 'After') {
+            [IO.File]::WriteAllText($new, '')
+            $failed = $false
+            try { Get-SnapshotInputs -InputDir $dir | Out-Null }
+            catch { $failed = $_.Exception.Message -like "*3時点*$newName*" }
+            Check $failed 'an unreadable middle histogram cannot silently turn a dated triple into a pair'
+            Copy-Item -LiteralPath $last -Destination $new -Force
+        }
         $tie = Join-Path $dir "tie_${phase}_20270101_0000.txt"
         $invalid = Join-Path $dir "invalid_${phase}_2026-12-31_23-59-99.txt"
         Copy-Item -LiteralPath $old -Destination $tie
         Copy-Item -LiteralPath $old -Destination $invalid
+        Invoke-Case "$phase-triple-tie" @(@{path=$new},@{path=$old},@{path=$tie}) $true '*同時刻*'
+        Invoke-Case "$phase-triple-invalid" @(@{path=$new},@{path=$old},@{path=$invalid}) $true '*日時が不正*'
+        Invoke-Case "$phase-triple-group" @(@{path=$new;captureGroup='B'},@{path=$old;captureGroup='A'},@{path=$last}) $true '*captureGroup*'
         Invoke-Case "$phase-tie" @(@{path=$new},@{path=$tie}) $true '*同時刻*'
         Invoke-Case "$phase-invalid" @(@{path=$new},@{path=$invalid}) $true '*日時が不正*'
     }
@@ -145,6 +170,13 @@ try {
     Check ($r.beforeSnapshot.fileName -eq $earlyDump -and $r.afterSnapshot.fileName -eq $lateDump -and
         $r.netHeapGrowthMB -gt 0 -and $r.retentionEvidenceSnapshot.fileName -eq $lateDump -and
         $r.retentionEvidenceSnapshot.phase -eq 'After') 'Before HPROFs compare old to new and use the newer graph for retention'
+    $middleDump = 'heap_before_20261215_120000.hprof'
+    Copy-Item -LiteralPath (Join-Path $fixture '02_during.hprof') -Destination (Join-Path $root $middleDump)
+    $r = Invoke-Case 'hprof-dated-triple' @(@{path=$olderAsNewName},@{path=$newerAsOldName},@{path=$middleDump})
+    Check ($r.comparisonMode -eq 'TIME_SERIES' -and $r.beforeSnapshot.fileName -eq $newerAsOldName -and
+        $r.duringSnapshot.fileName -eq $middleDump -and $r.duringSnapshot.timestampSource -eq 'FileName' -and
+        $r.duringSnapshot.acquisitionTimestampUtc -and $r.retentionEvidenceSnapshot.fileName -eq $olderAsNewName -and
+        ($r.analysisNotes -join ' ') -like '*HPROF ヘッダー*順序が一致しない*') 'three HPROFs retain original header evidence and take the final graph in filename order'
     $r = Invoke-Case 'different-group-hprof' @((New-Entry 'before.txt' Before $before 'same-jvm'),(New-Entry 'same.txt' After $after 'same-jvm'),(New-Entry 'after.hprof' After $after 'another-jvm'))
     Check ($null -eq $r.retentionEvidenceSnapshot) 'same time alone does not associate an unrelated JVM'
 }

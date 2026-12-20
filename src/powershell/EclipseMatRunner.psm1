@@ -295,6 +295,44 @@ function Find-MatReportZip {
     return ''
 }
 
+function Invoke-MatSnapshotReports {
+    param($Snapshot, $Installation, [string]$WorkDir, [int]$TimeoutMinutes)
+    $files = [PSCustomObject]@{ Name=''; Path=''; Success=$false; Overview=''; Suspects=''; Components='' }
+    if ($null -eq $Snapshot) { return $files }
+    $files.Name = $Snapshot.FileName
+    $files.Path = Prepare-HprofForMatWorkspace -SourcePath $Snapshot.FilePath -WorkDir $WorkDir -Prefix $Snapshot.Phase.ToLowerInvariant()
+    Write-Host ("  -> Eclipse MAT 解析中 ({0}): {1}..." -f $Snapshot.Phase, $files.Name) -ForegroundColor Cyan
+    $run = Invoke-EclipseMatCli -Installation $Installation -MatArguments @($files.Path, 'org.eclipse.mat.api:overview', 'org.eclipse.mat.api:suspects', 'org.eclipse.mat.api:top_components') -TimeoutMinutes $TimeoutMinutes
+    if (-not $run.Success) {
+        Write-Warning ("Eclipse MAT の {0} 解析が非ゼロ終了しました (ExitCode={1}): {2}" -f $Snapshot.Phase, $run.ExitCode, $run.StdErr)
+        return $files
+    }
+    $files.Success = $true
+    $files.Overview = Find-MatReportZip -HprofPath $files.Path -SuffixPattern '_System_Overview.zip'
+    $files.Suspects = Find-MatReportZip -HprofPath $files.Path -SuffixPattern '_Leak_Suspects.zip'
+    $files.Components = Find-MatReportZip -HprofPath $files.Path -SuffixPattern '_Top_Components.zip'
+    return $files
+}
+
+function Get-MatInterval {
+    param($From, $To, $Installation, [int]$TimeoutMinutes, [string]$Interval = 'BeforeAfter')
+    $deltaZip = ''
+    if ($From.Success -and $To.Success) {
+        Write-Host ("  -> Eclipse MAT 差分比較 (suspects2): {0} → {1}" -f $From.Name, $To.Name) -ForegroundColor Cyan
+        $run = Invoke-EclipseMatCli -Installation $Installation -MatArguments @($To.Path, ('-baseline=' + $From.Path), 'org.eclipse.mat.api:suspects2') -TimeoutMinutes $TimeoutMinutes
+        if ($run.Success) {
+            $deltaZip = Find-MatReportZip -HprofPath $To.Path -SuffixPattern '_Leak_Suspects_Delta.zip'
+        }
+        else {
+            Write-Warning ("Eclipse MAT の suspects2 差分解析が非ゼロ終了しました (ExitCode={0})。単体レポートの前後比較で継続します。" -f $run.ExitCode)
+        }
+    }
+    return [JavaHeapDumpTool.EclipseMatReportParser]::BuildInterval(
+        $Installation.MatDirectory, $Installation.LauncherType, $From.Name, $To.Name,
+        $From.Overview, $From.Suspects, $From.Components, $To.Overview, $To.Suspects, $To.Components,
+        $deltaZip, '', 0, $Interval)
+}
+
 function Invoke-EclipseMatAnalysis {
     [CmdletBinding()]
     param(
@@ -337,77 +375,21 @@ function Invoke-EclipseMatAnalysis {
         $sw = [System.Diagnostics.Stopwatch]::StartNew()
         $workDir = Join-Path ([System.IO.Path]::GetTempPath()) ('JavaHeapDumpTool_MAT_' + [Guid]::NewGuid().ToString('N').Substring(0, 10))
         New-Item -ItemType Directory -Path $workDir -ErrorAction Stop | Out-Null
-        $beforeOk = $false
-        $afterOk = $false
-        $beforeMatHprof = ''
-        $afterMatHprof  = ''
-        $beforeFileName = ''
-        $afterFileName  = ''
-
-        $bOvZip = ''; $bSusZip = ''; $bTopZip = ''
-        $aOvZip = ''; $aSusZip = ''; $aTopZip = ''
-        $s2Zip  = ''; $cmpZip  = ''
-
-        if ($null -ne $beforeSnap) {
-            $beforeFileName = $beforeSnap.FileName
-            $beforeMatHprof = Prepare-HprofForMatWorkspace -SourcePath $beforeSnap.FilePath -WorkDir $workDir -Prefix 'before'
-            Write-Host ("  -> Eclipse MAT 解析中 (Before): {0}..." -f $beforeFileName) -ForegroundColor Cyan
-            $rBefore = Invoke-EclipseMatCli -Installation $resolved -MatArguments @($beforeMatHprof, 'org.eclipse.mat.api:overview', 'org.eclipse.mat.api:suspects', 'org.eclipse.mat.api:top_components') -TimeoutMinutes $TimeoutMinutes
-            if (-not $rBefore.Success) {
-                Write-Warning ("Eclipse MAT の Before 解析が非ゼロ終了しました (ExitCode={0}): {1}" -f $rBefore.ExitCode, $rBefore.StdErr)
-            }
-            else {
-                $beforeOk = $true
-                $bOvZip  = Find-MatReportZip -HprofPath $beforeMatHprof -SuffixPattern '_System_Overview.zip'
-                $bSusZip = Find-MatReportZip -HprofPath $beforeMatHprof -SuffixPattern '_Leak_Suspects.zip'
-                $bTopZip = Find-MatReportZip -HprofPath $beforeMatHprof -SuffixPattern '_Top_Components.zip'
-            }
+        $before = Invoke-MatSnapshotReports $beforeSnap $resolved $workDir $TimeoutMinutes
+        if ($null -ne $selected.During) {
+            # Keep the middle reports and indexes in the same private workspace for both comparisons.
+            $during = Invoke-MatSnapshotReports $selected.During $resolved $workDir $TimeoutMinutes
+            $first = Get-MatInterval $before $during $resolved $TimeoutMinutes -Interval BeforeDuring
+            $after = Invoke-MatSnapshotReports $afterSnap $resolved $workDir $TimeoutMinutes
+            $second = Get-MatInterval $during $after $resolved $TimeoutMinutes -Interval DuringAfter
+            $parsed = [JavaHeapDumpTool.EclipseMatReportParser]::MergeSeries($first, $second)
         }
-
-        if ($null -ne $afterSnap) {
-            $afterFileName = $afterSnap.FileName
-            $afterMatHprof = Prepare-HprofForMatWorkspace -SourcePath $afterSnap.FilePath -WorkDir $workDir -Prefix 'after'
-            Write-Host ("  -> Eclipse MAT 解析中 (After): {0}..." -f $afterFileName) -ForegroundColor Cyan
-            $rAfter = Invoke-EclipseMatCli -Installation $resolved -MatArguments @($afterMatHprof, 'org.eclipse.mat.api:overview', 'org.eclipse.mat.api:suspects', 'org.eclipse.mat.api:top_components') -TimeoutMinutes $TimeoutMinutes
-            if (-not $rAfter.Success) {
-                Write-Warning ("Eclipse MAT の After 解析が非ゼロ終了しました (ExitCode={0}): {1}" -f $rAfter.ExitCode, $rAfter.StdErr)
-            }
-            else {
-                $afterOk = $true
-                $aOvZip  = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_System_Overview.zip'
-                $aSusZip = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Leak_Suspects.zip'
-                $aTopZip = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Top_Components.zip'
-            }
+        else {
+            $after = Invoke-MatSnapshotReports $afterSnap $resolved $workDir $TimeoutMinutes
+            $parsed = Get-MatInterval $before $after $resolved $TimeoutMinutes
         }
-
-        # Before と After の両方の HPROF がある場合は suspects2 (2スナップショット差分リーク比較) を実行
-        if ($beforeOk -and $afterOk) {
-            Write-Host '  -> Eclipse MAT 前後差分比較 (suspects2) を実行中...' -ForegroundColor Cyan
-            $rDiff = Invoke-EclipseMatCli -Installation $resolved -MatArguments @($afterMatHprof, ('-baseline=' + $beforeMatHprof), 'org.eclipse.mat.api:suspects2') -TimeoutMinutes $TimeoutMinutes
-            if (-not $rDiff.Success) {
-                Write-Warning ("Eclipse MAT の suspects2 差分解析が非ゼロ終了しました (ExitCode={0})。単体レポートの前後比較で継続します。" -f $rDiff.ExitCode)
-            }
-            else {
-                $s2Zip = Find-MatReportZip -HprofPath $afterMatHprof -SuffixPattern '_Leak_Suspects_Delta.zip'
-            }
-        }
-
         $sw.Stop()
-        $parsed = [JavaHeapDumpTool.EclipseMatReportParser]::BuildComparison(
-            $resolved.MatDirectory,
-            $resolved.LauncherType,
-            $beforeFileName,
-            $afterFileName,
-            $bOvZip,
-            $bSusZip,
-            $bTopZip,
-            $aOvZip,
-            $aSusZip,
-            $aTopZip,
-            $s2Zip,
-            $cmpZip,
-            $sw.Elapsed.TotalSeconds
-        )
+        $parsed.ExecutionSeconds = $sw.Elapsed.TotalSeconds
 
         if (-not $parsed.HasData) {
             if ([string]::IsNullOrEmpty($parsed.WarningMessage)) {

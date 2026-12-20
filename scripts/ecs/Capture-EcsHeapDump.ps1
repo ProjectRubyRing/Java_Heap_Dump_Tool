@@ -162,7 +162,12 @@ if ([string]::IsNullOrEmpty($TaskId)) {
     else {
         $tasksJson = Invoke-AwsCli @('ecs', 'list-tasks', '--cluster', $Cluster, '--service-name', $Service, '--desired-status', 'RUNNING', '--output', 'json')
         $tasksObj = $tasksJson | ConvertFrom-Json
-        $taskArnList = if ($null -ne $tasksObj -and $null -ne $tasksObj.PSObject.Properties['taskArns']) { @($tasksObj.taskArns) } else { @() }
+        # Capture the whole conditional so zero and one task still produce an array under StrictMode.
+        $taskArnList = @(
+            if ($null -ne $tasksObj -and $null -ne $tasksObj.PSObject.Properties['taskArns']) {
+                $tasksObj.taskArns
+            }
+        )
         if ($taskArnList.Count -eq 0) {
             throw "実行中の ECS タスクが見つかりません (Cluster=$Cluster, Service=$Service)"
         }

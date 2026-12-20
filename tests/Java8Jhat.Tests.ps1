@@ -64,6 +64,17 @@ try {
     Check ($rows[1,1] -eq '消失' -and $rows[1,8] -eq -1 -and $rows[2,1] -eq '新規出現' -and $rows[2,8] -eq 'N/A') 'disappeared and newly observed classes'
     $single = [JavaHeapDumpTool.JhatComparison]::Build($before, $null, 'test', 1)
     Check ($single.ClassRows.GetLength(0) -eq 1 -and $single.ClassRows[0,7] -eq 'N/A' -and $single.SummaryRows[0,2] -eq 'N/A') 'no invented endpoint for a single dump'
+    $s.Phase = 'During'
+    $s.TotalInstances = 6
+    [IO.File]::WriteAllText($tsv, "JHAT1|3|2|2~sample.A|5|120|24~temporary|1|200|200~".Replace('|',[char]9).Replace('~',[char]10))
+    $during = [JavaHeapDumpTool.JhatSnapshot]::Read($tsv, $s)
+    $three = [JavaHeapDumpTool.JhatComparison]::BuildSeries($before, $during, $after, 'test', 2)
+    $rows = $three.ClassRows
+    Check ($three.SummaryRows[0,4] -eq 3 -and $three.SummaryRows[0,5] -eq -1 -and $rows[0,0] -eq 'temporary' -and
+        $rows[0,1] -eq '新規出現' -and $rows[0,2] -eq '消失' -and $rows[0,11] -eq 200 -and $rows[0,12] -eq -200 -and
+        $rows[0,13] -eq 'N/A' -and $rows[0,14] -eq -1) 'both intervals include a class found only during the run before applying the row limit'
+    Check ($rows[1,0] -ceq 'sample.A' -and $rows[1,6] -eq 3 -and $rows[1,7] -eq -1 -and $rows[1,11] -eq 88 -and
+        $rows[1,12] -eq -24 -and $rows[1,14] -eq -0.2) 'jhat computes signed size and count changes against the same middle point'
     $s.TotalInstances = 7
     $failed = $false
     try { [JavaHeapDumpTool.JhatSnapshot]::Read($tsv, $s) | Out-Null } catch { $failed = $true }
@@ -117,14 +128,20 @@ try {
 
     $dumps = Join-Path $root 'samples'
     & (Join-Path $repo 'scripts/test/Generate-SampleData.ps1') -SyntheticOnly -OutputDir $dumps | Out-Null
-    $out = Join-Path $root 'analysis.xlsx'
-    $json = [IO.Path]::ChangeExtension($out, '.summary.json')
-    $common = @{ NoDialog=$true; ExcelEngine='OpenXml'; ExportJsonSummary=$true; OutputPath=$out; NoCharts=$true }
+    $common = @{ NoDialog=$true; ExcelEngine='OpenXml'; ExportJsonSummary=$true; NoCharts=$true }
+    # Each check reads its own output so it cannot pass on a stale report.
+    function Set-TestOutput([string]$name) {
+        $script:out = Join-Path $root "$name.xlsx"
+        $script:json = [IO.Path]::ChangeExtension($script:out, '.summary.json')
+        $common.OutputPath = $script:out
+    }
+    Set-TestOutput 'normal'
     $pair = @{ BeforeFiles=(Join-Path $dumps '01_before.hprof'); AfterFiles=(Join-Path $dumps '03_after.hprof') }
     & $cli @common @pair | Out-Null
     $normal = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
     Check ($null -eq $normal.java8Jhat -and (Read-XlsxXml $out 'xl/workbook.xml').workbook.sheets.sheet.Count -eq 9) 'omitted option keeps nine sheets'
     foreach ($bad in @((Join-Path $root 'missing'), $exe)) {
+        Set-TestOutput ([IO.Path]::GetFileName($bad))
         $warnings = @(& $cli @common @pair -Java8Path $bad 3>&1 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
         $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
         Check (($warnings -join ' ') -match 'jhat.*フォールバック' -and -not $result.java8Jhat.hasData -and
@@ -146,6 +163,7 @@ try {
             $src = [IO.File]::OpenRead($pair.AfterFiles)
             try { $src.CopyTo($gzip) } finally { $src.Dispose(); $gzip.Dispose() }
         } finally { $zip.Dispose() }
+        Set-TestOutput 'pair'
         & $cli @common -ConfigPath $config -ZipPath $path | Out-Null
         $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
         Check ($result.java8Jhat.hasData -and $result.java8Jhat.version -match '1\.8' -and $result.overallVerdict -eq $normal.overallVerdict) 'actual jhat on a ZIP pair with gzip and JSON configuration'
@@ -154,6 +172,27 @@ try {
         $xml = Read-XlsxXml $out 'xl/worksheets/sheet10.xml'
         $war = $xml.SelectSingleNode("//*[local-name()='row'][*[local-name()='c'][1]='com.example.orderapp.WarOrderDto']")
         Check ($null -ne $war -and $war.c[2].InnerText -eq '100' -and $war.c[3].InnerText -eq '1450' -and $war.c[4].InnerText -eq '1350') 'jhat numbers reach XLSX in Before/After order'
+        $triple = Join-Path $root 'three.zip'
+        $zip = [IO.Compression.ZipFile]::Open($triple, [IO.Compression.ZipArchiveMode]::Create)
+        try {
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $pair.AfterFiles, 'perf/heap_before_20261201_103000.hprof')
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, $pair.BeforeFiles, 'perf/heap_after_20261201_100000.hprof')
+            [void][IO.Compression.ZipFileExtensions]::CreateEntryFromFile($zip, (Join-Path $dumps '02_during.hprof'), 'perf/heap_after_20261201_101500.hprof')
+        } finally { $zip.Dispose() }
+        Set-TestOutput 'triple'
+        & $cli @common -ConfigPath $config -ZipPath $triple | Out-Null
+        $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
+        Check ($result.comparisonMode -eq 'TIME_SERIES' -and $result.java8Jhat.during.Phase -eq 'During' -and
+            $result.duringSnapshot.zipEntry -eq 'perf/heap_after_20261201_101500.hprof' -and
+            $result.java8Jhat.during.FileName -eq $result.duringSnapshot.fileName -and
+            $result.java8Jhat.deltaBeforeToDuringObjects -eq ($result.java8Jhat.during.Objects - $result.java8Jhat.before.Objects) -and
+            $result.java8Jhat.deltaDuringToAfterBytes -eq ($result.java8Jhat.after.Bytes - $result.java8Jhat.during.Bytes) -and
+            $result.retentionEvidenceSnapshot.fileName -eq 'heap_before_20261201_103000.hprof') 'jhat and standard analysis use the three ZIP files in timestamp order'
+        $xml = Read-XlsxXml $out 'xl/worksheets/sheet10.xml'
+        $war = $xml.SelectSingleNode("//*[local-name()='row'][*[local-name()='c'][1]='com.example.orderapp.WarOrderDto']")
+        Check ($war.c[3].InnerText -eq '100' -and $war.c[4].InnerText -eq '1200' -and $war.c[5].InnerText -eq '1450' -and
+            $war.c[6].InnerText -eq '1100' -and $war.c[7].InnerText -eq '250' -and $xml.worksheet.autoFilter.ref -like 'A12:R*') 'both jhat intervals appear on one worksheet'
+        Set-TestOutput 'no-heap'
         & $cli @common -Java8Path $jdk.Java -BeforeFiles (Join-Path $dumps '01_before_histogram.txt') | Out-Null
         $noHeap = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
         Check (-not $noHeap.java8Jhat.hasData -and $noHeap.java8Jhat.warningMessage -match 'HPROF') 'histogram-only input falls back'

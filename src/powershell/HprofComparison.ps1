@@ -69,10 +69,18 @@ function Select-ComparisonHprofs {
             }
         }
     }
-    foreach ($snap in @($before, $after)) {
+    # Use only the validated middle measurement. An excluded During, an extra
+    # endpoint or a histogram must never stand in for a third HPROF.
+    $during = $null
+    if ($null -ne $before -and $null -ne $after -and $all.Count -eq 3 -and
+        $hprofs.Count -eq 3 -and $Report.PSObject.Properties['HasDuringPhase'] -and $Report.HasDuringPhase) {
+        $during = $all[$Report.PeakDuringSnapshotIndex]
+        if ($during.Phase -ne 'During') { throw '3時点比較の中間 HPROF のフェーズが不正です。' }
+    }
+    foreach ($snap in @($before, $during, $after)) {
         if ($null -ne $snap -and -not [IO.File]::Exists($snap.FilePath)) {
             throw "HPROF が見つかりません: $($snap.FilePath)"
         }
     }
-    return [PSCustomObject]@{ Before = $before; After = $after; Warning = $note }
+    return [PSCustomObject]@{ Before = $before; During = $during; After = $after; Warning = $note }
 }

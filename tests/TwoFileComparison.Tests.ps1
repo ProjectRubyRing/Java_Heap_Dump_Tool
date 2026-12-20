@@ -828,7 +828,7 @@ if (Test-Path -LiteralPath $x3) {
     $guide3 = Get-XlsxSheetXml -XlsxPath $x3 -SheetNo 9
     Test-Case 'シート 03 サブタイトルとシート 09: 差分と残存率の分母がクラス別 During 最大であることを説明する' {
         (Get-XlsxCellText $sub3 'A2') -like '*クラスごとの During 最大との差分*' -and
-        $guide3 -like '*総ヒープが最大だった During 1 時点を分母にします*' -and $guide3 -like '*そのクラスの During 最大*'
+        $guide3 -like '*総ヒープの最大値から試験前の総ヒープを引いた値*' -and $guide3 -like '*そのクラスの During 最大から同じクラスの Before を引いた値*'
     }
 }
 

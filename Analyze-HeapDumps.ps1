@@ -20,6 +20,7 @@
     .hprof / .hprof.gz / GC.class_histogram .txt を格納したフォルダパス。
     ファイル名から Before / During / After フェーズを自動判別します。
     同種の 2 件が Before 同士または After 同士なら、ファイル名の日時が古い方を比較基準にします。
+    同種の 3 件がいずれも before または after と日時を含む場合、ファイル名の日時順に比較します。
 
 .PARAMETER BeforeFiles
     試験前 (ベースライン) の .hprof または .txt ファイルパス (複数指定可)。
@@ -328,7 +329,7 @@ try {
     }
 
     $zipInputByPath = @{}
-    $isCrossFolderPair = $false
+    $isCrossFolderComparison = $false
     if (-not [string]::IsNullOrEmpty($effectiveZipPath)) {
         if ($effectiveInputDir -or $effectiveManifestPath -or (Get-SafeCount $effectiveBeforeFiles) -gt 0 -or
             (Get-SafeCount $effectiveDuringFiles) -gt 0 -or (Get-SafeCount $effectiveAfterFiles) -gt 0) {
@@ -361,7 +362,7 @@ try {
         }
 
         Assert-ZipSingleCaptureGroup -SelectedTargets $selectedZipItems
-        $isCrossFolderPair = @($selectedZipItems | ForEach-Object { $_.BaseDir } | Sort-Object -Unique).Count -gt 1
+        $isCrossFolderComparison = @($selectedZipItems | ForEach-Object { $_.BaseDir } | Sort-Object -Unique).Count -gt 1
         $didStartWork = $true
         Write-Host ("選択された {0} 件を ZIP から一時展開しています..." -f (Get-SafeCount $selectedZipItems)) -ForegroundColor Cyan
         $zipExtract = Expand-ZipSelectedTargets -ZipPath $zipDiscovery.ZipPath -SelectedTargets @($selectedZipItems)
@@ -413,6 +414,9 @@ try {
         -PhaseConfig $phaseCfg)
 
     $inputCount = Get-SafeCount $inputs
+    if ($isCrossFolderComparison -and $inputCount -eq 3 -and -not $inputs[0].IsDatedTriple) {
+        throw 'ZIP の複数フォルダをまたぐ3時点比較の順序を確認できません。ファイル名とフェーズ設定を確認してください。'
+    }
     if ($inputCount -eq 0) {
         throw '解析対象の .hprof / .hprof.gz または GC.class_histogram (.txt) ファイルが見つかりませんでした。-ZipPath / -InputDir または -BeforeFiles/-DuringFiles/-AfterFiles を指定してください。'
     }
@@ -456,14 +460,14 @@ for ($i = 0; $i -lt $inputCount; $i++) {
 if ([string]::IsNullOrEmpty($effectiveOutputPath)) {
     $effectiveOutputPath = Join-Path (Join-Path $scriptRoot 'output') ("HeapLeakReport_{0}.xlsx" -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
 }
-$effectiveOutputPath = [IO.Path]::GetFullPath($effectiveOutputPath)
+$effectiveOutputPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($effectiveOutputPath)
 if (-not [string]::Equals([IO.Path]::GetExtension($effectiveOutputPath), '.xlsx', [StringComparison]::OrdinalIgnoreCase)) {
     throw "出力先には .xlsx ファイルを指定してください: $effectiveOutputPath"
 }
 $jsonOut = if ($effectiveExportJsonSummary) { [IO.Path]::ChangeExtension($effectiveOutputPath, '.summary.json') } else { '' }
 foreach ($protected in @($inputs.FilePath) + @($resolvedConfigPath, $effectiveManifestPath, $effectiveZipPath)) {
     if ([string]::IsNullOrWhiteSpace([string]$protected)) { continue }
-    $fullProtected = [IO.Path]::GetFullPath([string]$protected)
+    $fullProtected = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath([string]$protected)
     if ([string]::Equals($fullProtected, $effectiveOutputPath, [StringComparison]::OrdinalIgnoreCase) -or
         [string]::Equals($fullProtected, $jsonOut, [StringComparison]::OrdinalIgnoreCase)) {
         throw "出力先と入力ファイルが同一です。別のレポート名を指定してください: $fullProtected"
@@ -562,8 +566,30 @@ for ($i = 0; $i -lt $inputCount; $i++) {
 }
 Write-Progress -Activity 'Java ヒープダンプ解析中' -Completed
 
-$pairNote = ''
-if ($inputCount -eq 2 -and $inputs[0].PairPhase) {
+$orderNote = ''
+if ($inputs[0].IsDatedTriple) {
+    $names = @()
+    $lastAcquired = $null
+    $conflict = ''
+    for ($j = 0; $j -lt 3; $j++) {
+        $point = $snapshotList[$j]
+        if ($point.HasAcquisitionTimestamp) {
+            if ($null -ne $lastAcquired -and $lastAcquired -ge $point.AcquisitionTimestampUtc) {
+                $source = if ($point.SourceType -eq 'HPROF') { 'HPROF ヘッダー' } else { 'マニフェスト' }
+                $conflict = "$source の採取時刻と順序が一致しないため、ファイル名の日時を優先しました。"
+            }
+            $lastAcquired = $point.AcquisitionTimestampUtc
+        }
+        # Retain the header/manifest time separately. All three rows use one clock.
+        $point.TimestampUtc = $inputs[$j].FileNameTimestampUtc
+        $point.TimestampSource = 'FileName'
+        $point.HasReliableTimestamp = $false
+        $names += $(if ($zipInputByPath.ContainsKey($point.FilePath)) { $zipInputByPath[$point.FilePath] } else { $point.FileName })
+    }
+    if ($conflict) { Write-Warning $conflict }
+    $orderNote = "3時点比較はファイル名の日時順です。Before → During → After は計測順を表します。$($names -join ' → ')。$conflict"
+}
+elseif ($inputCount -eq 2 -and $inputs[0].PairPhase) {
     $pairPhase = $inputs[0].PairPhase
     $conflict = ''
     if ($inputs[0].HasFileNameTimestamp -and $inputs[1].HasFileNameTimestamp) {
@@ -595,7 +621,7 @@ if ($inputCount -eq 2 -and $inputs[0].PairPhase) {
     elseif ($inputs[0].HasManifestTimestamp -and $inputs[1].HasManifestTimestamp) {
         $orderEvidence = 'マニフェストの採取時刻'
     }
-    elseif ($isCrossFolderPair -or $inputs[0].HasManifestTimestamp -or $inputs[1].HasManifestTimestamp -or
+    elseif ($isCrossFolderComparison -or $inputs[0].HasManifestTimestamp -or $inputs[1].HasManifestTimestamp -or
             $inputs[0].HasFileNameTimestamp -or $inputs[1].HasFileNameTimestamp) {
         throw "$pairPhase 同士の比較順を同じ基準で確認できません。両方のファイル名の日時、または両方の timestampUtc を確認してください。"
     }
@@ -618,7 +644,7 @@ if ($inputCount -eq 2 -and $inputs[0].PairPhase) {
             $zipInputByPath[$pairSnapshot.FilePath]
         } else { $pairSnapshot.FileName })
     }
-    $pairNote = "元ラベルは両方 $pairPhase です。${orderEvidence}で確認し、古い方を比較基準 Before ($($pairNames[0]))、新しい方を After ($($pairNames[1])) としました。${conflict}同じ JVM・負荷条件での比較か確認してください。"
+    $orderNote = "元ラベルは両方 $pairPhase です。${orderEvidence}で確認し、古い方を比較基準 Before ($($pairNames[0]))、新しい方を After ($($pairNames[1])) としました。${conflict}同じ JVM・負荷条件での比較か確認してください。"
 }
 
 # 時系列比較＆リークスコアリング
@@ -645,7 +671,7 @@ if ($null -ne $cfgAnalysis) {
     if ($vMed -gt 0) { $sOpts.MediumThreshold = [int]$vMed }
 }
 
-$sOpts.IndependentCapturePair = $isCrossFolderPair
+$sOpts.IndependentCapturePair = $isCrossFolderComparison
 try {
     $report = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapshotList, $sOpts)
 }
@@ -655,11 +681,17 @@ catch {
     $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
     throw (New-Object System.Exception($cause.Message, $cause))
 }
-if ($pairNote) { $report.AnalysisNotes.Insert(0, $pairNote) }
+if ($orderNote) { $report.AnalysisNotes.Insert(0, $orderNote) }
 
-# 比較の基準 (Before) と比較対象 (After) にクラス行が 1 件もない場合は、比較結果が無意味 (全クラス解放/全クラス新規) になるため中止する
+# A missing middle measurement must not be reported as a drop to zero.
+$middle = $null
+if ($inputCount -eq 3 -and $report.HasDuringPhase) {
+    $middle = $report.Snapshots[$report.PeakDuringSnapshotIndex]
+}
 if ((Get-SafeCount $report.Snapshots) -ge 2) {
-    foreach ($chkIdx in @($report.BeforeSnapshotIndex, $report.AfterSnapshotIndex)) {
+    $indices = @($report.BeforeSnapshotIndex, $report.AfterSnapshotIndex)
+    if ($null -ne $middle) { $indices += $report.PeakDuringSnapshotIndex }
+    foreach ($chkIdx in $indices) {
         $chkSnap = $report.Snapshots[$chkIdx]
         if ($chkSnap.ClassCount -eq 0) {
             throw ("{0} スナップショット '{1}' からクラス行を 1 件も読み取れませんでした (空のヒストグラム・取得失敗の可能性)。Before/After を比較できないため中止します。" -f $chkSnap.Phase, $chkSnap.FileName)
@@ -674,7 +706,7 @@ if ([string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
         $effectiveEclipseMatPath = [string]$vMat
     }
 }
-if ($isCrossFolderPair -and -not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
+if ($isCrossFolderComparison -and -not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
     $report.AnalysisNotes.Add('異なる ZIP フォルダの参考比較では Eclipse MAT のリーク差分判定も実行しません。')
 }
 elseif (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
@@ -683,6 +715,13 @@ elseif (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
     $report.EclipseMatResult = $matResult
     if ($null -ne $matResult -and $matResult.HasData) {
         $report.AnalysisNotes.Add(("Eclipse MAT 詳細比較分析を実行し、10_Eclipse_MAT分析結果 シートを追加しました (所要: {0:0.0}秒)。" -f $matResult.ExecutionSeconds))
+        if ($matResult.IsSeries) {
+            $report.AnalysisNotes.Add($matResult.IntervalStatus)
+            if ($matResult.WarningMessage) {
+                $report.AnalysisNotes.Add($matResult.WarningMessage)
+                Write-Warning $matResult.WarningMessage
+            }
+        }
         Write-Host ("     Eclipse MAT 解析完了: 容疑者={0}件 / 上位コンポーネント比較={1}件 ({2:0.0}s)" -f $matResult.Suspects.Count, $matResult.Components.Count, $matResult.ExecutionSeconds) -ForegroundColor Green
     }
     elseif ($null -ne $matResult -and -not [string]::IsNullOrWhiteSpace($matResult.WarningMessage)) {
@@ -795,6 +834,35 @@ if ($effectiveExportJsonSummary) {
             }
         } else { $null })
     }
+    if ($null -ne $middle) {
+        $summaryObj | Add-Member -NotePropertyMembers ([ordered]@{
+            duringSnapshot = ConvertTo-SnapshotJson -Snapshot $middle -ZipEntries $zipInputByPath
+            duringTotalMB = [Math]::Round($middle.TotalBytes / 1MB, 2)
+            deltaBeforeToDuringBytes = $middle.TotalBytes - $report.BaselineTotalBytes
+            deltaDuringToAfterBytes = $report.FinalTotalBytes - $middle.TotalBytes
+        })
+    }
+    if ($null -ne $report.JhatResult -and $null -ne $report.JhatResult.During) {
+        $jhat = $report.JhatResult
+        $summaryObj.java8Jhat | Add-Member -NotePropertyMembers ([ordered]@{
+            during = $jhat.During
+            deltaBeforeToDuringBytes = $jhat.During.Bytes - $jhat.Before.Bytes
+            deltaDuringToAfterBytes = $jhat.After.Bytes - $jhat.During.Bytes
+            deltaBeforeToDuringObjects = $jhat.During.Objects - $jhat.Before.Objects
+            deltaDuringToAfterObjects = $jhat.After.Objects - $jhat.During.Objects
+        })
+    }
+    if ($null -ne $report.EclipseMatResult -and $report.EclipseMatResult.IsSeries) {
+        $mat = $report.EclipseMatResult
+        $summaryObj.eclipseMat | Add-Member -NotePropertyMembers ([ordered]@{
+            before = $mat.BeforeOverview
+            during = $mat.DuringOverview
+            after = $mat.AfterOverview
+            hasBeforeToDuringSuspects2 = $mat.HasFirstSuspects2
+            hasDuringToAfterSuspects2 = $mat.HasSecondSuspects2
+            components = @($mat.Components | Select-Object Category, ComponentName, DetailNote, DeltaBeforeToDuringBytes, DeltaDuringToAfterBytes)
+        })
+    }
     $jsonStage = $jsonOut + '.' + [Guid]::NewGuid().ToString('N') + '.tmp'
     try {
         $summaryObj | ConvertTo-Json -Depth 6 | Set-Content -LiteralPath $jsonStage -Encoding UTF8 -ErrorAction Stop
@@ -821,6 +889,7 @@ Write-Host (" 総合判定        : {0}" -f $report.OverallVerdictJa) -Foregroun
 $modeJa = switch ($report.ComparisonMode) {
     'BEFORE_AFTER' { '2時点比較 (Before → After)' }
     'INDEPENDENT_PAIR' { '参考差分 (異なる ZIP 採取元)' }
+    'INDEPENDENT_SERIES' { '3時点の参考差分 (異なる ZIP 採取元)' }
     'REFERENCE_ONLY' { '参考表示 (同種の前後データなし)' }
     'TIME_SERIES'  { '時系列比較 (Before → During → After)' }
     default        { '単一スナップショット解析' }
@@ -828,10 +897,20 @@ $modeJa = switch ($report.ComparisonMode) {
 Write-Host (" 比較モード      : {0}" -f $modeJa)
 if ((Get-SafeCount $report.Snapshots) -ge 2) {
     Write-Host (" Before          : {0}" -f $report.Snapshots[$report.BeforeSnapshotIndex].FileName)
+    if ($null -ne $middle) { Write-Host (" During          : {0}" -f $middle.FileName) }
     Write-Host (" After           : {0}" -f $report.Snapshots[$report.AfterSnapshotIndex].FileName)
 }
-if ($report.HasComparableShallow) {
-    Write-Host (" 総ヒープ推移    : {0:0.00} MB -> {1:0.00} MB (純増 {2:+0.00;-0.00;0.00} MB)" -f ($report.BaselineTotalBytes / 1MB), ($report.FinalTotalBytes / 1MB), ($report.NetTotalHeapGrowthBytes / 1MB))
+if ($null -ne $middle) {
+    Write-Host (" 総ヒープ推移    : {0} -> {1} ({2}) -> {3} ({4})  純増 {5}" -f `
+        [JavaHeapDumpTool.ReportText]::FormatSize($report.BaselineTotalBytes, $false),
+        [JavaHeapDumpTool.ReportText]::FormatSize($middle.TotalBytes, $false),
+        [JavaHeapDumpTool.ReportText]::FormatSize(($middle.TotalBytes - $report.BaselineTotalBytes), $true),
+        [JavaHeapDumpTool.ReportText]::FormatSize($report.FinalTotalBytes, $false),
+        [JavaHeapDumpTool.ReportText]::FormatSize(($report.FinalTotalBytes - $middle.TotalBytes), $true),
+        [JavaHeapDumpTool.ReportText]::FormatSize($report.NetTotalHeapGrowthBytes, $true))
+}
+elseif ($report.HasComparableShallow) {
+    Write-Host (" 総ヒープ推移    : {0} -> {1} (純増 {2})" -f [JavaHeapDumpTool.ReportText]::FormatSize($report.BaselineTotalBytes, $false), [JavaHeapDumpTool.ReportText]::FormatSize($report.FinalTotalBytes, $false), [JavaHeapDumpTool.ReportText]::FormatSize($report.NetTotalHeapGrowthBytes, $true))
 } else {
     Write-Host ' 総ヒープ純増    : N/A (比較可能な前後データなし)'
 }

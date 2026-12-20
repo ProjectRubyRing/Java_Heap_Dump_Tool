@@ -300,7 +300,7 @@ function Test-LauncherParameters {
                 if (-not (Test-LauncherPathSyntax -PathValue $fp)) {
                     return [PSCustomObject]@{ IsValid = $false; ErrorMessage = ('ファイルパスが不正です: {0}' -f $fp); InfoMessage = '' }
                 }
-                $full = [System.IO.Path]::GetFullPath($fp)
+                $full = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($fp)
                 if (-not $seen.Add($full)) {
                     return [PSCustomObject]@{ IsValid = $false; ErrorMessage = ('同一のファイルが重複指定されています: {0}' -f $full); InfoMessage = '' }
                 }
@@ -670,7 +670,7 @@ function New-AnalyzerLauncherForm {
     $toolTip.SetToolTip($chkRecurse, '配下のサブディレクトリも含めて .hprof / .txt ファイルを探索します (-Recurse)。')
 
     $lblInputDirHint = New-Object System.Windows.Forms.Label
-    $lblInputDirHint.Text = "※ フォルダ内の .hprof / .hprof.gz / .txt / .txt.gz / .histo を自動探索し、ファイル名の before / during / after 等からフェーズを判別します。`r`n※ 同じ形式の Before 同士・After 同士も、2 件ならファイル名の日時順に比較します。"
+    $lblInputDirHint.Text = "※ フォルダ内の .hprof / .hprof.gz / .txt / .txt.gz / .histo を自動探索し、ファイル名の before / during / after 等からフェーズを判別します。`r`n※ 同じ形式の Before 同士・After 同士の 2 件、または Before / After を含む 3 件はファイル名の日時順に比較します。"
     $lblInputDirHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblInputDirHint.AutoSize = $false
     $lblInputDirHint.Dock = [System.Windows.Forms.DockStyle]::Fill
@@ -728,7 +728,7 @@ function New-AnalyzerLauncherForm {
     $lblAfter  = $rowAfter[0];  $lstAfter  = $rowAfter[1];  $btnAfterAdd  = $rowAfter[2];  $btnAfterRemove  = $rowAfter[3];  $btnAfterClear  = $rowAfter[4]
 
     $lblPhaseHint = New-Object System.Windows.Forms.Label
-    $lblPhaseHint.Text = '※ Before 同士・After 同士は同じ欄に 2 件追加できます。同じ形式ならファイル名の日時順に比較します。'
+    $lblPhaseHint.Text = '※ 同じ欄に 2～3 件追加できます。日時付きの Before / After が同じ形式で 3 件あれば、古い順に比較します。'
     $lblPhaseHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblPhaseHint.AutoSize = $true
     $lblPhaseHint.Anchor = $anchorLeft
@@ -1368,7 +1368,7 @@ function New-AnalyzerLauncherForm {
             $cur = ConvertTo-TrimmedPath $st.ZipPathTextBox.Text
             $curParent = Get-SafeParentDirectory -PathValue $cur
             $initDir = if (-not [string]::IsNullOrEmpty($curParent)) { $curParent } else { $st.LastBrowseDir }
-            if (-not [string]::IsNullOrEmpty($initDir) -and (Test-Path -LiteralPath $initDir -PathType Container)) { $dlg.InitialDirectory = [System.IO.Path]::GetFullPath($initDir) }
+            if (-not [string]::IsNullOrEmpty($initDir) -and (Test-Path -LiteralPath $initDir -PathType Container)) { $dlg.InitialDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($initDir) }
             if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
                 $st.ZipPathTextBox.Text = $dlg.FileName
                 $st.LastBrowseDir = Split-Path -Parent $dlg.FileName
@@ -1387,12 +1387,12 @@ function New-AnalyzerLauncherForm {
             $cur = ConvertTo-TrimmedPath $st.EclipseMatPathTextBox.Text
             if (-not [string]::IsNullOrEmpty($cur)) {
                 if (Test-Path -LiteralPath $cur -PathType Container) {
-                    $dlg.SelectedPath = [System.IO.Path]::GetFullPath($cur)
+                    $dlg.SelectedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cur)
                 }
                 else {
                     $pDir = Get-SafeParentDirectory -PathValue $cur
                     if (-not [string]::IsNullOrEmpty($pDir) -and (Test-Path -LiteralPath $pDir -PathType Container)) {
-                        $dlg.SelectedPath = [System.IO.Path]::GetFullPath($pDir)
+                        $dlg.SelectedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pDir)
                     }
                 }
             }
@@ -1429,10 +1429,10 @@ function New-AnalyzerLauncherForm {
             $dlg.ShowNewFolderButton = $false
             $cur = ConvertTo-TrimmedPath $st.InputDirTextBox.Text
             if (-not [string]::IsNullOrEmpty($cur) -and (Test-Path -LiteralPath $cur -PathType Container)) {
-                $dlg.SelectedPath = [System.IO.Path]::GetFullPath($cur)
+                $dlg.SelectedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($cur)
             }
             elseif (-not [string]::IsNullOrEmpty($st.LastBrowseDir) -and (Test-Path -LiteralPath $st.LastBrowseDir -PathType Container)) {
-                $dlg.SelectedPath = [System.IO.Path]::GetFullPath($st.LastBrowseDir)
+                $dlg.SelectedPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($st.LastBrowseDir)
             }
             if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
                 $st.InputDirTextBox.Text = $dlg.SelectedPath
@@ -1453,7 +1453,7 @@ function New-AnalyzerLauncherForm {
             $dlg.CheckFileExists = $true
             $dlg.Multiselect = $true
             if (-not [string]::IsNullOrEmpty($st.LastBrowseDir) -and (Test-Path -LiteralPath $st.LastBrowseDir -PathType Container)) {
-                $dlg.InitialDirectory = [System.IO.Path]::GetFullPath($st.LastBrowseDir)
+                $dlg.InitialDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($st.LastBrowseDir)
             }
             if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
                 $picked = @($dlg.FileNames)
@@ -1508,7 +1508,7 @@ function New-AnalyzerLauncherForm {
             $cur = ConvertTo-TrimmedPath $st.ManifestPathTextBox.Text
             $curParent = Get-SafeParentDirectory -PathValue $cur
             $initDir = if (-not [string]::IsNullOrEmpty($curParent)) { $curParent } else { $st.LastBrowseDir }
-            if (-not [string]::IsNullOrEmpty($initDir) -and (Test-Path -LiteralPath $initDir -PathType Container)) { $dlg.InitialDirectory = [System.IO.Path]::GetFullPath($initDir) }
+            if (-not [string]::IsNullOrEmpty($initDir) -and (Test-Path -LiteralPath $initDir -PathType Container)) { $dlg.InitialDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($initDir) }
             if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
                 $st.ManifestPathTextBox.Text = $dlg.FileName
                 $st.LastBrowseDir = Split-Path -Parent $dlg.FileName
@@ -1537,7 +1537,7 @@ function New-AnalyzerLauncherForm {
             else {
                 $st.LastBrowseDir
             }
-            if (-not [string]::IsNullOrEmpty($initDir) -and (Test-Path -LiteralPath $initDir -PathType Container)) { $dlg.InitialDirectory = [System.IO.Path]::GetFullPath($initDir) }
+            if (-not [string]::IsNullOrEmpty($initDir) -and (Test-Path -LiteralPath $initDir -PathType Container)) { $dlg.InitialDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($initDir) }
             if ($dlg.ShowDialog($st.Form) -eq [System.Windows.Forms.DialogResult]::OK) {
                 $st.ConfigPathTextBox.Text = $dlg.FileName
             }
@@ -1559,13 +1559,13 @@ function New-AnalyzerLauncherForm {
             if (-not [string]::IsNullOrEmpty($cur)) {
                 $pDir = Get-SafeParentDirectory -PathValue $cur
                 if (-not [string]::IsNullOrEmpty($pDir)) {
-                    $dlg.InitialDirectory = [System.IO.Path]::GetFullPath($pDir)
+                    $dlg.InitialDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($pDir)
                 }
                 try { $dlg.FileName = [System.IO.Path]::GetFileName($cur) } catch {}
             }
             else {
                 if (-not [string]::IsNullOrEmpty($st.LastBrowseDir) -and (Test-Path -LiteralPath $st.LastBrowseDir -PathType Container)) {
-                    $dlg.InitialDirectory = [System.IO.Path]::GetFullPath($st.LastBrowseDir)
+                    $dlg.InitialDirectory = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($st.LastBrowseDir)
                 }
                 $dlg.FileName = ('HeapLeakReport_{0}.xlsx' -f (Get-Date -Format 'yyyyMMdd_HHmmss'))
             }

@@ -168,6 +168,7 @@ namespace JavaHeapDumpTool
 
         // "SINGLE" (1 snapshot) / "BEFORE_AFTER" (2-point comparison, no During snapshot) / "TIME_SERIES" (Before + During + After)
         public string ComparisonMode { get; set; }
+        public bool IsIndependentComparison { get { return ComparisonMode == "INDEPENDENT_PAIR" || ComparisonMode == "INDEPENDENT_SERIES"; } }
         // True only when a During (middle) snapshot exists among >= 3 snapshots.
         // Unreclaimed Ratio / During Peak / Monotonicity are meaningful only in this case; otherwise reports show them as N/A.
         public bool HasTrendMetrics { get; set; }
@@ -179,6 +180,11 @@ namespace JavaHeapDumpTool
         public long FinalTotalBytes { get; set; }
         public long NetTotalHeapGrowthBytes { get; set; }
         public double TotalUnreclaimedRatio { get; set; }
+        public double HighUnreclaimedRatioThreshold { get; internal set; }
+        public bool IsTotalUnreclaimedHigh
+        {
+            get { return HasTotalUnreclaimedRatio && TotalUnreclaimedRatio >= HighUnreclaimedRatioThreshold; }
+        }
         // True only when TotalUnreclaimedRatio was computed from a real During peak that
         // exceeded Before (positive denominator). When false the total ratio is not
         // measurable and reports must show N/A; TotalUnreclaimedRatio is then 0.0 and
@@ -210,6 +216,7 @@ namespace JavaHeapDumpTool
             AfterSnapshotIndex = 0;
             ComparisonMode = "SINGLE";
             HasTrendMetrics = false;
+            HighUnreclaimedRatioThreshold = ScoringOptions.DefaultHighUnreclaimedRatioThreshold;
             AnalysisNotes = new List<string>();
         }
     }
@@ -221,23 +228,78 @@ namespace JavaHeapDumpTool
     public static class HistogramParser
     {
         private static readonly Regex AnsiRegex = new Regex(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
-        // Matches: "   1:         87466        7249600  [B (java.base@21.0.13.0.3)"
-        // Also handles classes without module suffix and optional trailing whitespace/CR.
-        // Instance/byte counts may carry thousands separators (e.g. "1,234,567") depending on
-        // the tool that produced the histogram; commas are accepted here and stripped at parse time.
-        private static readonly Regex RowRegex = new Regex(
-            @"^\s*(\d+):\s+([\d,]+)\s+([\d,]+)\s+(\S+)(?:\s+\(([^)]+)\))?\s*$",
-            RegexOptions.Compiled);
         private static readonly Regex HeaderRegex = new Regex(@"^\s*num\s+#instances\s+#bytes\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex PidLineRegex = new Regex(@"^\s*\d+:\s*$", RegexOptions.Compiled);
-        private static readonly Regex TotalRegex = new Regex(
-            @"^\s*Total\s+([\d,]+)\s+([\d,]+)\s*$",
-            RegexOptions.Compiled | RegexOptions.IgnoreCase);
-        // A line that starts like a class row ("<rank>:") but does not match RowRegex is a
-        // candidate data row that would otherwise be dropped silently; it is counted and warned.
+        private static readonly Regex TotalPrefixRegex = new Regex(@"^\s*Total(?:\s+(?=[0-9,+-])|\s*$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        // Ignore timestamps such as 12:34:56 in terminal logs.
         private static readonly Regex RowCandidateRegex = new Regex(
             @"^\s*\d+:(?!\d{2}:\d{2})",
             RegexOptions.Compiled);
+
+        private static bool SkipSpace(string line, ref int pos)
+        {
+            int start = pos;
+            while (pos < line.Length && char.IsWhiteSpace(line[pos])) pos++;
+            return pos > start;
+        }
+
+        // Parse counts in place to avoid Match, Group and numeric substring allocations per row.
+        // If commas are present, the first group has 1..3 digits and all others have exactly 3.
+        private static bool TryReadNumber(string line, ref int pos, bool allowGrouping, out long value)
+        {
+            value = 0;
+            int digits = 0;
+            bool grouped = false;
+            while (pos < line.Length)
+            {
+                char c = line[pos];
+                if (c >= '0' && c <= '9')
+                {
+                    int digit = c - '0';
+                    if (value > (long.MaxValue - digit) / 10) return false;
+                    value = value * 10 + digit;
+                    digits++;
+                }
+                else if (allowGrouping && c == ',')
+                {
+                    if (digits == 0 || digits > 3 || (grouped && digits != 3)) return false;
+                    grouped = true;
+                    digits = 0;
+                }
+                else break;
+                pos++;
+            }
+            return grouped ? digits == 3 : digits > 0;
+        }
+
+        private static bool TryReadRow(string line, out int rank, out long instances, out long bytes,
+            out string rawClass, out string module)
+        {
+            rank = 0;
+            instances = bytes = 0;
+            rawClass = module = "";
+            int pos = 0;
+            SkipSpace(line, ref pos);
+            long row;
+            if (!TryReadNumber(line, ref pos, false, out row) || row > int.MaxValue ||
+                pos == line.Length || line[pos++] != ':' || !SkipSpace(line, ref pos) ||
+                !TryReadNumber(line, ref pos, true, out instances) || !SkipSpace(line, ref pos) ||
+                !TryReadNumber(line, ref pos, true, out bytes) || !SkipSpace(line, ref pos) ||
+                pos == line.Length) return false;
+            rank = (int)row;
+            int start = pos;
+            while (pos < line.Length && !char.IsWhiteSpace(line[pos])) pos++;
+            rawClass = line.Substring(start, pos - start);
+            SkipSpace(line, ref pos);
+            if (pos == line.Length) return true;
+            if (line[pos++] != '(') return false;
+            int end = line.IndexOf(')', pos);
+            if (end <= pos) return false;
+            module = line.Substring(pos, end - pos);
+            pos = end + 1;
+            SkipSpace(line, ref pos);
+            return pos == line.Length;
+        }
 
         public static SnapshotData ParseFile(string filePath, string phase, string snapshotId, DateTime? explicitTimestampUtc, AnalysisOptions opts)
         {
@@ -281,7 +343,7 @@ namespace JavaHeapDumpTool
             int skippedRows = 0;
             int totalLines = 0;
             bool foundRowAfterTotal = false;
-            bool foundHeader = false;
+            int headerCount = 0;
 
             FileStream fs = new FileStream(filePath, FileMode.Open, FileAccess.Read, FileShare.ReadWrite);
             Stream input = null;
@@ -304,72 +366,28 @@ namespace JavaHeapDumpTool
                 {
                     if (line.Length == 0) continue;
                     if (line.IndexOf('\x1B') >= 0) line = AnsiRegex.Replace(line, "");
-                    line = line.TrimEnd('\r', '\n');
-                    if (line.Length == 0) continue;
-
-                    if (HeaderRegex.IsMatch(line))
+                    int rank;
+                    long inst, bytes;
+                    string rawCls, mod;
+                    if (TryReadRow(line, out rank, out inst, out bytes, out rawCls, out mod))
                     {
-                        foundHeader = true;
-                        continue;
-                    }
-                    // jcmd writes "<pid>:" before the header; an empty numbered
-                    // row after the header, however, is a damaged table row.
-                    if (!foundHeader && parsedRows == 0 && totalLines == 0 && PidLineRegex.IsMatch(line)) continue;
-
-                    Match m = RowRegex.Match(line);
-                    if (m.Success)
-                    {
-                        int rank;
-                        long inst;
-                        long bytes;
-                        long nextSumInst;
-                        long nextSumBytes;
-                        try
-                        {
-                            rank = int.Parse(m.Groups[1].Value, CultureInfo.InvariantCulture);
-                            inst = long.Parse(m.Groups[2].Value.Replace(",", ""), CultureInfo.InvariantCulture);
-                            bytes = long.Parse(m.Groups[3].Value.Replace(",", ""), CultureInfo.InvariantCulture);
-                            if (inst < 0 || bytes < 0)
-                            {
-                                skippedRows++;
-                                continue;
-                            }
-                            nextSumInst = checked(sumInstances + inst);
-                            nextSumBytes = checked(sumBytes + bytes);
-                        }
-                        catch (FormatException)
-                        {
-                            // A single corrupt number must not abort the whole file; count it as skipped.
-                            skippedRows++;
-                            continue;
-                        }
-                        catch (OverflowException)
+                        // Nonnegative per-class counts cannot overflow if both running totals fit.
+                        if (inst > long.MaxValue - sumInstances || bytes > long.MaxValue - sumBytes)
                         {
                             skippedRows++;
                             continue;
                         }
-                        string rawCls = m.Groups[4].Value;
-                        string mod = m.Groups[5].Success ? m.Groups[5].Value : "";
 
                         // ClassClassifier.FormatJvmClassName normalizes per-JVM-run lambda/hidden-class
                         // address suffixes ($$Lambda$0x...) so the same logical class matches across
                         // snapshots even when they were captured from different JVM runs / tasks.
                         string formatted = ClassClassifier.FormatJvmClassName(rawCls);
-                        string layer = ClassClassifier.ClassifyLayer(formatted, "", opts);
 
                         HistogramEntry existing;
                         if (snap.Classes.TryGetValue(formatted, out existing))
                         {
-                            try
-                            {
-                                existing.Instances = checked(existing.Instances + inst);
-                                existing.Bytes = checked(existing.Bytes + bytes);
-                            }
-                            catch (OverflowException)
-                            {
-                                skippedRows++;
-                                continue;
-                            }
+                            existing.Instances += inst;
+                            existing.Bytes += bytes;
                             if (string.IsNullOrEmpty(existing.ModuleName) && !string.IsNullOrEmpty(mod))
                             {
                                 existing.ModuleName = mod;
@@ -386,45 +404,42 @@ namespace JavaHeapDumpTool
                                 RawClassName = rawCls,
                                 ClassName = formatted,
                                 ModuleName = mod,
-                                Layer = layer,
+                                Layer = ClassClassifier.ClassifyLayer(formatted, "", opts),
                                 ClassLoaderName = string.IsNullOrEmpty(mod) ? "" : mod
                             };
                         }
 
                         if (totalLines > 0) foundRowAfterTotal = true;
-                        sumInstances = nextSumInst;
-                        sumBytes = nextSumBytes;
+                        sumInstances += inst;
+                        sumBytes += bytes;
                         parsedRows++;
                         continue;
                     }
 
-                    Match tm = TotalRegex.Match(line);
+                    if (HeaderRegex.IsMatch(line))
+                    {
+                        headerCount++;
+                        continue;
+                    }
+                    // jcmd can print "<pid>:" before the first header or class row.
+                    if (headerCount == 0 && parsedRows == 0 && totalLines == 0 && PidLineRegex.IsMatch(line)) continue;
+                    Match tm = TotalPrefixRegex.Match(line);
                     if (tm.Success)
                     {
                         totalLines++;
-                        try
+                        int pos = tm.Length;
+                        bool valid = TryReadNumber(line, ref pos, true, out declaredTotalInst) &&
+                            SkipSpace(line, ref pos) && TryReadNumber(line, ref pos, true, out declaredTotalBytes);
+                        SkipSpace(line, ref pos);
+                        if (!valid || pos != line.Length)
                         {
-                            declaredTotalInst = long.Parse(tm.Groups[1].Value.Replace(",", ""), CultureInfo.InvariantCulture);
-                            declaredTotalBytes = long.Parse(tm.Groups[2].Value.Replace(",", ""), CultureInfo.InvariantCulture);
-                        }
-                        catch (FormatException)
-                        {
-                            snap.Warnings.Add("Total 行の数値を読み取れませんでした。");
-                            declaredTotalInst = -1;
-                            declaredTotalBytes = -1;
-                        }
-                        catch (OverflowException)
-                        {
-                            snap.Warnings.Add("Total 行の数値を読み取れませんでした。");
-                            declaredTotalInst = -1;
-                            declaredTotalBytes = -1;
+                            snap.Warnings.Add("Total 行の件数またはバイト数が不正です。桁区切りと数値の範囲を確認してください。");
+                            declaredTotalInst = declaredTotalBytes = -1;
                         }
                         continue;
                     }
 
-                    // Data-row-shaped line that matched neither the row nor the Total pattern:
-                    // never drop it silently, otherwise totals are quietly understated.
-                    if (foundHeader && RowCandidateRegex.IsMatch(line))
+                    if (RowCandidateRegex.IsMatch(line))
                         skippedRows++;
                 }
             }
@@ -446,14 +461,16 @@ namespace JavaHeapDumpTool
                         declaredTotalInst, declaredTotalBytes, sumInstances, sumBytes));
                 }
             }
-            else if (parsedRows > 0)
+            else if (parsedRows > 0 && totalLines == 0)
             {
                 snap.Warnings.Add("Total 行がありません。取得が中断され、ヒストグラムが途中で切れている可能性があります。");
             }
 
+            if (headerCount > 1)
+                snap.Warnings.Add("ヒストグラムの見出しが複数あります。1 回分の出力だけを指定してください。");
             if (totalLines > 1 || foundRowAfterTotal)
                 snap.Warnings.Add("Total 行が複数あるか、Total 行の後にクラス行があります。複数回分の出力が 1 つのファイルに混在している可能性があります。");
-            snap.IsIncompleteHistogram = parsedRows == 0 || skippedRows > 0 || totalLines != 1 ||
+            snap.IsIncompleteHistogram = headerCount > 1 || parsedRows == 0 || skippedRows > 0 || totalLines != 1 ||
                 foundRowAfterTotal || declaredTotalInst != sumInstances || declaredTotalBytes != sumBytes;
 
             snap.TotalInstances = declaredTotalInst >= 0 ? declaredTotalInst : sumInstances;
@@ -496,7 +513,7 @@ namespace JavaHeapDumpTool
                 {
                     existing.Instances += cs.InstanceCount;
                     existing.Bytes += cs.ShallowBytes;
-                    existing.RetainedBytes += cs.RetainedBytes;
+                    existing.RetainedBytes += cs.RetainedContribution;
                     if (!ClassClassifier.IsActionableAppLayer(existing.Layer) && ClassClassifier.IsActionableAppLayer(cs.Layer))
                     {
                         existing.Layer = cs.Layer;
@@ -510,7 +527,7 @@ namespace JavaHeapDumpTool
                         Rank = rank,
                         Instances = cs.InstanceCount,
                         Bytes = cs.ShallowBytes,
-                        RetainedBytes = cs.RetainedBytes,
+                        RetainedBytes = cs.RetainedContribution,
                         RawClassName = cs.RawName,
                         ClassName = cs.ClassName,
                         Layer = cs.Layer,
@@ -557,13 +574,15 @@ namespace JavaHeapDumpTool
         public int HighThreshold { get; set; }
         public int MediumThreshold { get; set; }
 
+        internal const double DefaultHighUnreclaimedRatioThreshold = 0.70;
+
         public ScoringOptions()
         {
             EnvironmentName = "ECS / OpenJDK 21 / JBoss EAP 8.1.9";
             TopSuspects = 100;
             TopHistogramClasses = 500;
             MinGrowthBytesForAlert = 1024L * 1024L; // 1 MB
-            HighUnreclaimedRatioThreshold = 0.70;
+            HighUnreclaimedRatioThreshold = DefaultHighUnreclaimedRatioThreshold;
             CriticalThreshold = 75;
             HighThreshold = 55;
             MediumThreshold = 35;
@@ -577,6 +596,7 @@ namespace JavaHeapDumpTool
             if (opts == null) opts = new ScoringOptions();
             CombinedAnalysisReport report = new CombinedAnalysisReport();
             report.EnvironmentName = opts.EnvironmentName;
+            report.HighUnreclaimedRatioThreshold = opts.HighUnreclaimedRatioThreshold;
             report.GeneratedAtLocal = DateTime.Now;
 
             if (snapshots == null || snapshots.Count == 0)
@@ -717,7 +737,7 @@ namespace JavaHeapDumpTool
             report.PeakDuringSnapshotIndex = peakDuringIdx;
             report.AfterSnapshotIndex = afterIdx;
             report.HasDuringPhase = (duringIndices.Count > 0);
-            report.HasTrendMetrics = report.HasDuringPhase && ordered.Count >= 3;
+            report.HasTrendMetrics = !opts.IndependentCapturePair && report.HasDuringPhase && ordered.Count >= 3;
             if (ordered.Count < 2)
             {
                 report.ComparisonMode = "SINGLE";
@@ -728,7 +748,7 @@ namespace JavaHeapDumpTool
             }
             else if (opts.IndependentCapturePair)
             {
-                report.ComparisonMode = "INDEPENDENT_PAIR";
+                report.ComparisonMode = report.HasDuringPhase ? "INDEPENDENT_SERIES" : "INDEPENDENT_PAIR";
                 report.AnalysisNotes.Add("ZIP の異なる採取元フォルダのため、同じ JVM や試験条件での採取とは確認できません。差分は参考値で、リーク判定・保持構造の比較は行いません。");
             }
             else if (report.HasDuringPhase)
@@ -739,7 +759,7 @@ namespace JavaHeapDumpTool
             {
                 report.ComparisonMode = "BEFORE_AFTER";
                 report.AnalysisNotes.Add(string.Format(
-                    "2時点比較モード (Before: {0} → After: {1}): 試験後残存率・During Peak・Before→During/During→After 差分・単調増加率は、試験中 (During) を含む3時点以上が必要なため N/A と表示します。リーク判定は Before→After の純増・増加率・新規出現クラス・HPROF Retained Size に基づきます。",
+                    "2時点比較モード（試験前 {0} → 試験後 {1}）。試験中の比較データがないため、残存率、試験中の最大値、試験中との差分、単調増加率は N/A です。試験前後の増減と新たに出現したクラスを確認してください。",
                     DescribeSnapshot(ordered[beforeIdx]), DescribeSnapshot(ordered[afterIdx])));
                 if (beforeIdx > afterIdx)
                 {
@@ -753,9 +773,9 @@ namespace JavaHeapDumpTool
                 ? null : FindHprofForEndpoint(ordered, beforeIdx, "Before", afterTime);
             HprofAnalysisResult primaryHprof = primarySnapshot == null ? null : primarySnapshot.HprofDetail;
             HprofAnalysisResult baselineHprof = baselineSnapshot == null ? null : baselineSnapshot.HprofDetail;
-            bool primaryHasRetained = HasComputedRetained(primaryHprof);
-            bool comparableRetained = primaryHasRetained && HasComputedRetained(baselineHprof) &&
-                IsPrunedGraph(primaryHprof) == IsPrunedGraph(baselineHprof) &&
+            bool primaryHasRetained = primaryHprof != null && primaryHprof.HasComputedRetained;
+            bool comparableRetained = primaryHasRetained && baselineHprof != null && baselineHprof.HasComputedRetained &&
+                primaryHprof.IsPrunedGraph == baselineHprof.IsPrunedGraph &&
                 !ConflictingCaptureGroups(primarySnapshot, baselineSnapshot) &&
                 (!primarySnapshot.HasReliableTimestamp || !baselineSnapshot.HasReliableTimestamp ||
                  primarySnapshot.TimestampUtc > baselineSnapshot.TimestampUtc);
@@ -770,11 +790,11 @@ namespace JavaHeapDumpTool
                 for (int w = 0; w < h.DetectedWars.Count; w++) warSet.Add(h.DetectedWars[w]);
             }
             if (primaryHprof == null && hasAnyHprof && !opts.IndependentCapturePair)
-                report.AnalysisNotes.Add("試験後 (After) の HPROF がない (Before / During の HPROF のみ) か、採取時刻・来歴を照合できないため、HPROF の保持情報は試験後の採点・所見に使用していません。");
+                report.AnalysisNotes.Add("試験後（After）のデータに対応する HPROF を特定できなかったため、試験後の採点と所見に保持情報を使っていません。ファイルの指定、取得時刻、取得元を確認してください。");
             if (primaryHprof != null && report.HasMultipleSnapshots)
-                report.AnalysisNotes.Add("試験後の HPROF: " + DescribeSnapshot(primarySnapshot) + "。Retained Size と GC Root 経路は、このダンプを取得した時点の情報です。");
+                report.AnalysisNotes.Add("試験後の構造分析に使用した HPROF は " + DescribeSnapshot(primarySnapshot) + " です。");
             if (primaryHprof != null && !primaryHasRetained)
-                report.AnalysisNotes.Add("試験後の HPROF は Streaming モードで解析したため、Retained Size と GC Root 経路は算出していません (Full / Pruned モードで再解析すると算出されます)。");
+                report.AnalysisNotes.Add("Streaming モードでは到達可能性、Retained Size、GC Root 経路を算出していません。必要な場合は、メモリに余裕のある環境で Full または Pruned モードを指定してください。");
 
             report.HasHprof = (primaryHprof != null);
             report.PrimaryHprof = primaryHprof;
@@ -807,8 +827,6 @@ namespace JavaHeapDumpTool
                     string prevLayer;
                     if (hprofClassLayer.TryGetValue(cs.ClassName, out prevLayer))
                     {
-                        string prevLoader;
-                        hprofClassLoader.TryGetValue(cs.ClassName, out prevLoader);
                         bool prevApp = ClassClassifier.IsActionableAppLayer(prevLayer);
                         bool curApp = ClassClassifier.IsActionableAppLayer(cs.Layer);
                         if ((prevApp || curApp) &&
@@ -824,7 +842,7 @@ namespace JavaHeapDumpTool
                     }
                     long prevR;
                     primaryRetainedMap[cs.ClassName] = primaryRetainedMap.TryGetValue(cs.ClassName, out prevR)
-                        ? (prevR + cs.RetainedBytes) : cs.RetainedBytes;
+                        ? (prevR + cs.RetainedContribution) : cs.RetainedContribution;
                 }
                 for (int i = 0; i < primaryHprof.StaticHolders.Count; i++)
                 {
@@ -879,7 +897,7 @@ namespace JavaHeapDumpTool
                     HprofClassStat cs = baselineHprof.ClassStats[i];
                     long prevR;
                     baselineRetainedMap[cs.ClassName] = baselineRetainedMap.TryGetValue(cs.ClassName, out prevR)
-                        ? (prevR + cs.RetainedBytes) : cs.RetainedBytes;
+                        ? (prevR + cs.RetainedContribution) : cs.RetainedContribution;
                 }
             }
 
@@ -894,7 +912,7 @@ namespace JavaHeapDumpTool
             report.FinalWarBytes = ordered[afterIdx].WarAppBytes;
             report.NetWarGrowthBytes = report.HasComparableShallow ? report.FinalWarBytes - report.BaselineWarBytes : 0;
 
-            if (peakDuringIdx >= 0)
+            if (report.HasTrendMetrics)
             {
                 long peakDelta = ordered[peakDuringIdx].TotalBytes - ordered[beforeIdx].TotalBytes;
                 if (peakDelta > 0)
@@ -925,7 +943,7 @@ namespace JavaHeapDumpTool
             int snapCount = ordered.Count;
             long finalHeapRef = Math.Max(1L, report.FinalTotalBytes);
             long retainedHeapRef = primaryHasRetained
-                ? Math.Max(1L, !IsPrunedGraph(primaryHprof) && primaryHprof.ReachableShallowBytes > 0
+                ? Math.Max(1L, !primaryHprof.IsPrunedGraph && primaryHprof.ReachableShallowBytes > 0
                     ? primaryHprof.ReachableShallowBytes : primaryHprof.TotalShallowBytes)
                 : 1L;
 
@@ -1003,7 +1021,7 @@ namespace JavaHeapDumpTool
                     row.GrowthPercent = 0.0;
                 }
 
-                if (duringIndices.Count > 0 && row.DeltaBeforeToDuringBytes > 0)
+                if (report.HasTrendMetrics && row.DeltaBeforeToDuringBytes > 0)
                 {
                     row.UnreclaimedRatio = Math.Max(0.0, Math.Min(2.0, (double)row.NetGrowthBytes / (double)row.DeltaBeforeToDuringBytes));
                     row.HasUnreclaimedRatio = true;
@@ -1073,7 +1091,7 @@ namespace JavaHeapDumpTool
                     collectionOwnerClasses.Contains(clsName));
                 row.LeakScore = row.ScoreBreakdown.Score;
                 row.RiskLevel = opts.IndependentCapturePair ? "N/A" : ScoreToRisk(row.LeakScore, opts);
-                row.Diagnosis = opts.IndependentCapturePair ? "採取元が異なるため参考差分のみ" : BuildClassDiagnosis(row, report.HasDuringPhase, report.HasMultipleSnapshots);
+                row.Diagnosis = opts.IndependentCapturePair ? "採取元が異なるため参考差分のみ" : BuildClassDiagnosis(row, opts);
 
                 allRows.Add(row);
             }
@@ -1198,16 +1216,6 @@ namespace JavaHeapDumpTool
                 if (ticks < closestTicks) { closest = other; closestTicks = ticks; }
             }
             return closest;
-        }
-
-        private static bool IsPrunedGraph(HprofAnalysisResult hprof)
-        {
-            return hprof != null && (hprof.AnalysisModeUsed ?? "").StartsWith("Pruned-Leaf-Graph", StringComparison.Ordinal);
-        }
-
-        private static bool HasComputedRetained(HprofAnalysisResult hprof)
-        {
-            return hprof != null && (string.Equals(hprof.AnalysisModeUsed, "Full-Graph", StringComparison.Ordinal) || IsPrunedGraph(hprof));
         }
 
         private static bool IsBeforeOrAfterPhase(string phase)
@@ -1352,41 +1360,36 @@ namespace JavaHeapDumpTool
             return "INFO";
         }
 
-        private static string BuildClassDiagnosis(TimeSeriesClassRow row, bool hasDuring, bool hasMultiple)
+        private static string BuildClassDiagnosis(TimeSeriesClassRow row, ScoringOptions opts)
         {
             StringBuilder sb = new StringBuilder();
-            double netMb = row.NetGrowthBytes / (1024.0 * 1024.0);
             double retMb = row.LatestRetainedBytes / (1024.0 * 1024.0);
 
-            if (hasMultiple && row.NetGrowthBytes > 0)
+            if (row.NetGrowthBytes > 0)
             {
-                if (hasDuring && row.DeltaBeforeToDuringBytes > 0)
+                sb.AppendFormat("試験前からの増加量は {0}（インスタンス数の増減は {1:+#,0;-#,0;0} 件）です。", ReportText.FormatSize(row.NetGrowthBytes, false), row.NetGrowthInstances);
+                if (row.HasUnreclaimedRatio)
                 {
-                    if (row.UnreclaimedRatio >= 0.70)
-                        sb.AppendFormat("試験後も解放されずに残存 (残存率 {0:0.0}% / 純増 +{1:0.00} MB)。強いリークの兆候です。", row.UnreclaimedRatio * 100.0, netMb);
+                    sb.AppendFormat("試験後残存率は {0:0.0}% です。", row.UnreclaimedRatio * 100.0);
+                    if (row.UnreclaimedRatio >= opts.HighUnreclaimedRatioThreshold)
+                        sb.Append("残存率が基準以上です。負荷停止後も増加が続くか、保持元と併せて確認してください。");
                     else if (row.UnreclaimedRatio < 0.20)
-                        sb.AppendFormat("試験中に増加したものの、試験後は大半が GC で解放済み (残存率 {0:0.0}%)。一過性の負荷である可能性が高いです。", row.UnreclaimedRatio * 100.0);
+                        sb.Append("試験中の増加分の大半が減少しており、一時的な負荷の影響が考えられます。");
                     else
-                        sb.AppendFormat("試験後も一部が残存 (残存率 {0:0.0}% / 純増 +{1:0.00} MB)。キャッシュやセッションの解放遅延を確認してください。", row.UnreclaimedRatio * 100.0, netMb);
-                }
-                else
-                {
-                    sb.AppendFormat("Before 比で +{0:0.00} MB ({1:+#,0;-#,0;0} インスタンス) 増加しています。", netMb, row.NetGrowthInstances);
+                        sb.Append("キャッシュの有効期限やセッションの終了時期を確認してください。");
                 }
             }
-            else if (row.HasRetainedDelta && row.RetainedDeltaBytes > 1024 * 1024)
+            else if (row.HasRetainedDelta && row.RetainedDeltaBytes > opts.MinGrowthBytesForAlert)
             {
-                sb.AppendFormat("Shallow サイズは増えていないものの Retained Size が +{0:0.00} MB 増加 (保持しているコレクション等が肥大化している可能性)。", row.RetainedDeltaBytes / (1024.0 * 1024.0));
+                sb.AppendFormat("オブジェクト自体のサイズは増えていませんが、保持量は {0:0.00} MB 増えました。参照先のコレクションなどを確認してください。", row.RetainedDeltaBytes / (1024.0 * 1024.0));
             }
             else if (retMb >= 1.0)
             {
-                sb.AppendFormat("Retained Size {0:0.00} MB (ヒープ全体の {1:0.0}%) を占有しています。", retMb, row.LatestRetainedPercent);
+                sb.AppendFormat("保持量は {0:0.00} MB（占有率 {1:0.0}%）です。", retMb, row.LatestRetainedPercent);
             }
 
             if (!string.IsNullOrEmpty(row.SuspectedHolder))
-            {
-                sb.Append(" 保持元: ").Append(row.SuspectedHolder).Append("。");
-            }
+                sb.Append(" 推定保持元は ").Append(row.SuspectedHolder).Append(" です。");
             return sb.ToString().Trim();
         }
 
@@ -1422,9 +1425,12 @@ namespace JavaHeapDumpTool
                         {
                             Priority = prio,
                             Severity = "CRITICAL",
-                            Category = "WAR ClassLoader リーク",
+                            Category = "WAR の ClassLoader 重複",
                             TargetProgram = cld.ModuleName,
-                            EvidenceSummary = string.Format("同一 WAR の ModuleClassLoader が {0} 個残存 (Retained {1:0.00} MB)", cld.DuplicateCountForSameModule, cld.RetainedBytes / (1024.0 * 1024.0)),
+                            EvidenceSummary = string.Format("同じ WAR の ModuleClassLoader が {0} 個あります。{1}", cld.DuplicateCountForSameModule,
+                            report.PrimaryHprof.HasComputedRetained
+                                ? string.Format("表示中のローダーの保持量は {0:0.00} MB です。", cld.RetainedBytes / (1024.0 * 1024.0))
+                                : "保持量は未計測です。"),
                             RootCausePath = string.IsNullOrEmpty(cld.GcRootPath) ? cld.Warning : cld.GcRootPath,
                             RecommendedAction = "再デプロイ時に解除されていない ThreadLocal・JDBC ドライバ登録・Timer スレッド・MBean を特定して修正してください。"
                         });
@@ -1457,7 +1463,7 @@ namespace JavaHeapDumpTool
                     {
                         Priority = prio,
                         Severity = "CRITICAL",
-                        Category = "ThreadLocal 解放漏れ (Undertow ワーカー)",
+                        Category = "ワーカースレッドの ThreadLocal 解放漏れの疑い",
                         TargetProgram = tlTarget,
                         EvidenceSummary = string.Format("プールスレッドに要対応の ThreadLocal が {0} 件残存 (合計 Retained {1:0.00} MB)", tlCriticalCount, tlCriticalBytes / (1024.0 * 1024.0)),
                         RootCausePath = tlSample,
@@ -1504,13 +1510,16 @@ namespace JavaHeapDumpTool
                 {
                     Priority = prio,
                     Severity = s.RiskLevel,
-                    Category = ClassClassifier.IsActionableAppLayer(s.Layer) ? "WAR クラスの増加・滞留" : "JDK / フレームワークのオブジェクト滞留",
+                    Category = s.Layer == "APP_CANDIDATE" ? "アプリクラスの増加・滞留（所属は推定）"
+                        : s.Layer == "APP" ? "アプリクラスの増加・滞留"
+                        : ClassClassifier.IsActionableAppLayer(s.Layer) ? "WAR クラスの増加・滞留"
+                        : "JDK / フレームワークのオブジェクト滞留",
                     TargetProgram = s.ClassName + (string.IsNullOrEmpty(s.SuspectedHolder) ? "" : (" (保持元: " + s.SuspectedHolder + ")")),
                     EvidenceSummary = string.Format("スコア {0}/100 | 純増 {1} | 残存率 {2} | Retained {3}",
-                        s.LeakScore, report.HasComparableShallow ? string.Format("{0:+0.00;-0.00;0.00} MB", s.NetGrowthBytes / (1024.0 * 1024.0)) : "N/A",
+                        s.LeakScore, report.HasComparableShallow ? ReportText.FormatSize(s.NetGrowthBytes, true) : "N/A",
                         (report.HasDuringPhase && s.HasUnreclaimedRatio) ? string.Format("{0:0.0}%", s.UnreclaimedRatio * 100.0) : "N/A",
-                        s.HasLatestRetained ? string.Format("{0:0.00} MB", s.LatestRetainedBytes / (1024.0 * 1024.0)) : "N/A"),
-                    RootCausePath = string.IsNullOrEmpty(s.ShortestPathToGcRoot) ? "(GC Root 経路なし: 試験後の HPROF がないか、Streaming モードで解析しています)" : s.ShortestPathToGcRoot,
+                        s.HasLatestRetained ? ReportText.FormatSize(s.LatestRetainedBytes, false) : "N/A"),
+                    RootCausePath = string.IsNullOrEmpty(s.ShortestPathToGcRoot) ? ReportText.MissingRootPath(report) : s.ShortestPathToGcRoot,
                     // The diagnosis (ratio / growth) is evidence, not a remedy; it stays in the
                     // evidence column here and in the diagnosis column of sheet 02.
                     RecommendedAction = ReportText.SuspectActionUnidentified
@@ -1547,10 +1556,12 @@ namespace JavaHeapDumpTool
                 if (report.Findings[i].Severity == "HIGH") worst = "HIGH";
                 else if (report.Findings[i].Severity == "MEDIUM" && worst == "LOW") worst = "MEDIUM";
             }
-            if (worst == "LOW" && report.LeakSuspects.Count > 0)
+            if (report.LeakSuspects.Count > 0)
             {
                 string topRisk = report.LeakSuspects[0].RiskLevel;
-                if (topRisk == "CRITICAL" || topRisk == "HIGH" || topRisk == "MEDIUM") worst = topRisk;
+                // A deduplicated or truncated finding must not hide a higher class risk.
+                if (topRisk == "CRITICAL" || (topRisk == "HIGH" && worst != "CRITICAL") ||
+                    (topRisk == "MEDIUM" && worst == "LOW")) worst = topRisk;
             }
 
             if (report.ComparisonMode == "REFERENCE_ONLY" && worst == "LOW")
@@ -1560,10 +1571,10 @@ namespace JavaHeapDumpTool
                 return;
             }
             report.OverallVerdict = worst;
-            if (worst == "CRITICAL") report.OverallVerdictJa = "要対応 (CRITICAL: 明確なメモリリークの兆候を検出)";
-            else if (worst == "HIGH") report.OverallVerdictJa = "警告 (HIGH: リークの疑いが強いオブジェクトの増加・滞留を検出)";
-            else if (worst == "MEDIUM") report.OverallVerdictJa = "注意 (MEDIUM: 一部のクラスに残存傾向あり。継続監視を推奨)";
-            else report.OverallVerdictJa = "正常範囲 (LOW: 顕著なメモリリークの兆候は検出されませんでした)";
+            if (worst == "CRITICAL") report.OverallVerdictJa = "最優先で調査（CRITICAL）";
+            else if (worst == "HIGH") report.OverallVerdictJa = "優先して調査（HIGH）";
+            else if (worst == "MEDIUM") report.OverallVerdictJa = "継続監視を推奨（MEDIUM）";
+            else report.OverallVerdictJa = "目立った兆候なし（LOW）";
         }
     }
 }

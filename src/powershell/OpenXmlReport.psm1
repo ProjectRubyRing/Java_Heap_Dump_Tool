@@ -20,7 +20,7 @@ function Export-HeapAnalysisExcelOpenXml {
         [bool]$IncludeCharts = $true
     )
 
-    $fullOutPath = [System.IO.Path]::GetFullPath($OutputPath)
+    $fullOutPath = $ExecutionContext.SessionState.Path.GetUnresolvedProviderPathFromPSPath($OutputPath)
     [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($Report, $fullOutPath, $FontName, $IncludeCharts)
     return $fullOutPath
 }
