@@ -525,6 +525,20 @@ finally {
     $initPhaseForm.Dispose()
 }
 
+$t3a = Join-Path $tmpRoot 'heap_after_20261214_100000.txt'
+$t3b = Join-Path $tmpRoot 'heap_before_20261214_103000.txt'
+$t3c = Join-Path $tmpRoot 'heap_after_20261214_110000.txt'
+foreach ($tf in @($t3a, $t3b, $t3c)) { Copy-Item -LiteralPath $beforeHisto -Destination $tf -Force }
+$vDatedTriple = Test-LauncherParameters -Parameters ([PSCustomObject]@{
+    InputMode   = 'PhaseFiles'
+    BeforeFiles = @($t3b)
+    DuringFiles = @()
+    AfterFiles  = @($t3a, $t3c)
+})
+Test-Case 'Test-LauncherParameters: 日時付き before/after 同種3件は 3時点比較 (ファイル名の日時順) と表示する' {
+    $vDatedTriple.IsValid -and $vDatedTriple.InfoMessage -match '3時点比較 \(ファイル名の日時順\)'
+}
+
 Write-Section '=== 4. Analyze-HeapDumps.bat 経由 E2E 検証 (CLI パススルー・特殊パス・エラー伝播) ==='
 
 $batOutDir = Join-Path $tmpRoot 'bat_dir_report.xlsx'

@@ -4,6 +4,7 @@ using System.Diagnostics;
 using System.Globalization;
 using System.IO;
 using System.IO.Compression;
+using System.Runtime.CompilerServices;
 using System.Text;
 
 namespace JavaHeapDumpTool
@@ -228,23 +229,23 @@ namespace JavaHeapDumpTool
 
     internal sealed class PagedIntArray
     {
-        private const int Shift = 20; // 1,048,576 ints = 4 MB per chunk
-        private const int ChunkSize = 1 << Shift;
-        private const int Mask = ChunkSize - 1;
-        private int[][] _chunks;
-        private int _length;
+        internal const int Shift = 22; // 4,194,304 ints = 16 MB max per chunk (exact-sized when smaller)
+        internal const int ChunkSize = 1 << Shift;
+        internal const int Mask = ChunkSize - 1;
+        internal readonly int[][] Chunks;
+        private readonly int _length;
 
         public PagedIntArray(int length)
         {
             _length = length;
             int chunkCount = (int)(((long)length + ChunkSize - 1) >> Shift);
             if (chunkCount == 0) chunkCount = 1;
-            _chunks = new int[chunkCount][];
+            Chunks = new int[chunkCount][];
             for (int i = 0; i < chunkCount; i++)
             {
                 int sz = (i == chunkCount - 1) ? (length - (i << Shift)) : ChunkSize;
                 if (sz <= 0) sz = 1;
-                _chunks[i] = new int[sz];
+                Chunks[i] = new int[sz];
             }
         }
 
@@ -252,15 +253,17 @@ namespace JavaHeapDumpTool
 
         public int this[int index]
         {
-            get { return _chunks[index >> Shift][index & Mask]; }
-            set { _chunks[index >> Shift][index & Mask] = value; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get { return Chunks[index >> Shift][index & Mask]; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set { Chunks[index >> Shift][index & Mask] = value; }
         }
 
         public void Fill(int value)
         {
-            for (int c = 0; c < _chunks.Length; c++)
+            for (int c = 0; c < Chunks.Length; c++)
             {
-                int[] chunk = _chunks[c];
+                int[] chunk = Chunks[c];
                 for (int i = 0; i < chunk.Length; i++) chunk[i] = value;
             }
         }
@@ -268,50 +271,52 @@ namespace JavaHeapDumpTool
 
     internal sealed class PagedUShortArray
     {
-        private const int Shift = 21; // 2,097,152 ushorts = 4 MB per chunk
-        private const int ChunkSize = 1 << Shift;
-        private const int Mask = ChunkSize - 1;
-        private ushort[][] _chunks;
+        internal const int Shift = 23; // 8,388,608 ushorts = 16 MB max per chunk
+        internal const int ChunkSize = 1 << Shift;
+        internal const int Mask = ChunkSize - 1;
+        internal readonly ushort[][] Chunks;
 
         public PagedUShortArray(int length)
         {
             int chunkCount = (int)(((long)length + ChunkSize - 1) >> Shift);
             if (chunkCount == 0) chunkCount = 1;
-            _chunks = new ushort[chunkCount][];
+            Chunks = new ushort[chunkCount][];
             for (int i = 0; i < chunkCount; i++)
             {
                 int sz = (i == chunkCount - 1) ? (length - (i << Shift)) : ChunkSize;
                 if (sz <= 0) sz = 1;
-                _chunks[i] = new ushort[sz];
+                Chunks[i] = new ushort[sz];
             }
         }
 
         public ushort this[int index]
         {
-            get { return _chunks[index >> Shift][index & Mask]; }
-            set { _chunks[index >> Shift][index & Mask] = value; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get { return Chunks[index >> Shift][index & Mask]; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set { Chunks[index >> Shift][index & Mask] = value; }
         }
     }
 
     internal sealed class PagedLongArray
     {
-        private const int Shift = 19; // 524,288 longs = 4 MB per chunk
-        private const int ChunkSize = 1 << Shift;
-        private const int Mask = ChunkSize - 1;
-        private long[][] _chunks;
-        private int _length;
+        internal const int Shift = 21; // 2,097,152 longs = 16 MB max per chunk
+        internal const int ChunkSize = 1 << Shift;
+        internal const int Mask = ChunkSize - 1;
+        internal readonly long[][] Chunks;
+        private readonly int _length;
 
         public PagedLongArray(int length)
         {
             _length = length;
             int chunkCount = (int)(((long)length + ChunkSize - 1) >> Shift);
             if (chunkCount == 0) chunkCount = 1;
-            _chunks = new long[chunkCount][];
+            Chunks = new long[chunkCount][];
             for (int i = 0; i < chunkCount; i++)
             {
                 int sz = (i == chunkCount - 1) ? (length - (i << Shift)) : ChunkSize;
                 if (sz <= 0) sz = 1;
-                _chunks[i] = new long[sz];
+                Chunks[i] = new long[sz];
             }
         }
 
@@ -319,35 +324,39 @@ namespace JavaHeapDumpTool
 
         public long this[int index]
         {
-            get { return _chunks[index >> Shift][index & Mask]; }
-            set { _chunks[index >> Shift][index & Mask] = value; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get { return Chunks[index >> Shift][index & Mask]; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set { Chunks[index >> Shift][index & Mask] = value; }
         }
     }
 
     internal sealed class PagedByteArray
     {
-        private const int Shift = 22; // 4 MB per chunk
-        private const int ChunkSize = 1 << Shift;
-        private const int Mask = ChunkSize - 1;
-        private byte[][] _chunks;
+        internal const int Shift = 24; // 16 MB max per chunk
+        internal const int ChunkSize = 1 << Shift;
+        internal const int Mask = ChunkSize - 1;
+        internal readonly byte[][] Chunks;
 
         public PagedByteArray(int length)
         {
             int chunkCount = (int)(((long)length + ChunkSize - 1) >> Shift);
             if (chunkCount == 0) chunkCount = 1;
-            _chunks = new byte[chunkCount][];
+            Chunks = new byte[chunkCount][];
             for (int i = 0; i < chunkCount; i++)
             {
                 int sz = (i == chunkCount - 1) ? (length - (i << Shift)) : ChunkSize;
                 if (sz <= 0) sz = 1;
-                _chunks[i] = new byte[sz];
+                Chunks[i] = new byte[sz];
             }
         }
 
         public byte this[int index]
         {
-            get { return _chunks[index >> Shift][index & Mask]; }
-            set { _chunks[index >> Shift][index & Mask] = value; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get { return Chunks[index >> Shift][index & Mask]; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            set { Chunks[index >> Shift][index & Mask] = value; }
         }
     }
 
@@ -355,21 +364,23 @@ namespace JavaHeapDumpTool
     // Stores only 4 bytes per slot by referencing external PagedLongArray of keys.
     internal sealed class PagedObjectIdMap
     {
-        private readonly PagedLongArray _keys;
-        private readonly PagedIntArray _slots;
+        private readonly long[][] _keyChunks;
+        private readonly int[][] _slotChunks;
         private readonly int _mask;
 
         public PagedObjectIdMap(PagedLongArray keys, int expectedCount)
         {
-            _keys = keys;
+            _keyChunks = keys.Chunks;
             long cap = 16;
             long minCap = (long)expectedCount * 10L / 6L + 16L;
             while (cap < minCap && cap < (1L << 30)) cap <<= 1;
             if (cap > (1L << 30)) cap = (1L << 30);
-            _slots = new PagedIntArray((int)cap);
+            PagedIntArray slots = new PagedIntArray((int)cap);
+            _slotChunks = slots.Chunks;
             _mask = (int)(cap - 1);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private int Hash(long id)
         {
             ulong x = (ulong)id;
@@ -391,32 +402,41 @@ namespace JavaHeapDumpTool
         public bool TryAdd(long objectId, int nodeIdx)
         {
             int pos = Hash(objectId);
+            int[][] slotChunks = _slotChunks;
+            long[][] keyChunks = _keyChunks;
+            int mask = _mask;
             while (true)
             {
-                int existing = _slots[pos];
+                int[] sChunk = slotChunks[pos >> PagedIntArray.Shift];
+                int sOff = pos & PagedIntArray.Mask;
+                int existing = sChunk[sOff];
                 if (existing == 0)
                 {
-                    _slots[pos] = nodeIdx;
+                    sChunk[sOff] = nodeIdx;
                     return true;
                 }
-                if (_keys[existing] == objectId)
+                if (keyChunks[existing >> PagedLongArray.Shift][existing & PagedLongArray.Mask] == objectId)
                 {
                     return false; // Duplicate object ID guard
                 }
-                pos = (pos + 1) & _mask;
+                pos = (pos + 1) & mask;
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int Lookup(long objectId)
         {
             if (objectId == 0) return -1;
             int pos = Hash(objectId);
+            int[][] slotChunks = _slotChunks;
+            long[][] keyChunks = _keyChunks;
+            int mask = _mask;
             while (true)
             {
-                int existing = _slots[pos];
+                int existing = slotChunks[pos >> PagedIntArray.Shift][pos & PagedIntArray.Mask];
                 if (existing == 0) return -1;
-                if (_keys[existing] == objectId) return existing;
-                pos = (pos + 1) & _mask;
+                if (keyChunks[existing >> PagedLongArray.Shift][existing & PagedLongArray.Mask] == objectId) return existing;
+                pos = (pos + 1) & mask;
             }
         }
     }
@@ -424,49 +444,65 @@ namespace JavaHeapDumpTool
     // Dynamic paged int list for streaming edge collection without 2GB array limit
     internal sealed class PagedIntList
     {
-        private const int Shift = 20;
-        private const int ChunkSize = 1 << Shift;
-        private const int Mask = ChunkSize - 1;
-        private readonly List<int[]> _chunks = new List<int[]>();
+        internal const int Shift = 20;
+        internal const int ChunkSize = 1 << Shift;
+        internal const int Mask = ChunkSize - 1;
+        internal readonly List<int[]> Chunks = new List<int[]>();
+        private int[] _curChunk;
+        private int _curOff = ChunkSize;
         private int _count;
 
         public int Count { get { return _count; } }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Add(int value)
         {
-            int ci = _count >> Shift;
-            if (ci >= _chunks.Count) _chunks.Add(new int[ChunkSize]);
-            _chunks[ci][_count & Mask] = value;
+            if (_curOff == ChunkSize)
+            {
+                _curChunk = new int[ChunkSize];
+                Chunks.Add(_curChunk);
+                _curOff = 0;
+            }
+            _curChunk[_curOff++] = value;
             _count++;
         }
 
         public int this[int index]
         {
-            get { return _chunks[index >> Shift][index & Mask]; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get { return Chunks[index >> Shift][index & Mask]; }
         }
     }
 
     internal sealed class PagedUShortList
     {
-        private const int Shift = 21;
-        private const int ChunkSize = 1 << Shift;
-        private const int Mask = ChunkSize - 1;
-        private readonly List<ushort[]> _chunks = new List<ushort[]>();
+        internal const int Shift = 20; // Matches PagedIntList.Shift so edge chunks align 1:1 in CSR packing
+        internal const int ChunkSize = 1 << Shift;
+        internal const int Mask = ChunkSize - 1;
+        internal readonly List<ushort[]> Chunks = new List<ushort[]>();
+        private ushort[] _curChunk;
+        private int _curOff = ChunkSize;
         private int _count;
 
         public int Count { get { return _count; } }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public void Add(ushort value)
         {
-            int ci = _count >> Shift;
-            if (ci >= _chunks.Count) _chunks.Add(new ushort[ChunkSize]);
-            _chunks[ci][_count & Mask] = value;
+            if (_curOff == ChunkSize)
+            {
+                _curChunk = new ushort[ChunkSize];
+                Chunks.Add(_curChunk);
+                _curOff = 0;
+            }
+            _curChunk[_curOff++] = value;
             _count++;
         }
 
         public ushort this[int index]
         {
-            get { return _chunks[index >> Shift][index & Mask]; }
+            [MethodImpl(MethodImplOptions.AggressiveInlining)]
+            get { return Chunks[index >> Shift][index & Mask]; }
         }
     }
 
@@ -477,9 +513,13 @@ namespace JavaHeapDumpTool
 
     // Validate the final trailer independently: some GZipStream runtimes
     // return EOF when the decompressed payload is complete but the trailer is missing.
+    // Uses Slicing-by-4 IEEE 802.3 CRC32 for ~3-4x higher throughput on multi-GB .hprof.gz.
     internal sealed class HprofGzipVerifier
     {
-        private static readonly uint[] CrcTable = MakeCrcTable();
+        private static readonly uint[] CrcTable0;
+        private static readonly uint[] CrcTable1;
+        private static readonly uint[] CrcTable2;
+        private static readonly uint[] CrcTable3;
         private readonly uint _size;
         private readonly uint _expectedCrc;
         private readonly byte[] _tail;
@@ -487,17 +527,29 @@ namespace JavaHeapDumpTool
         private long _bytes;
         private uint _crc = 0xffffffffU;
 
-        private static uint[] MakeCrcTable()
+        static HprofGzipVerifier()
         {
-            uint[] table = new uint[256];
-            for (int i = 0; i < table.Length; i++)
+            CrcTable0 = new uint[256];
+            CrcTable1 = new uint[256];
+            CrcTable2 = new uint[256];
+            CrcTable3 = new uint[256];
+            for (int i = 0; i < 256; i++)
             {
                 uint c = (uint)i;
                 for (int bit = 0; bit < 8; bit++)
                     c = (c >> 1) ^ ((c & 1) != 0 ? 0xedb88320U : 0);
-                table[i] = c;
+                CrcTable0[i] = c;
             }
-            return table;
+            for (int i = 0; i < 256; i++)
+            {
+                uint c = CrcTable0[i];
+                c = (c >> 8) ^ CrcTable0[c & 255];
+                CrcTable1[i] = c;
+                c = (c >> 8) ^ CrcTable0[c & 255];
+                CrcTable2[i] = c;
+                c = (c >> 8) ^ CrcTable0[c & 255];
+                CrcTable3[i] = c;
+            }
         }
 
         internal HprofGzipVerifier(FileStream stream)
@@ -547,14 +599,35 @@ namespace JavaHeapDumpTool
             return text.ToString();
         }
 
+        private static uint ComputeCrcSlice4(uint crc, byte[] buffer, int offset, int end)
+        {
+            uint[] t0 = CrcTable0;
+            uint[] t1 = CrcTable1;
+            uint[] t2 = CrcTable2;
+            uint[] t3 = CrcTable3;
+            int i = offset;
+            int limit4 = end - 3;
+            while (i < limit4)
+            {
+                crc ^= (uint)buffer[i] | ((uint)buffer[i + 1] << 8) | ((uint)buffer[i + 2] << 16) | ((uint)buffer[i + 3] << 24);
+                crc = t3[crc & 255] ^ t2[(crc >> 8) & 255] ^ t1[(crc >> 16) & 255] ^ t0[crc >> 24];
+                i += 4;
+            }
+            while (i < end)
+            {
+                crc = (crc >> 8) ^ t0[(crc ^ buffer[i]) & 255];
+                i++;
+            }
+            return crc;
+        }
+
         internal void Update(byte[] buffer, int offset, int count)
         {
             _bytes += count;
             int end = offset + count;
             if (_tail == null)
             {
-                for (int i = offset; i < end; i++)
-                    _crc = (_crc >> 8) ^ CrcTable[(_crc ^ buffer[i]) & 255];
+                _crc = ComputeCrcSlice4(_crc, buffer, offset, end);
                 return;
             }
             // Keep only the last member's expanded data, even with multi-GB dumps.
@@ -579,12 +652,8 @@ namespace JavaHeapDumpTool
             else
             {
                 if (_bytes < _tail.Length) throw new InvalidDataException("Incomplete final HPROF gzip block.");
-                int at = _tailPosition;
-                for (int i = 0; i < _tail.Length; i++)
-                {
-                    crc = (crc >> 8) ^ CrcTable[(crc ^ _tail[at]) & 255];
-                    if (++at == _tail.Length) at = 0;
-                }
+                crc = ComputeCrcSlice4(crc, _tail, _tailPosition, _tail.Length);
+                crc = ComputeCrcSlice4(crc, _tail, 0, _tailPosition);
             }
             if ((crc ^ 0xffffffffU) != _expectedCrc)
                 throw new InvalidDataException("HPROF gzip trailer CRC mismatch.");
@@ -601,6 +670,7 @@ namespace JavaHeapDumpTool
         private bool _eof;
         private readonly HprofGzipVerifier _gzip;
         private long _recordEnd = long.MaxValue;
+        private byte[] _utf8Scratch;
 
         internal void BeginRecord(long length)
         {
@@ -616,9 +686,10 @@ namespace JavaHeapDumpTool
             _recordEnd = long.MaxValue;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private void Require(long count)
         {
-            if (count < 0 || count > _recordEnd - Position)
+            if (_recordEnd != long.MaxValue && (count < 0 || count > _recordEnd - (_totalBytesRead + _pos)))
                 throw new InvalidDataException("Invalid HPROF record field length.");
         }
 
@@ -668,6 +739,7 @@ namespace JavaHeapDumpTool
             return true;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool TryReadByte(out byte value)
         {
             if (_pos < _len)
@@ -684,6 +756,7 @@ namespace JavaHeapDumpTool
             return true;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public byte ReadByte()
         {
             Require(1);
@@ -692,6 +765,7 @@ namespace JavaHeapDumpTool
             return _buf[_pos++];
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public ushort ReadUInt16()
         {
             Require(2);
@@ -701,6 +775,7 @@ namespace JavaHeapDumpTool
             return (ushort)v;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public int ReadInt32()
         {
             Require(4);
@@ -710,11 +785,13 @@ namespace JavaHeapDumpTool
             return v;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public uint ReadUInt32()
         {
             return (uint)ReadInt32();
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public long ReadInt64()
         {
             Require(8);
@@ -725,10 +802,105 @@ namespace JavaHeapDumpTool
             return ((long)hi << 32) | (long)lo;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public long ReadId()
         {
             if (IdSize == 8) return ReadInt64();
             return (long)ReadUInt32();
+        }
+
+        // Fast batched headers for hot Pass 1 / Pass 2 loops (single buffer + bounds check per object)
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ReadInstanceHeader(out long objId, out long clsId, out int numBytes)
+        {
+            int hdr = IdSize == 8 ? 24 : 16;
+            Require(hdr);
+            if (_len - _pos < hdr && !FillBuffer(hdr)) throw new EndOfStreamException("Unexpected EOF in HPROF instance.");
+            byte[] b = _buf;
+            int p = _pos;
+            if (IdSize == 8)
+            {
+                objId = ((long)(uint)((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]) << 32) |
+                        (uint)((b[p + 4] << 24) | (b[p + 5] << 16) | (b[p + 6] << 8) | b[p + 7]);
+                clsId = ((long)(uint)((b[p + 12] << 24) | (b[p + 13] << 16) | (b[p + 14] << 8) | b[p + 15]) << 32) |
+                        (uint)((b[p + 16] << 24) | (b[p + 17] << 16) | (b[p + 18] << 8) | b[p + 19]);
+                numBytes = (b[p + 20] << 24) | (b[p + 21] << 16) | (b[p + 22] << 8) | b[p + 23];
+                _pos = p + 24;
+            }
+            else
+            {
+                objId = (long)(uint)((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]);
+                clsId = (long)(uint)((b[p + 8] << 24) | (b[p + 9] << 16) | (b[p + 10] << 8) | b[p + 11]);
+                numBytes = (b[p + 12] << 24) | (b[p + 13] << 16) | (b[p + 14] << 8) | b[p + 15];
+                _pos = p + 16;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ReadObjArrayHeader(out long arrId, out int numElems, out long arrClsId)
+        {
+            int hdr = IdSize == 8 ? 24 : 16;
+            Require(hdr);
+            if (_len - _pos < hdr && !FillBuffer(hdr)) throw new EndOfStreamException("Unexpected EOF in HPROF object array.");
+            byte[] b = _buf;
+            int p = _pos;
+            if (IdSize == 8)
+            {
+                arrId = ((long)(uint)((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]) << 32) |
+                        (uint)((b[p + 4] << 24) | (b[p + 5] << 16) | (b[p + 6] << 8) | b[p + 7]);
+                numElems = (b[p + 12] << 24) | (b[p + 13] << 16) | (b[p + 14] << 8) | b[p + 15];
+                arrClsId = ((long)(uint)((b[p + 16] << 24) | (b[p + 17] << 16) | (b[p + 18] << 8) | b[p + 19]) << 32) |
+                           (uint)((b[p + 20] << 24) | (b[p + 21] << 16) | (b[p + 22] << 8) | b[p + 23]);
+                _pos = p + 24;
+            }
+            else
+            {
+                arrId = (long)(uint)((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]);
+                numElems = (b[p + 8] << 24) | (b[p + 9] << 16) | (b[p + 10] << 8) | b[p + 11];
+                arrClsId = (long)(uint)((b[p + 12] << 24) | (b[p + 13] << 16) | (b[p + 14] << 8) | b[p + 15]);
+                _pos = p + 16;
+            }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public void ReadPrimArrayHeader(out long arrId, out int numElems, out byte elemType)
+        {
+            int hdr = IdSize == 8 ? 17 : 13;
+            Require(hdr);
+            if (_len - _pos < hdr && !FillBuffer(hdr)) throw new EndOfStreamException("Unexpected EOF in HPROF primitive array.");
+            byte[] b = _buf;
+            int p = _pos;
+            if (IdSize == 8)
+            {
+                arrId = ((long)(uint)((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]) << 32) |
+                        (uint)((b[p + 4] << 24) | (b[p + 5] << 16) | (b[p + 6] << 8) | b[p + 7]);
+                numElems = (b[p + 12] << 24) | (b[p + 13] << 16) | (b[p + 14] << 8) | b[p + 15];
+                elemType = b[p + 16];
+                _pos = p + 17;
+            }
+            else
+            {
+                arrId = (long)(uint)((b[p] << 24) | (b[p + 1] << 16) | (b[p + 2] << 8) | b[p + 3]);
+                numElems = (b[p + 8] << 24) | (b[p + 9] << 16) | (b[p + 10] << 8) | b[p + 11];
+                elemType = b[p + 12];
+                _pos = p + 13;
+            }
+        }
+
+        public string ReadUtf8String(int count)
+        {
+            Require(count);
+            if (count == 0) return "";
+            if (_len - _pos >= count)
+            {
+                string s = Encoding.UTF8.GetString(_buf, _pos, count);
+                _pos += count;
+                return s;
+            }
+            if (_utf8Scratch == null || _utf8Scratch.Length < count)
+                _utf8Scratch = new byte[Math.Max(count, 4096)];
+            ReadBytesInto(_utf8Scratch, count);
+            return Encoding.UTF8.GetString(_utf8Scratch, 0, count);
         }
 
         public string ReadNullTerminatedAscii()
@@ -923,6 +1095,7 @@ namespace JavaHeapDumpTool
         public double RetainedPercent { get; set; }
         public bool HasRetainedBytes { get; set; }
         public string OwnerClassName { get; set; }
+        public string OwnerHolderClassName { get; set; }
         public string OwnerLayer { get; set; }
         public string OwnerGcRootPath { get; set; }
         public string SampleContentTypes { get; set; }
@@ -1490,6 +1663,8 @@ namespace JavaHeapDumpTool
         private const int MaxCharArrays = 16384;
         private const int MaxGeneralLength = 256;
         private const int MaxWantedLength = 4096;
+        private static readonly byte[] EmptyBytes = new byte[0];
+        private static readonly char[] EmptyChars = new char[0];
 
         private readonly Dictionary<long, StringRefInfo> _strings = new Dictionary<long, StringRefInfo>(65536);
         private readonly Dictionary<long, byte[]> _bytes = new Dictionary<long, byte[]>(65536);
@@ -1507,10 +1682,19 @@ namespace JavaHeapDumpTool
             if (_strings.TryGetValue(strObjId, out sri)) _wantedArrays.Add(sri.ArrayId);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        public bool ShouldInspectString(long strObjId)
+        {
+            if (_strings.Count < MaxStrings) return true;
+            if (_wantedStrings.Count > 0 && _wantedStrings.Contains(strObjId)) return true;
+            Capped = true;
+            return false;
+        }
+
         public void AddString(long strObjId, long arrayId, byte coder)
         {
             if (arrayId == 0) return;
-            bool wanted = _wantedStrings.Contains(strObjId);
+            bool wanted = _wantedStrings.Count > 0 && _wantedStrings.Contains(strObjId);
             if (!wanted && _strings.Count >= MaxStrings)
             {
                 Capped = true;
@@ -1527,7 +1711,7 @@ namespace JavaHeapDumpTool
 
         public bool IsWantedArray(long arrayId, int length)
         {
-            return length > 0 && length <= MaxWantedLength && _wantedArrays.Contains(arrayId);
+            return length >= 0 && length <= MaxWantedLength && _wantedArrays.Contains(arrayId);
         }
 
         public bool HasString(long strObjId)
@@ -1535,11 +1719,12 @@ namespace JavaHeapDumpTool
             return _strings.ContainsKey(strObjId);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         public bool ShouldCacheArray(long arrayId, int length, bool isChar)
         {
-            if (length <= 0 || length > MaxWantedLength) return false;
+            if (length < 0 || length > MaxWantedLength) return false;
             if (_wantedArrays.Count > 0 && _wantedArrays.Contains(arrayId)) return true;
-            if (length > MaxGeneralLength) return false;
+            if (length == 0 || length > MaxGeneralLength) return false;
             if ((isChar ? _chars.Count >= MaxCharArrays : _bytes.Count >= MaxByteArrays))
             {
                 Capped = true;
@@ -1548,8 +1733,10 @@ namespace JavaHeapDumpTool
             return true;
         }
 
-        public void AddBytes(long arrayId, byte[] bytes) { _bytes[arrayId] = bytes; }
-        public void AddChars(long arrayId, char[] chars) { _chars[arrayId] = chars; }
+        public void AddBytes(long arrayId, byte[] bytes) { _bytes[arrayId] = bytes ?? EmptyBytes; }
+        public void AddChars(long arrayId, char[] chars) { _chars[arrayId] = chars ?? EmptyChars; }
+        public void AddEmptyBytes(long arrayId) { _bytes[arrayId] = EmptyBytes; }
+        public void AddEmptyChars(long arrayId) { _chars[arrayId] = EmptyChars; }
 
         public string Decode(long strObjId)
         {
@@ -1740,39 +1927,45 @@ namespace JavaHeapDumpTool
             }
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static long Align8(long size)
         {
             if (size <= 16) return 16L;
             return (size + 7L) & ~7L;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int Align8Int(long size)
         {
             long aligned = Align8(size);
             return aligned > int.MaxValue ? int.MaxValue : (int)aligned;
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static long ReadId64FromBuffer(byte[] buf, int offset)
+        {
+            uint hi = (uint)((buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3]);
+            uint lo = (uint)((buf[offset + 4] << 24) | (buf[offset + 5] << 16) | (buf[offset + 6] << 8) | buf[offset + 7]);
+            return ((long)hi << 32) | (long)lo;
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static long ReadIdFromBuffer(byte[] buf, int offset, int idSize)
         {
-            if (idSize == 8)
-            {
-                uint hi = (uint)((buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3]);
-                uint lo = (uint)((buf[offset + 4] << 24) | (buf[offset + 5] << 16) | (buf[offset + 6] << 8) | buf[offset + 7]);
-                return ((long)hi << 32) | (long)lo;
-            }
+            if (idSize == 8) return ReadId64FromBuffer(buf, offset);
             return (long)(uint)((buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3]);
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static int ReadInt32FromBuffer(byte[] buf, int offset)
         {
             return (buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3];
         }
 
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
         private static long ReadInt64FromBuffer(byte[] buf, int offset)
         {
-            uint hi = (uint)((buf[offset] << 24) | (buf[offset + 1] << 16) | (buf[offset + 2] << 8) | buf[offset + 3]);
-            uint lo = (uint)((buf[offset + 4] << 24) | (buf[offset + 5] << 16) | (buf[offset + 6] << 8) | buf[offset + 7]);
-            return ((long)hi << 32) | (long)lo;
+            return ReadId64FromBuffer(buf, offset);
         }
 
         private static string GetRootTypeName(byte rootType)
@@ -1878,15 +2071,7 @@ namespace JavaHeapDumpTool
                         if (recLen - idSize > 16L * 1024 * 1024)
                             throw new InvalidDataException("HPROF UTF-8 record is too long.");
                         int byteLen = (int)(recLen - idSize);
-                        if (byteLen > 0)
-                        {
-                            byte[] bytes = reader.ReadBytes(byteLen);
-                            utf8Strings[strId] = Encoding.UTF8.GetString(bytes);
-                        }
-                        else
-                        {
-                            utf8Strings[strId] = "";
-                        }
+                        utf8Strings[strId] = byteLen > 0 ? reader.ReadUtf8String(byteLen) : "";
                     }
                     else if (tag == TAG_LOAD_CLASS)
                     {
@@ -2028,10 +2213,9 @@ namespace JavaHeapDumpTool
                                 case SUB_INSTANCE_DUMP:
                                     {
                                         instanceDumpCount++;
-                                        reader.ReadId(); // objId
-                                        reader.ReadUInt32(); // stackTraceSerial
-                                        long clsId = reader.ReadId();
-                                        int numBytes = reader.ReadInt32();
+                                        long ignoredObjId, clsId;
+                                        int numBytes;
+                                        reader.ReadInstanceHeader(out ignoredObjId, out clsId, out numBytes);
                                         reader.Skip(numBytes);
 
                                         ClassMeta cm = (lastInstCm != null && clsId == lastInstClsId) ? lastInstCm
@@ -2045,11 +2229,10 @@ namespace JavaHeapDumpTool
                                 case SUB_OBJ_ARRAY_DUMP:
                                     {
                                         objArrayDumpCount++;
-                                        reader.ReadId(); // arrayObjId
-                                        reader.ReadUInt32(); // stackTraceSerial
-                                        int numElems = reader.ReadInt32();
+                                        long ignoredArrId, arrClsId;
+                                        int numElems;
+                                        reader.ReadObjArrayHeader(out ignoredArrId, out numElems, out arrClsId);
                                         if (numElems < 0) throw new InvalidDataException("Invalid HPROF array length.");
-                                        long arrClsId = reader.ReadId();
                                         reader.Skip((long)numElems * idSize);
 
                                         ClassMeta cm = (lastArrCm != null && arrClsId == lastArrClsId) ? lastArrCm
@@ -2064,11 +2247,11 @@ namespace JavaHeapDumpTool
                                 case SUB_PRIM_ARRAY_DUMP:
                                     {
                                         primArrayDumpCount++;
-                                        reader.ReadId(); // arrayObjId
-                                        reader.ReadUInt32(); // stackTraceSerial
-                                        int numElems = reader.ReadInt32();
+                                        long ignoredArrId;
+                                        int numElems;
+                                        byte elemType;
+                                        reader.ReadPrimArrayHeader(out ignoredArrId, out numElems, out elemType);
                                         if (numElems < 0) throw new InvalidDataException("Invalid HPROF array length.");
-                                        byte elemType = reader.ReadByte();
                                         int elemSz = GetTypeSize(elemType, idSize);
                                         if (elemSz <= 0 || elemType == TYPE_OBJECT)
                                             throw new InvalidDataException("Invalid HPROF primitive array type.");
@@ -2403,6 +2586,17 @@ namespace JavaHeapDumpTool
             // Pass 2A: assign graph node indices to every object (so Pass 2B can resolve all edges)
             // and extract the special metadata (module / thread names, collections, ThreadLocals).
             byte[] scratchBuf = new byte[65536];
+            HashSet<long> unseenPass1Threads = threadsByObjId.Count > 0 ? new HashSet<long>(threadsByObjId.Keys) : null;
+            long minThreadObjId = long.MaxValue;
+            long maxThreadObjId = long.MinValue;
+            if (unseenPass1Threads != null)
+            {
+                foreach (long tid in unseenPass1Threads)
+                {
+                    if (tid < minThreadObjId) minThreadObjId = tid;
+                    if (tid > maxThreadObjId) maxThreadObjId = tid;
+                }
+            }
 
             using (Stream rawStream = OpenInputStream(filePath))
             using (HprofBinaryReader reader = new HprofBinaryReader(rawStream, 1 << 20))
@@ -2470,10 +2664,10 @@ namespace JavaHeapDumpTool
                                 break;
                             case SUB_INSTANCE_DUMP:
                                 {
-                                    long objId = reader.ReadId();
-                                    reader.ReadUInt32();
-                                    long clsId = reader.ReadId();
-                                    int numBytes = reader.ReadInt32();
+                                    long objId;
+                                    long clsId;
+                                    int numBytes;
+                                    reader.ReadInstanceHeader(out objId, out clsId, out numBytes);
 
                                     ClassMeta cm;
                                     if (lastInstCm != null && clsId == lastInstClsId) cm = lastInstCm;
@@ -2505,12 +2699,20 @@ namespace JavaHeapDumpTool
                                         bool needPayload = false;
                                         if (spKind != SPECIAL_NONE)
                                         {
-                                            if (spKind == SPECIAL_HASH_MAP_NODE || spKind == SPECIAL_CHM_NODE)
+                                            if (spKind == SPECIAL_STRING)
+                                                needPayload = names.ShouldInspectString(objId);
+                                            else if (spKind == SPECIAL_HASH_MAP_NODE || spKind == SPECIAL_CHM_NODE)
                                                 needPayload = (sampledMapNodes.Count < 60000);
                                             else
+                                            {
                                                 needPayload = true;
+                                                if (spKind == SPECIAL_THREAD && unseenPass1Threads != null && unseenPass1Threads.Count > 0)
+                                                    unseenPass1Threads.Remove(objId);
+                                            }
                                         }
-                                        else if (cm != null && threadsByObjId.Count > 0 && threadsByObjId.ContainsKey(objId))
+                                        else if (cm != null && unseenPass1Threads != null && unseenPass1Threads.Count > 0 &&
+                                                 objId >= minThreadObjId && objId <= maxThreadObjId &&
+                                                 unseenPass1Threads.Remove(objId))
                                         {
                                             needPayload = true;
                                         }
@@ -2536,10 +2738,10 @@ namespace JavaHeapDumpTool
                                 break;
                             case SUB_OBJ_ARRAY_DUMP:
                                 {
-                                    long arrId = reader.ReadId();
-                                    reader.ReadUInt32();
-                                    int numElems = reader.ReadInt32();
-                                    long arrClsId = reader.ReadId();
+                                    long arrId;
+                                    int numElems;
+                                    long arrClsId;
+                                    reader.ReadObjArrayHeader(out arrId, out numElems, out arrClsId);
 
                                     ClassMeta cm;
                                     if (lastArrCm != null && arrClsId == lastArrClsId) cm = lastArrCm;
@@ -2585,7 +2787,16 @@ namespace JavaHeapDumpTool
                                             for (int i = 0; i < numElems; i++)
                                             {
                                                 long eid = reader.ReadId();
-                                                if (eid != 0 && sample.Count < 24) sample.Add(eid);
+                                                if (eid != 0)
+                                                {
+                                                    sample.Add(eid);
+                                                    if (sample.Count == 24)
+                                                    {
+                                                        int rem = numElems - i - 1;
+                                                        if (rem > 0) reader.Skip((long)rem * idSize);
+                                                        break;
+                                                    }
+                                                }
                                             }
                                             sampledArrayElems[arrId] = sample.ToArray();
                                         }
@@ -2603,10 +2814,10 @@ namespace JavaHeapDumpTool
                                 break;
                             case SUB_PRIM_ARRAY_DUMP:
                                 {
-                                    long arrId = reader.ReadId();
-                                    reader.ReadUInt32();
-                                    int numElems = reader.ReadInt32();
-                                    byte elemType = reader.ReadByte();
+                                    long arrId;
+                                    int numElems;
+                                    byte elemType;
+                                    reader.ReadPrimArrayHeader(out arrId, out numElems, out elemType);
                                     int elemSz = GetTypeSize(elemType, idSize);
                                     long dataBytes = (long)numElems * elemSz;
                                     int shallow = Align8Int(16L + dataBytes);
@@ -2635,15 +2846,23 @@ namespace JavaHeapDumpTool
                                     // Cache byte[] / char[] contents needed to decode module and thread names
                                     if (elemType == TYPE_BYTE && names.ShouldCacheArray(arrId, numElems, false))
                                     {
-                                        names.AddBytes(arrId, reader.ReadBytes(numElems));
+                                        if (numElems == 0) names.AddEmptyBytes(arrId);
+                                        else names.AddBytes(arrId, reader.ReadBytes(numElems));
                                     }
                                     else if (elemType == TYPE_CHAR && names.ShouldCacheArray(arrId, numElems, true))
                                     {
-                                        byte[] raw = reader.ReadBytes(numElems * 2);
-                                        char[] ch = new char[numElems];
-                                        for (int i = 0; i < numElems; i++)
-                                            ch[i] = (char)((raw[i * 2] << 8) | raw[i * 2 + 1]);
-                                        names.AddChars(arrId, ch);
+                                        if (numElems == 0)
+                                        {
+                                            names.AddEmptyChars(arrId);
+                                        }
+                                        else
+                                        {
+                                            byte[] raw = reader.ReadBytes(numElems * 2);
+                                            char[] ch = new char[numElems];
+                                            for (int i = 0; i < numElems; i++)
+                                                ch[i] = (char)((raw[i * 2] << 8) | raw[i * 2 + 1]);
+                                            names.AddChars(arrId, ch);
+                                        }
                                     }
                                     else
                                     {
@@ -2907,8 +3126,9 @@ namespace JavaHeapDumpTool
                     // is normally node seqNode. The stored object ID confirms it; anything else
                     // (duplicate IDs, objects without a node) falls back to the hash lookup.
                     int seqNode = 1;
-                    long lastInstClsId = 0;
-                    ClassMeta lastInstCm = null;
+                    long lastInstClsId = 0, lastArrClsId = 0;
+                    ClassMeta lastInstCm = null, lastArrCm = null;
+                    bool isId64 = (idSize == 8);
                     byte tag;
                     while (reader.TryReadByte(out tag))
                     {
@@ -2952,10 +3172,10 @@ namespace JavaHeapDumpTool
                                     break;
                                 case SUB_INSTANCE_DUMP:
                                     {
-                                        long objId = reader.ReadId();
-                                        reader.ReadUInt32();
-                                        long clsId = reader.ReadId();
-                                        int numBytes = reader.ReadInt32();
+                                        long objId;
+                                        long clsId;
+                                        int numBytes;
+                                        reader.ReadInstanceHeader(out objId, out clsId, out numBytes);
 
                                         ClassMeta cm;
                                         if (lastInstCm != null && clsId == lastInstClsId) cm = lastInstCm;
@@ -2982,27 +3202,57 @@ namespace JavaHeapDumpTool
                                                 reader.ReadBytesInto(scratchBuf, numBytes);
 
                                                 int[] offsets = cm.RefFieldOffsets;
-                                                for (int f = 0; f < offsets.Length; f++)
+                                                int nonStrongIdx = cm.NonStrongReferentFieldIndex;
+                                                int addedEdges = 0;
+                                                if (isId64)
                                                 {
-                                                    if (f == cm.NonStrongReferentFieldIndex) continue;
-                                                    int off = offsets[f];
-                                                    if (off + idSize > numBytes) continue;
-                                                    long refId = ReadIdFromBuffer(scratchBuf, off, idSize);
-                                                    if (refId == 0) continue;
+                                                    for (int f = 0; f < offsets.Length; f++)
+                                                    {
+                                                        if (f == nonStrongIdx) continue;
+                                                        int off = offsets[f];
+                                                        if (off + 8 > numBytes) continue;
+                                                        long refId = ReadId64FromBuffer(scratchBuf, off);
+                                                        if (refId == 0) continue;
 
-                                                    int dstNode = idMap.Lookup(refId);
-                                                    if (dstNode > 0 && dstNode != srcNode)
-                                                    {
-                                                        edgeSrc.Add(srcNode);
-                                                        edgeDst.Add(dstNode);
-                                                        edgeFld.Add((ushort)(f < 65000 ? f : FIELD_IDX_UNKNOWN));
-                                                        outDeg[srcNode]++;
-                                                    }
-                                                    else if (dstNode < 0)
-                                                    {
-                                                        NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
+                                                        int dstNode = idMap.Lookup(refId);
+                                                        if (dstNode > 0 && dstNode != srcNode)
+                                                        {
+                                                            edgeSrc.Add(srcNode);
+                                                            edgeDst.Add(dstNode);
+                                                            edgeFld.Add((ushort)(f < 65000 ? f : FIELD_IDX_UNKNOWN));
+                                                            addedEdges++;
+                                                        }
+                                                        else if (dstNode < 0)
+                                                        {
+                                                            NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
+                                                        }
                                                     }
                                                 }
+                                                else
+                                                {
+                                                    for (int f = 0; f < offsets.Length; f++)
+                                                    {
+                                                        if (f == nonStrongIdx) continue;
+                                                        int off = offsets[f];
+                                                        if (off + idSize > numBytes) continue;
+                                                        long refId = ReadIdFromBuffer(scratchBuf, off, idSize);
+                                                        if (refId == 0) continue;
+
+                                                        int dstNode = idMap.Lookup(refId);
+                                                        if (dstNode > 0 && dstNode != srcNode)
+                                                        {
+                                                            edgeSrc.Add(srcNode);
+                                                            edgeDst.Add(dstNode);
+                                                            edgeFld.Add((ushort)(f < 65000 ? f : FIELD_IDX_UNKNOWN));
+                                                            addedEdges++;
+                                                        }
+                                                        else if (dstNode < 0)
+                                                        {
+                                                            NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
+                                                        }
+                                                    }
+                                                }
+                                                if (addedEdges > 0) outDeg[srcNode] += addedEdges;
                                             }
                                             else
                                             {
@@ -3017,16 +3267,18 @@ namespace JavaHeapDumpTool
                                     break;
                                 case SUB_OBJ_ARRAY_DUMP:
                                     {
-                                        long arrId = reader.ReadId();
-                                        reader.ReadUInt32();
-                                        int numElems = reader.ReadInt32();
-                                        long arrClsId = reader.ReadId();
+                                        long arrId;
+                                        int numElems;
+                                        long arrClsId;
+                                        reader.ReadObjArrayHeader(out arrId, out numElems, out arrClsId);
 
                                         int srcNode;
                                         if (seqNode < nextNodeIdx && nodeObjIds[seqNode] == arrId) srcNode = seqNode++;
                                         else srcNode = idMap.Lookup(arrId);
                                         ClassMeta arrCm;
-                                        if (srcNode > 0 && classById.TryGetValue(arrClsId, out arrCm) && arrCm.ClassLoaderId != 0)
+                                        if (lastArrCm != null && arrClsId == lastArrClsId) arrCm = lastArrCm;
+                                        else if (classById.TryGetValue(arrClsId, out arrCm)) { lastArrClsId = arrClsId; lastArrCm = arrCm; }
+                                        if (srcNode > 0 && arrCm != null && arrCm.ClassLoaderId != 0)
                                         {
                                             int arrClsNode = arrCm.ClassNodeIdx;
                                             if (arrClsNode > 0 && arrClsNode != srcNode)
@@ -3041,30 +3293,55 @@ namespace JavaHeapDumpTool
                                         {
                                             int chunkMaxElems = scratchBuf.Length / idSize;
                                             int elemIdx = 0;
+                                            int addedEdges = 0;
                                             while (elemIdx < numElems)
                                             {
                                                 int batch = numElems - elemIdx;
                                                 if (batch > chunkMaxElems) batch = chunkMaxElems;
                                                 int byteLen = batch * idSize;
                                                 reader.ReadBytesInto(scratchBuf, byteLen);
-                                                for (int b = 0, off = 0; b < batch; b++, off += idSize, elemIdx++)
+                                                if (isId64)
                                                 {
-                                                    long refId = ReadIdFromBuffer(scratchBuf, off, idSize);
-                                                    if (refId == 0) continue;
-                                                    int dstNode = idMap.Lookup(refId);
-                                                    if (dstNode > 0 && dstNode != srcNode)
+                                                    for (int b = 0, off = 0; b < batch; b++, off += 8, elemIdx++)
                                                     {
-                                                        edgeSrc.Add(srcNode);
-                                                        edgeDst.Add(dstNode);
-                                                        edgeFld.Add((ushort)(elemIdx < 65000 ? elemIdx : FIELD_IDX_ARRAY_ELEMENT_OVERFLOW));
-                                                        outDeg[srcNode]++;
+                                                        long refId = ReadId64FromBuffer(scratchBuf, off);
+                                                        if (refId == 0) continue;
+                                                        int dstNode = idMap.Lookup(refId);
+                                                        if (dstNode > 0 && dstNode != srcNode)
+                                                        {
+                                                            edgeSrc.Add(srcNode);
+                                                            edgeDst.Add(dstNode);
+                                                            edgeFld.Add((ushort)(elemIdx < 65000 ? elemIdx : FIELD_IDX_ARRAY_ELEMENT_OVERFLOW));
+                                                            addedEdges++;
+                                                        }
+                                                        else if (dstNode < 0)
+                                                        {
+                                                            NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
+                                                        }
                                                     }
-                                                    else if (dstNode < 0)
+                                                }
+                                                else
+                                                {
+                                                    for (int b = 0, off = 0; b < batch; b++, off += idSize, elemIdx++)
                                                     {
-                                                        NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
+                                                        long refId = ReadIdFromBuffer(scratchBuf, off, idSize);
+                                                        if (refId == 0) continue;
+                                                        int dstNode = idMap.Lookup(refId);
+                                                        if (dstNode > 0 && dstNode != srcNode)
+                                                        {
+                                                            edgeSrc.Add(srcNode);
+                                                            edgeDst.Add(dstNode);
+                                                            edgeFld.Add((ushort)(elemIdx < 65000 ? elemIdx : FIELD_IDX_ARRAY_ELEMENT_OVERFLOW));
+                                                            addedEdges++;
+                                                        }
+                                                        else if (dstNode < 0)
+                                                        {
+                                                            NotePrunedPrimitiveReference(prunedPrimitives, refId, srcNode);
+                                                        }
                                                     }
                                                 }
                                             }
+                                            if (addedEdges > 0) outDeg[srcNode] += addedEdges;
                                         }
                                         else
                                         {
@@ -3074,10 +3351,10 @@ namespace JavaHeapDumpTool
                                     break;
                                 case SUB_PRIM_ARRAY_DUMP:
                                     {
-                                        long primId = reader.ReadId();
-                                        reader.ReadUInt32();
-                                        int numElems = reader.ReadInt32();
-                                        byte elemType = reader.ReadByte();
+                                        long primId;
+                                        int numElems;
+                                        byte elemType;
+                                        reader.ReadPrimArrayHeader(out primId, out numElems, out elemType);
                                         reader.Skip((long)numElems * GetTypeSize(elemType, idSize));
                                         if (seqNode < nextNodeIdx && nodeObjIds[seqNode] == primId) seqNode++;
                                     }
@@ -3114,7 +3391,7 @@ namespace JavaHeapDumpTool
                     }
                 }
 
-                // Pack CSR outgoing adjacency lists
+                // Pack CSR outgoing adjacency lists (chunk-wise over aligned edge buffers)
                 int totalEdges = edgeSrc.Count;
                 outOffsets = new PagedIntArray(nodeCount + 2);
                 int runOff = 0;
@@ -3130,13 +3407,50 @@ namespace JavaHeapDumpTool
                 PagedIntArray writeCursor = new PagedIntArray(nodeCount + 1);
                 for (int i = 0; i <= nodeCount; i++) writeCursor[i] = outOffsets[i];
 
-                for (int e = 0; e < totalEdges; e++)
+                int edgeChunkCount = edgeSrc.Chunks.Count;
+                if (nodeCount + 1 <= PagedIntArray.ChunkSize &&
+                    totalEdges <= PagedIntArray.ChunkSize &&
+                    totalEdges <= PagedUShortArray.ChunkSize)
                 {
-                    int s = edgeSrc[e];
-                    int pos = writeCursor[s];
-                    outTargets[pos] = edgeDst[e];
-                    outFieldIdx[pos] = edgeFld[e];
-                    writeCursor[s] = pos + 1;
+                    int[] wCur = writeCursor.Chunks[0];
+                    int[] dstArr = outTargets.Chunks[0];
+                    ushort[] fldArr = outFieldIdx.Chunks[0];
+                    int remaining = totalEdges;
+                    for (int c = 0; c < edgeChunkCount && remaining > 0; c++)
+                    {
+                        int[] srcChunk = edgeSrc.Chunks[c];
+                        int[] dstChunk = edgeDst.Chunks[c];
+                        ushort[] fldChunk = edgeFld.Chunks[c];
+                        int len = remaining < PagedIntList.ChunkSize ? remaining : PagedIntList.ChunkSize;
+                        for (int i = 0; i < len; i++)
+                        {
+                            int s = srcChunk[i];
+                            int pos = wCur[s]++;
+                            dstArr[pos] = dstChunk[i];
+                            fldArr[pos] = fldChunk[i];
+                        }
+                        remaining -= len;
+                    }
+                }
+                else
+                {
+                    int remaining = totalEdges;
+                    for (int c = 0; c < edgeChunkCount && remaining > 0; c++)
+                    {
+                        int[] srcChunk = edgeSrc.Chunks[c];
+                        int[] dstChunk = edgeDst.Chunks[c];
+                        ushort[] fldChunk = edgeFld.Chunks[c];
+                        int len = remaining < PagedIntList.ChunkSize ? remaining : PagedIntList.ChunkSize;
+                        for (int i = 0; i < len; i++)
+                        {
+                            int s = srcChunk[i];
+                            int pos = writeCursor[s];
+                            outTargets[pos] = dstChunk[i];
+                            outFieldIdx[pos] = fldChunk[i];
+                            writeCursor[s] = pos + 1;
+                        }
+                        remaining -= len;
+                    }
                 }
 
                 // Release temporary edge lists immediately
@@ -3281,7 +3595,7 @@ namespace JavaHeapDumpTool
 
                 // Populate sample GC root paths for top classes (for cross-referencing with time-series histogram!)
                 PopulateClassSampleGcRoots(
-                    result, nodeCount, idom, retainedBytes, nodeClassIdx, nodeKind, paths, classList);
+                    result, nodeCount, idom, retainedBytes, nodeShallow, nodeClassIdx, nodeKind, paths, classList);
                 paths = null;
 
                 // HTTP Session total retained bytes
@@ -3744,10 +4058,10 @@ namespace JavaHeapDumpTool
                                     break;
                                 case SUB_INSTANCE_DUMP:
                                     {
-                                        long objId = reader.ReadId();
-                                        reader.ReadUInt32();
-                                        long clsId = reader.ReadId();
-                                        int numBytes = reader.ReadInt32();
+                                        long objId;
+                                        long clsId;
+                                        int numBytes;
+                                        reader.ReadInstanceHeader(out objId, out clsId, out numBytes);
                                         ClassMeta cm;
                                         if (numBytes > 0 && numBytes <= 4096 && names.IsWantedString(objId) && !names.HasString(objId) &&
                                             classById.TryGetValue(clsId, out cm) && cm.SpecialKind == SPECIAL_STRING)
@@ -3769,31 +4083,39 @@ namespace JavaHeapDumpTool
                                     break;
                                 case SUB_OBJ_ARRAY_DUMP:
                                     {
-                                        reader.ReadId();
-                                        reader.ReadUInt32();
-                                        int numElems = reader.ReadInt32();
-                                        reader.ReadId();
+                                        long arrId;
+                                        int numElems;
+                                        long arrClsId;
+                                        reader.ReadObjArrayHeader(out arrId, out numElems, out arrClsId);
                                         reader.Skip((long)numElems * idSize);
                                     }
                                     break;
                                 case SUB_PRIM_ARRAY_DUMP:
                                     {
-                                        long arrId = reader.ReadId();
-                                        reader.ReadUInt32();
-                                        int numElems = reader.ReadInt32();
-                                        byte elemType = reader.ReadByte();
+                                        long arrId;
+                                        int numElems;
+                                        byte elemType;
+                                        reader.ReadPrimArrayHeader(out arrId, out numElems, out elemType);
                                         long dataBytes = (long)numElems * GetTypeSize(elemType, idSize);
                                         if (elemType == TYPE_BYTE && names.IsWantedArray(arrId, numElems))
                                         {
-                                            names.AddBytes(arrId, reader.ReadBytes(numElems));
+                                            if (numElems == 0) names.AddEmptyBytes(arrId);
+                                            else names.AddBytes(arrId, reader.ReadBytes(numElems));
                                         }
                                         else if (elemType == TYPE_CHAR && names.IsWantedArray(arrId, numElems))
                                         {
-                                            byte[] raw = reader.ReadBytes(numElems * 2);
-                                            char[] ch = new char[numElems];
-                                            for (int i = 0; i < numElems; i++)
-                                                ch[i] = (char)((raw[i * 2] << 8) | raw[i * 2 + 1]);
-                                            names.AddChars(arrId, ch);
+                                            if (numElems == 0)
+                                            {
+                                                names.AddEmptyChars(arrId);
+                                            }
+                                            else
+                                            {
+                                                byte[] raw = reader.ReadBytes(numElems * 2);
+                                                char[] ch = new char[numElems];
+                                                for (int i = 0; i < numElems; i++)
+                                                    ch[i] = (char)((raw[i * 2] << 8) | raw[i * 2 + 1]);
+                                                names.AddChars(arrId, ch);
+                                            }
                                         }
                                         else
                                         {
@@ -4171,43 +4493,96 @@ namespace JavaHeapDumpTool
 
             int[] compressStack = new int[4096];
 
-            for (int w = M; w >= 2; w--)
+            if (M + 2 <= PagedIntArray.ChunkSize && reachableEdgeCount <= PagedIntArray.ChunkSize)
             {
-                int pStart = predDfsOff[w];
-                int pEnd = predDfsOff[w + 1];
-                for (int pe = pStart; pe < pEnd; pe++)
+                int[] semiArr = semi.Chunks[0];
+                int[] ancArr = ancestor.Chunks[0];
+                int[] lblArr = label.Chunks[0];
+                int[] idomArr = idomDfs.Chunks[0];
+                int[] bHeadArr = bucketHead.Chunks[0];
+                int[] bNextArr = bucketNext.Chunks[0];
+                int[] parArr = parent.Chunks[0];
+                int[] predOffArr = predDfsOff.Chunks[0];
+                int[] predSrcArr = predDfsSrc.Chunks[0];
+
+                for (int w = M; w >= 2; w--)
                 {
-                    int v = predDfsSrc[pe];
-                    int u = Eval(v, ancestor, label, semi, ref compressStack);
-                    if (semi[u] < semi[w]) semi[w] = semi[u];
+                    int pStart = predOffArr[w];
+                    int pEnd = predOffArr[w + 1];
+                    int sw = semiArr[w];
+                    for (int pe = pStart; pe < pEnd; pe++)
+                    {
+                        int v = predSrcArr[pe];
+                        int u = EvalSingleChunk(v, ancArr, lblArr, semiArr, ref compressStack);
+                        int su = semiArr[u];
+                        if (su < sw) sw = su;
+                    }
+                    semiArr[w] = sw;
+
+                    bNextArr[w] = bHeadArr[sw];
+                    bHeadArr[sw] = w;
+
+                    int pw = parArr[w];
+                    ancArr[w] = pw;
+
+                    int vNode = bHeadArr[pw];
+                    bHeadArr[pw] = 0;
+                    while (vNode != 0)
+                    {
+                        int nextV = bNextArr[vNode];
+                        int u = EvalSingleChunk(vNode, ancArr, lblArr, semiArr, ref compressStack);
+                        idomArr[vNode] = (semiArr[u] < semiArr[vNode]) ? u : pw;
+                        vNode = nextV;
+                    }
                 }
 
-                // Add w to bucket[semi[w]]
-                int s = semi[w];
-                bucketNext[w] = bucketHead[s];
-                bucketHead[s] = w;
-
-                int pw = parent[w];
-                ancestor[w] = pw;
-
-                // Process bucket[pw]
-                int vNode = bucketHead[pw];
-                bucketHead[pw] = 0;
-                while (vNode != 0)
+                for (int w = 2; w <= M; w++)
                 {
-                    int nextV = bucketNext[vNode];
-                    int u = Eval(vNode, ancestor, label, semi, ref compressStack);
-                    idomDfs[vNode] = (semi[u] < semi[vNode]) ? u : pw;
-                    vNode = nextV;
+                    if (idomArr[w] != semiArr[w])
+                        idomArr[w] = idomArr[idomArr[w]];
                 }
+                idomArr[1] = 0;
             }
-
-            for (int w = 2; w <= M; w++)
+            else
             {
-                if (idomDfs[w] != semi[w])
-                    idomDfs[w] = idomDfs[idomDfs[w]];
+                for (int w = M; w >= 2; w--)
+                {
+                    int pStart = predDfsOff[w];
+                    int pEnd = predDfsOff[w + 1];
+                    for (int pe = pStart; pe < pEnd; pe++)
+                    {
+                        int v = predDfsSrc[pe];
+                        int u = Eval(v, ancestor, label, semi, ref compressStack);
+                        if (semi[u] < semi[w]) semi[w] = semi[u];
+                    }
+
+                    // Add w to bucket[semi[w]]
+                    int s = semi[w];
+                    bucketNext[w] = bucketHead[s];
+                    bucketHead[s] = w;
+
+                    int pw = parent[w];
+                    ancestor[w] = pw;
+
+                    // Process bucket[pw]
+                    int vNode = bucketHead[pw];
+                    bucketHead[pw] = 0;
+                    while (vNode != 0)
+                    {
+                        int nextV = bucketNext[vNode];
+                        int u = Eval(vNode, ancestor, label, semi, ref compressStack);
+                        idomDfs[vNode] = (semi[u] < semi[vNode]) ? u : pw;
+                        vNode = nextV;
+                    }
+                }
+
+                for (int w = 2; w <= M; w++)
+                {
+                    if (idomDfs[w] != semi[w])
+                        idomDfs[w] = idomDfs[idomDfs[w]];
+                }
+                idomDfs[1] = 0;
             }
-            idomDfs[1] = 0;
 
             // Step 4: Bottom-up Retained Size accumulation in reverse DFS order
             PagedLongArray retainedDfs = new PagedLongArray(M + 1);
@@ -4234,6 +4609,36 @@ namespace JavaHeapDumpTool
                 idomNodeOut[v] = (domDfs >= 1) ? vertex[domDfs] : 0;
                 retainedOut[v] = retainedDfs[w];
             }
+        }
+
+        [MethodImpl(MethodImplOptions.AggressiveInlining)]
+        private static int EvalSingleChunk(
+            int v,
+            int[] ancestor,
+            int[] label,
+            int[] semi,
+            ref int[] stack)
+        {
+            if (ancestor[v] == 0) return v;
+
+            int top = 0;
+            int cur = v;
+            while (ancestor[ancestor[cur]] != 0)
+            {
+                if (top >= stack.Length) Array.Resize(ref stack, stack.Length * 2);
+                stack[top++] = cur;
+                cur = ancestor[cur];
+            }
+            while (top > 0)
+            {
+                int x = stack[--top];
+                int ax = ancestor[x];
+                int lax = label[ax];
+                if (semi[lax] < semi[label[x]])
+                    label[x] = lax;
+                ancestor[x] = ancestor[ax];
+            }
+            return label[v];
         }
 
         private static int Eval(
@@ -5141,6 +5546,9 @@ namespace JavaHeapDumpTool
                     GcRootPath rootPath = paths.Describe(ni);
                     cd.OwnerGcRootPath = rootPath.Path;
                     cd.OwnerClassName = rootPath.Holder;
+                    // Bare holding class name (without .fieldName) so time-series suspect scoring
+                    // can match CollectionOwnerPoints against real HPROF results.
+                    cd.OwnerHolderClassName = rootPath.HolderClassIdx >= 0 ? classList[rootPath.HolderClassIdx].FormattedName : "";
                     // The holder's own layer (WAR:<app>, JBOSS_EAP, ...), not a guess from its name
                     // without the ClassLoader (which classified many WAR classes as APP_CANDIDATE).
                     cd.OwnerLayer = rootPath.HolderClassIdx >= 0 ? classList[rootPath.HolderClassIdx].Layer : "";
@@ -5194,6 +5602,7 @@ namespace JavaHeapDumpTool
 
                 string tName = tr.ResolvedName ?? "";
                 bool isWorker = tName.StartsWith("default task-", StringComparison.OrdinalIgnoreCase) ||
+                                tName.StartsWith("default I/O-", StringComparison.OrdinalIgnoreCase) ||
                                 tName.StartsWith("XNIO-", StringComparison.OrdinalIgnoreCase) ||
                                 tName.Contains("ManagedExecutor") ||
                                 tName.Contains("EJB default") ||
@@ -5298,6 +5707,7 @@ namespace JavaHeapDumpTool
             int nodeCount,
             PagedIntArray idom,
             PagedLongArray retainedBytes,
+            PagedIntArray nodeShallow,
             PagedIntArray nodeClassIdx,
             PagedByteArray nodeKind,
             GcRootPathFinder paths,
@@ -5316,20 +5726,35 @@ namespace JavaHeapDumpTool
             bool[] isTarget = new bool[classList.Count];
             int maxClasses = Math.Min(sorted.Count, 150);
             for (int i = 0; i < maxClasses; i++) isTarget[sorted[i].Index] = true;
-            // Also include all WAR/APP classes with >10KB shallow
+            // Also include all WAR/APP classes with >10KB shallow or retained (covers 0-instance static holders)
             for (int i = 0; i < classList.Count; i++)
             {
-                if (ClassClassifier.IsActionableAppLayer(classList[i].Layer) && classList[i].ShallowBytes >= 10240)
+                if (ClassClassifier.IsActionableAppLayer(classList[i].Layer) &&
+                    Math.Max(classList[i].ShallowBytes, classList[i].RetainedBytes) >= 10240)
                     isTarget[i] = true;
             }
 
             int[] bestNode = new int[classList.Count];
             long[] bestSize = new long[classList.Count];
+            // Fallback for 0-instance static-holder classes whose Class object retains external objects via static fields.
+            int[] bestClassNode = new int[classList.Count];
+            long[] bestClassSize = new long[classList.Count];
             for (int v = 1; v <= nodeCount; v++)
             {
                 int ci = nodeClassIdx[v];
-                if (!isTarget[ci] || idom[v] < 0 || nodeKind[v] == NODE_KIND_CLASS) continue;
+                if (!isTarget[ci] || idom[v] < 0) continue;
                 long sz = retainedBytes[v];
+                if (nodeKind[v] == NODE_KIND_CLASS)
+                {
+                    ClassMeta cm = classList[ci];
+                    if (cm.StaticRefFields != null && cm.StaticRefFields.Length > 0 && sz > nodeShallow[v] &&
+                        (bestClassNode[ci] == 0 || sz > bestClassSize[ci]))
+                    {
+                        bestClassSize[ci] = sz;
+                        bestClassNode[ci] = v;
+                    }
+                    continue;
+                }
                 if (bestNode[ci] == 0 || sz > bestSize[ci])
                 {
                     bestSize[ci] = sz;
@@ -5337,7 +5762,7 @@ namespace JavaHeapDumpTool
                 }
             }
 
-            // The same class name can be defined by several ClassLoaders: keep the heaviest sample.
+            // The same class name can be defined by several ClassLoaders: keep the heaviest instance sample.
             Dictionary<string, long> sampleSize = new Dictionary<string, long>(StringComparer.Ordinal);
             for (int ci = 0; ci < classList.Count; ci++)
             {
@@ -5347,6 +5772,21 @@ namespace JavaHeapDumpTool
                 if (sampleSize.TryGetValue(clsName, out previous) && previous >= bestSize[ci]) continue;
                 sampleSize[clsName] = bestSize[ci];
                 GcRootPath rootPath = paths.Describe(bestNode[ci]);
+                result.ClassSampleGcRootPaths[clsName] = rootPath.Path;
+                result.ClassSampleHolders[clsName] = rootPath.Holder;
+            }
+
+            // Only when a class has no reachable instance at all, fall back to its static-holder Class object.
+            Dictionary<string, long> classSampleSize = new Dictionary<string, long>(StringComparer.Ordinal);
+            for (int ci = 0; ci < classList.Count; ci++)
+            {
+                if (bestClassNode[ci] == 0) continue;
+                string clsName = classList[ci].FormattedName;
+                if (sampleSize.ContainsKey(clsName)) continue;
+                long previous;
+                if (classSampleSize.TryGetValue(clsName, out previous) && previous >= bestClassSize[ci]) continue;
+                classSampleSize[clsName] = bestClassSize[ci];
+                GcRootPath rootPath = paths.Describe(bestClassNode[ci]);
                 result.ClassSampleGcRootPaths[clsName] = rootPath.Path;
                 result.ClassSampleHolders[clsName] = rootPath.Holder;
             }
@@ -5438,6 +5878,7 @@ namespace JavaHeapDumpTool
 
                 string tName = tr.ResolvedName ?? "";
                 bool isWorker = tName.StartsWith("default task-", StringComparison.OrdinalIgnoreCase) ||
+                                tName.StartsWith("default I/O-", StringComparison.OrdinalIgnoreCase) ||
                                 tName.StartsWith("XNIO-", StringComparison.OrdinalIgnoreCase) ||
                                 tName.Contains("ManagedExecutor") ||
                                 tName.Contains("EJB default") ||
@@ -5600,6 +6041,7 @@ namespace JavaHeapDumpTool
             for (int i = 0; i < result.ClassLoaders.Count; i++)
             {
                 ClassLoaderDiagnostic cld = result.ClassLoaders[i];
+                // Populate JBoss resource diagnostics with clean Japanese descriptions
                 if (cld.IsWarDeployment && cld.DuplicateCountForSameModule > 1 && reportedDupModules.Add(cld.ModuleName ?? ""))
                 {
                     result.JBossDiagnostics.Add(new JBossResourceDiagnostic
@@ -5610,8 +6052,8 @@ namespace JavaHeapDumpTool
                         ShallowBytes = cld.TotalShallowBytes,
                         RetainedBytes = cld.RetainedBytes,
                         RiskLevel = "CRITICAL",
-                        Detail = string.Format("同一WAR ({0}) の ModuleClassLoader が {1} 個存在します。", cld.ModuleName, cld.DuplicateCountForSameModule),
-                        Remediation = "再デプロイ時のJDBCドライバ登録・ThreadLocal・Logger・MBean・Timerスレッド未停止を確認してください。"
+                        Detail = string.Format("同一 WAR ({0}) の ModuleClassLoader が {1} 個存在します。", cld.ModuleName, cld.DuplicateCountForSameModule),
+                        Remediation = "再デプロイ時の JDBC ドライバ登録・ThreadLocal・Logger・MBean・Timer スレッドの停止漏れを確認してください。"
                     });
                 }
             }
@@ -5654,7 +6096,7 @@ namespace JavaHeapDumpTool
                             RetainedBytes = cm.RetainedBytes,
                             RiskLevel = cm.RetainedBytes >= 50L * 1024 * 1024 ? "HIGH" : "MEDIUM",
                             Detail = DescribeResource(result, "Weld CDI のスコープ管理オブジェクト", cm),
-                            Remediation = "@ApplicationScoped/@SessionScoped/@ConversationScoped Bean内のコレクション蓄積や@Dependentリークを確認してください。"
+                            Remediation = "@ApplicationScoped / @SessionScoped / @ConversationScoped Bean 内のコレクション蓄積や @Dependent リークを確認してください。"
                         });
                     }
                 }
@@ -5672,7 +6114,7 @@ namespace JavaHeapDumpTool
                             RetainedBytes = cm.RetainedBytes,
                             RiskLevel = (cm.RetainedBytes >= 50L * 1024 * 1024 || cm.InstanceCount >= 500) ? "HIGH" : "MEDIUM",
                             Detail = DescribeResource(result, "JPA / Hibernate の永続化コンテキスト", cm),
-                            Remediation = "バッチ処理中のEntityManager.flush()/clear()不足、未クローズのEntityManager、長時間トランザクションを確認してください。"
+                            Remediation = "バッチ処理中の EntityManager.flush() / clear() 不足、未クローズの EntityManager、長時間トランザクションを確認してください。"
                         });
                     }
                 }
@@ -5690,7 +6132,7 @@ namespace JavaHeapDumpTool
                             RetainedBytes = cm.RetainedBytes,
                             RiskLevel = cm.InstanceCount >= 1000 ? "HIGH" : "MEDIUM",
                             Detail = DescribeResource(result, "JDBC / JCA リソース", cm),
-                            Remediation = "try-with-resourcesによるConnection/PreparedStatement/ResultSetのクローズ漏れ、IronJacamarプール設定を確認してください。"
+                            Remediation = "try-with-resources による Connection / PreparedStatement / ResultSet のクローズ漏れや、IronJacamar のプール設定を確認してください。"
                         });
                     }
                 }
@@ -5713,10 +6155,10 @@ namespace JavaHeapDumpTool
                             RiskLevel = n == "java.nio.DirectByteBuffer" ? "INFO" : (cm.InstanceCount >= 2000 ? "HIGH" : "MEDIUM"),
                             Detail = n == "java.nio.DirectByteBuffer"
                                 ? string.Format("DirectByteBuffer {0:N0} 件 / 観測した論理容量の合計 {1:N2} MiB（ネイティブ実使用量は未測定）", cm.InstanceCount, extra / (1024.0 * 1024.0))
-                                : string.Format("ネイティブリソース保持クラス {0:N0} 件（ECSコンテナOOMKill/FD枯渇リスク）", cm.InstanceCount),
+                                : string.Format("ネイティブリソース保持クラス {0:N0} 件（ECS コンテナ OOMKill / FD 枯渇リスク）", cm.InstanceCount),
                             Remediation = n == "java.nio.DirectByteBuffer"
                                 ? "BufferPoolMXBean の direct / mapped の MemoryUsed とコンテナ実メモリ使用量を同じ時間帯で確認してください。"
-                                : "Stream/Zip/Inflater/Deflaterのclose()漏れとECSコンテナメモリの余裕を確認してください。"
+                                : "Stream / Zip / Inflater / Deflater の close() 漏れや、ECS コンテナメモリの余裕を確認してください。"
                         });
                     }
                 }

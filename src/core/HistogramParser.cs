@@ -862,8 +862,10 @@ namespace JavaHeapDumpTool
                 }
                 for (int i = 0; i < primaryHprof.OversizedCollections.Count; i++)
                 {
-                    if (!string.IsNullOrEmpty(primaryHprof.OversizedCollections[i].OwnerClassName))
-                        collectionOwnerClasses.Add(primaryHprof.OversizedCollections[i].OwnerClassName);
+                    CollectionDiagnostic cd = primaryHprof.OversizedCollections[i];
+                    string ownerCls = !string.IsNullOrEmpty(cd.OwnerHolderClassName) ? cd.OwnerHolderClassName : cd.OwnerClassName;
+                    if (!string.IsNullOrEmpty(ownerCls))
+                        collectionOwnerClasses.Add(ownerCls);
                 }
 
                 // Propagate HPROF WAR layer info back into all histogram snapshots & recalculate WAR totals!
@@ -1117,7 +1119,8 @@ namespace JavaHeapDumpTool
                 if (c != 0) return c;
                 long va = Math.Max(a.NetGrowthBytes, a.LatestRetainedBytes);
                 long vb = Math.Max(b.NetGrowthBytes, b.LatestRetainedBytes);
-                return vb.CompareTo(va);
+                c = vb.CompareTo(va);
+                return c != 0 ? c : StringComparer.Ordinal.Compare(a.ClassName, b.ClassName);
             });
             int maxSus = Math.Min(suspects.Count, Math.Max(20, opts.TopSuspects));
             for (int i = 0; i < maxSus; i++)
@@ -1132,7 +1135,9 @@ namespace JavaHeapDumpTool
                 long va = Math.Max(Math.Max(a.BeforeBytes, a.AfterBytes), a.PeakDuringBytes);
                 long vb = Math.Max(Math.Max(b.BeforeBytes, b.AfterBytes), b.PeakDuringBytes);
                 int c = vb.CompareTo(va);
-                return c != 0 ? c : b.LeakScore.CompareTo(a.LeakScore);
+                if (c != 0) return c;
+                c = b.LeakScore.CompareTo(a.LeakScore);
+                return c != 0 ? c : StringComparer.Ordinal.Compare(a.ClassName, b.ClassName);
             });
             int maxHisto = Math.Max(50, opts.TopHistogramClasses);
             // Only rows returned in either table need display strings. Rank is set exclusively
@@ -1428,9 +1433,9 @@ namespace JavaHeapDumpTool
                             Severity = "CRITICAL",
                             Category = "WAR の ClassLoader 重複",
                             TargetProgram = cld.ModuleName,
-                            EvidenceSummary = string.Format("同じ WAR の ModuleClassLoader が {0} 個あります。{1}", cld.DuplicateCountForSameModule,
+                            EvidenceSummary = string.Format("同じ WAR の ModuleClassLoader が {0} 個存在します。{1}", cld.DuplicateCountForSameModule,
                             report.PrimaryHprof.HasComputedRetained
-                                ? string.Format("表示中のローダーの保持量は {0:0.00} MB です。", cld.RetainedBytes / (1024.0 * 1024.0))
+                                ? string.Format("最大ローダーの保持量は {0:0.00} MB です。", cld.RetainedBytes / (1024.0 * 1024.0))
                                 : "保持量は未計測です。"),
                             RootCausePath = string.IsNullOrEmpty(cld.GcRootPath) ? cld.Warning : cld.GcRootPath,
                             RecommendedAction = "再デプロイ時に解除されていない ThreadLocal・JDBC ドライバ登録・Timer スレッド・MBean を特定して修正してください。"
@@ -1466,7 +1471,7 @@ namespace JavaHeapDumpTool
                         Severity = "CRITICAL",
                         Category = "ワーカースレッドの ThreadLocal 解放漏れの疑い",
                         TargetProgram = tlTarget,
-                        EvidenceSummary = string.Format("プールスレッドに要対応の ThreadLocal が {0} 件残存 (合計 Retained {1:0.00} MB)", tlCriticalCount, tlCriticalBytes / (1024.0 * 1024.0)),
+                        EvidenceSummary = string.Format("プールスレッドに要対応の ThreadLocal が {0} 件残存しています（合計保持量 {1:0.00} MB）。", tlCriticalCount, tlCriticalBytes / (1024.0 * 1024.0)),
                         RootCausePath = tlSample,
                         RecommendedAction = "サーブレット Filter または Interceptor の finally ブロックで、必ず ThreadLocal.remove() を実行してください。"
                     });
@@ -1485,7 +1490,7 @@ namespace JavaHeapDumpTool
                             Severity = sh.RetainedPercent >= 15.0 ? "CRITICAL" : "HIGH",
                             Category = "Static フィールド保持",
                             TargetProgram = sh.OwnerClassName + "." + sh.FieldName,
-                            EvidenceSummary = string.Format("Static フィールドが {0:0.00} MB (ヒープ全体の {1:0.0}%) を保持 (保持対象: {2})", sh.TargetRetainedBytes / (1024.0 * 1024.0), sh.RetainedPercent, sh.TargetClassName),
+                            EvidenceSummary = string.Format("Static フィールドが {0:0.00} MB（ヒープ全体の {1:0.0}%）を保持しています（保持対象: {2}）。", sh.TargetRetainedBytes / (1024.0 * 1024.0), sh.RetainedPercent, sh.TargetClassName),
                             RootCausePath = string.Format("[STATIC] {0}.{1} -> {2}", sh.OwnerClassName, sh.FieldName, sh.TargetClassName),
                             RecommendedAction = "上限のないキャッシュや static コレクションに、サイズ上限 (LRU / Caffeine / Infinispan 等)・TTL・削除処理を導入してください。"
                         });

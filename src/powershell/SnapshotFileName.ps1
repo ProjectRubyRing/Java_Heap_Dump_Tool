@@ -8,7 +8,7 @@
 #    and only when that is Unknown by the folder path (Resolve-SnapshotDirectoryPhase).
 #  - Get-SnapshotInputs then handles pairs, dated Before/After triples and orders three or
 #    more Unknown inputs by time as Before / During ... / After.
-$script:SnapshotTimestampPattern = '(?<![0-9])20[0-9]{2}[-_]?[0-9]{2}[-_]?[0-9]{2}[Tt_\-]?[0-9]{2}[-_:]?[0-9]{2}(?:[-_:]?[0-9]{2})?(?![0-9])'
+$script:SnapshotTimestampPattern = '(?<![0-9])20[0-9]{2}[-_]?[0-9]{2}[-_]?[0-9]{2}(?:[Tt_\-]?[0-9]{2}[-_:]?[0-9]{2}(?:[-_:]?[0-9]{2})?| [0-9]{2}[-_:][0-9]{2}(?:[-_:][0-9]{2})?)(?![0-9])'
 
 function Resolve-SnapshotPhase {
     param(

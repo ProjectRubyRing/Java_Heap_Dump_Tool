@@ -82,13 +82,21 @@ Java_Heap_Dump_Tool/
 │       ├── sim_src/                     # シミュレータ用模擬 JBoss Modules / Undertow / WAR クラス群
 │       └── Run-Verification.sh          # Linux/CI 向け OpenJDK 21 + C# 5.0 + XLSX 整合性検証スクリプト
 └── tests/
-    ├── HeapDumpTool.Tests.ps1           # Windows PowerShell 5.1 向け統合テストスイート
-    ├── Chronology.Tests.ps1             # 同一フェーズの日時順と採取時刻の整合性チェック
+    ├── HeapDumpTool.Tests.ps1           # Windows PowerShell 5.1 向け統合テストスイート (Excel COM 含む)
+    ├── HprofFixture.ps1                 # テスト用合成 HPROF / ヒストグラム生成ヘルパー
+    ├── Chronology.Tests.ps1             # 同一フェーズの日時順と採取時刻の整合性・3時点比較テスト
     ├── RootPathAndNames.Tests.ps1       # GC Root 最短経路・フレーム表示・WAR 名の解決・エンジンのコンパイル設定 (JDK・Excel 不要)
     ├── TwoFileComparison.Tests.ps1      # 2ファイル (Before / After) 比較モードの回帰テスト (JDK・Excel 不要)
     ├── CollectionDiagnostics.Tests.ps1  # 肥大化コレクションの要素数・容量・N/A 表示・候補上限の回帰テスト (JDK・Excel 不要)
+    ├── GraphRetention.Tests.ps1         # 強参照グラフ・弱参照除外・Pruned モード共有配列保持量の検証
+    ├── LeakEvidence.Tests.ps1           # フェーズ不一致 HPROF・不完全ヒストグラム・採点根拠の検証
+    ├── HprofIntegrity.Tests.ps1         # HPROF 破損検出・gzip CRC/サイズ検証・レコード境界チェック
+    ├── MixedShallowSource.Tests.ps1     # HPROF とヒストグラム混在時の比較可否・REFERENCE_ONLY 判定
+    ├── ReportBoundaries.Tests.ps1       # OpenXML / Excel 境界値・シート名・数値フォーマット整合性
     ├── ZipInputDiscovery.Tests.ps1      # ZIP 自動認識・選択ダイアログ・E2E 検証テスト (JDK・Excel 不要)
+    ├── EclipseMat.Tests.ps1             # Eclipse MAT の2時点・3時点比較およびパース検証
     ├── Java8Jhat.Tests.ps1              # jhat の集計・警告・実行・Excel 出力の確認
+    ├── CaptureCommand.Tests.ps1         # ECS 取得コマンドの構築・失敗処理の検証
     └── LauncherDialog.Tests.ps1         # .bat 起動・GUI 実行設定ランチャーダイアログ検証テスト (JDK・Excel 不要)
 ```
 
@@ -184,11 +192,13 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 試験前後のダンプやヒストグラムをまとめた ZIP ファイルを指定すると、ZIP 内の以下の命名規則のファイルを自動認識し、Windows Forms ダイアログのチェックボックスから解析対象（Before/After の HPROF のみ・Histogram のみ・両方など）を選択して解析できます。
 
 - `heap_before_<YYYYMMDD_HHMMSS>.hprof`（`.hprof.gz` 可）
+- `heap_during_<YYYYMMDD_HHMMSS>.hprof`（`.hprof.gz` 可、`before` / `after` と同一フォルダまたは同一 `perf/` 配下にある場合に併せて認識）
 - `heap_after_<YYYYMMDD_HHMMSS>.hprof`（`.hprof.gz` 可）
 - `heap_histogram_before_<YYYYMMDD_HHMMSS>.txt`（`.txt.gz` 可）
+- `heap_histogram_during_<YYYYMMDD_HHMMSS>.txt`（`.txt.gz` 可）
 - `heap_histogram_after_<YYYYMMDD_HHMMSS>.txt`（`.txt.gz` 可）
 
-`after_20261215_110000.txt` のように、`histo` がなくても `before` または `after` と日時を含むヒストグラムは候補に含めます（`.txt`、`.txt.gz`、`.histo`、`.log`）。選択したファイルは展開後に内容を検査します。通常のログも同じ命名規則を使っている場合は、選択画面か `-ZipEntryPaths` で対象を絞ってください。
+`after_20261215_110000.txt` や `during_20261215_103000.txt` のように、`histo` がなくても `before` / `during` / `after` と日時を含むヒストグラムは候補に含めます（`.txt`、`.txt.gz`、`.histo`、`.log`）。選択したファイルは展開後に内容を検査します。通常のログも同じ命名規則を使っている場合は、選択画面か `-ZipEntryPaths` で対象を絞ってください。
 
 **対応する ZIP 内フォルダ構成**
 
@@ -243,8 +253,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
     -ExcelEngine OpenXml -ExportJsonSummary
 ```
 
-- HPROF 3件またはヒストグラム3件を選びます。GUI の同じ欄に3件追加する方法、対象の3件を入れた `-InputDir`、マニフェスト、ZIP 選択にも対応します。2件の比較や、HPROF とヒストグラムを併用した2時点の比較は従来どおりです。
-- 日時書式は下記の2件比較と共通です。日時の一部が欠けている場合、不正な日時や同時刻がある場合、指定された `captureGroup` が異なる場合は中止します。採取時刻との順序の食い違いは警告し、ファイル名の日時を優先します。3件とも日時のない場合は従来のフェーズ判定を使います。
+- HPROF 3件またはヒストグラム3件を選びます。GUI の同じ欄（または Before / After 欄）に3件追加する方法、対象の3件を入れた `-InputDir`、マニフェスト、ZIP 選択にも対応します。GUI ランチャーや ZIP 選択画面でも、条件を満たす3件を選択するとステータス欄に `3時点比較 (ファイル名の日時順)` と表示されます。2件の比較や、HPROF とヒストグラムを併用した2時点の比較は従来どおりです。
+- 日時書式は下記の2件比較と共通です（`20261214_103045`、`2026-12-14_10-30-45`、`2026-12-14 10-30-45`、`20261214T103045`、秒省略の `20261214_1030` 等）。日時の一部が欠けている場合、不正な日時や同時刻がある場合、指定された `captureGroup` が異なる場合は中止します。採取時刻との順序の食い違いは全件分を警告し、ファイル名の日時を優先します。3件とも日時のない場合は従来のフェーズ判定を使います。
 - Excel のシート 01 に総ヒープの推移と区間ごとの増減、03 にクラスごとの計測値と差分、08 に元ファイル名と時刻の出典を表示します。シート 03 は初回・中間・最終のうち最も大きい使用量でクラスを並べます。小さな差分も確認できるよう、MB の値は小数点以下最大6桁まで表示します。
 - `-ExportJsonSummary` では `comparisonMode` が `TIME_SERIES` となり、`duringSnapshot`、`duringTotalMB`、`deltaBeforeToDuringBytes`、`deltaDuringToAfterBytes` が加わります。正確なバイト数は `baselineTotalBytes`、`duringTotalBytes`、`finalTotalBytes`、`netHeapGrowthBytes`（最終 − 初回）で確認できます。従来の MB 項目は小数点以下2桁に丸めた値です。
 - ZIP 内で取得元フォルダをまたぐ3件を明示選択すると、参考差分（`INDEPENDENT_SERIES`）のみを出力します。リーク判定・残存率・単調増加率と MAT・jhat の追加分析は行いません。
@@ -278,7 +288,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 ```
 
 - GUI では同じ欄に 2 件追加できます。フォルダ自動認識では対象の 2 件だけを入れたフォルダを指定します。日時付きの同じラベルがファイル名にある場合は、Before 欄と After 欄に分けても、マニフェストの並び順が逆でも、ファイル名の日時を優先します。
-- `20261214_103045`、`2026-12-14_10-30-45`、`20261214T103045` や秒を省いた `20261214_1030` などを読み取ります。両ファイルの時刻基準をそろえてください。同時刻なら比較を中止します。
+- `20261214_103045`、`2026-12-14_10-30-45`、`2026-12-14 10-30-45`、`20261214T103045` や秒を省いた `20261214_1030` などを読み取ります。両ファイルの時刻基準をそろえてください。同時刻なら比較を中止します。
 - ファイル名から決めた順序と HPROF ヘッダーまたはマニフェストの採取順が食い違う場合は警告します。比較の根拠とファイル名は Excel のシート 01 と JSON の `analysisNotes` に記録します。HPROF ヘッダーとマニフェスト自体の矛盾や、異なる `captureGroup` の検査も引き続き行います。
 - このとき両方の行の「時刻(UTC)」は順序を決めたファイル名の日時になり、「時刻の出典」は `ファイル名` です。確認できた HPROF ヘッダーまたはマニフェストの時刻は捨てずに、出典の欄に `ファイル名 / HPROFヘッダー: 2026-12-15 12:00:00` のように併記します（片方だけヘッダー時刻が有効な場合も同じです）。JSON では `beforeSnapshot` / `afterSnapshot` の `timestampUtc`（順序に使った時刻）・`timestampSource`・`acquisitionTimestampUtc`（ヘッダーまたはマニフェストの時刻。ない場合は `null`）に残ります。
 - ファイル名の日時がそろわない場合は、HPROF では両方のヘッダー、ヒストグラムでは両方の `timestampUtc` を使います。ヒストグラムでどちらにも日時情報がなく、ZIP の別フォルダ間の比較でもない場合に限り、更新日時を参考にします。不正な日時を含むヒストグラムは更新日時で代用しません。共通の時刻基準がない場合や同時刻の場合は中止します。

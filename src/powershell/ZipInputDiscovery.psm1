@@ -225,7 +225,7 @@ function Resolve-ZipHeapDumpFileNameFallback {
         $srcType = 'HPROF'
     }
     elseif (($low.EndsWith('.txt') -or $low.EndsWith('.txt.gz') -or $low.EndsWith('.histo') -or $low.EndsWith('.log')) -and
-            ($low -match 'histo' -or ($low -match '(before|after)' -and $low -match $script:SnapshotTimestampPattern))) {
+            ($low -match 'histo' -or ($low -match '(before|during|after)' -and $low -match $script:SnapshotTimestampPattern))) {
         # The extracted files still have to pass the same content checks as -InputDir.
         $srcType = 'HISTOGRAM'
     }
@@ -670,20 +670,41 @@ function Find-ZipHeapDumpTargets {
         }
 
         # A missing date must be diagnosed together with the dated files in the same
-        # folder. Do not let an undated file create a new preferred group on its own.
-        $includeUndated = {
+        # folder, and a sibling During file (filename-derived) must not be silently
+        # dropped when strict Before/After files exist in the same folder or perf/ group.
+        $includeCompanionFallback = {
             param($Preferred, $Fallback)
+            $preferredPerfBases = New-Object 'System.Collections.Generic.HashSet[string]' ([System.StringComparer]::OrdinalIgnoreCase)
+            if ((Get-ZipSafeCount $perfFolderDirs) -gt 0) {
+                foreach ($pDir in $Preferred.Keys) {
+                    $pb = Get-ZipPerfAncestorDir -NormalizedDirPath $pDir
+                    if ($null -ne $pb) { [void]$preferredPerfBases.Add($pb) }
+                }
+            }
             foreach ($dir in $Fallback.Keys) {
-                if (-not $Preferred.ContainsKey($dir)) { continue }
+                $sameDir = $Preferred.ContainsKey($dir)
+                $samePerfGroup = $false
+                if (-not $sameDir -and $preferredPerfBases.Count -gt 0) {
+                    $fbPerf = Get-ZipPerfAncestorDir -NormalizedDirPath $dir
+                    if ($null -ne $fbPerf -and $preferredPerfBases.Contains($fbPerf)) {
+                        $samePerfGroup = $true
+                    }
+                }
+                if (-not $sameDir -and -not $samePerfGroup) { continue }
                 foreach ($item in $Fallback[$dir]) {
-                    if ($item.Phase -in @('Before','After') -and $item.FileName -match $item.Phase) {
+                    $isUndatedBeforeAfter = $sameDir -and ($item.Phase -in @('Before','After')) -and ($item.FileName -match $item.Phase)
+                    $isCompanionDuring = ($item.Phase -eq 'During') -and ((Resolve-SnapshotPhase -FileName $item.FileName) -eq 'During')
+                    if ($isUndatedBeforeAfter -or $isCompanionDuring) {
+                        if (-not $Preferred.ContainsKey($dir)) {
+                            $Preferred[$dir] = New-Object 'System.Collections.Generic.List[object]'
+                        }
                         $Preferred[$dir].Add($item)
                     }
                 }
             }
         }
-        & $includeUndated $strictHprofByDir $fallbackHprofByDir
-        & $includeUndated $strictHistoByDir $fallbackHistoByDir
+        & $includeCompanionFallback $strictHprofByDir $fallbackHprofByDir
+        & $includeCompanionFallback $strictHistoByDir $fallbackHistoByDir
 
         # まず標準命名規則 (heap_before_YYYYMMDD_HHMMSS.hprof 等) で探索
         $groupList = @(& $buildGroups $strictHprofByDir $strictHistoByDir $false)
@@ -1112,6 +1133,23 @@ function New-ZipTargetSelectionForm {
         $phaseParts.Add(('After: {0}' -f $aCnt))
         if ($uCnt -gt 0) { $phaseParts.Add(('フェーズ不明 (日時順で推定): {0}' -f $uCnt)) }
         $msg = '選択中: {0} 件 ({1} | HPROF: {2}, Histogram: {3} | 展開サイズ: {4})' -f $cnt, ($phaseParts -join ' / '), $hCnt, $tCnt, $sizeText
+        $isDatedTriplePreview = $false
+        if ($cnt -eq 3 -and $dCnt -eq 0 -and $uCnt -eq 0 -and ($hCnt -eq 3 -or $tCnt -eq 3)) {
+            $tsPreview = New-Object 'System.Collections.Generic.HashSet[long]'
+            $allDatedBA = $true
+            foreach ($lvi in $checked) {
+                $it = $lvi.Tag
+                $fnTs = Resolve-TimestampFromName -FileName $it.FileName
+                if ($null -eq $fnTs -or ($it.FileName -notmatch $it.Phase) -or (-not $tsPreview.Add($fnTs.Ticks))) {
+                    $allDatedBA = $false
+                    break
+                }
+            }
+            $isDatedTriplePreview = $allDatedBA
+        }
+        if ($isDatedTriplePreview) {
+            $msg += '  [3時点比較 (ファイル名の日時順)]'
+        }
         if ((Get-ZipSafeCount $folderSet) -gt 1) {
             try {
                 Assert-ZipSingleCaptureGroup -SelectedTargets @($checked | ForEach-Object { $_.Tag })

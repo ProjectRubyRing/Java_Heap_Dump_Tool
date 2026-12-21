@@ -1,5 +1,6 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
+. (Join-Path $PSScriptRoot 'SnapshotFileName.ps1')
 Import-Module (Join-Path $PSScriptRoot 'Java8JhatRunner.psm1') -Scope Local
 
 function Get-LauncherSafeCount {
@@ -311,8 +312,30 @@ function Test-LauncherParameters {
                 }
             }
 
+            $isDatedTriple = $false
+            if ((Get-LauncherSafeCount $allFiles) -eq 3 -and (Get-LauncherSafeCount $dFiles) -eq 0) {
+                $hprofCnt = 0
+                $tsSet = New-Object 'System.Collections.Generic.HashSet[long]'
+                $allDatedBA = $true
+                foreach ($fp in $allFiles) {
+                    $fn = [System.IO.Path]::GetFileName($fp)
+                    if ($fn -match '\.(hprof|hprof\.gz)$') { $hprofCnt++ }
+                    $fnTs = Resolve-TimestampFromName -FileName $fn
+                    if ($null -eq $fnTs -or ($fn -notmatch '(?i)(before|after)') -or (-not $tsSet.Add($fnTs.Ticks))) {
+                        $allDatedBA = $false
+                        break
+                    }
+                }
+                if ($allDatedBA -and ($hprofCnt -eq 0 -or $hprofCnt -eq 3)) {
+                    $isDatedTriple = $true
+                }
+            }
+
             $modeLabel = if ((Get-LauncherSafeCount $allFiles) -eq 1) {
                 '単一スナップショット解析'
+            }
+            elseif ($isDatedTriple) {
+                '3時点比較 (ファイル名の日時順)'
             }
             elseif ((Get-LauncherSafeCount $dFiles) -gt 0) {
                 '時系列比較'

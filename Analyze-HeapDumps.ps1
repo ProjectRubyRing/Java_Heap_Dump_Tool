@@ -412,7 +412,16 @@ try {
 Write-Host ("検出された入力スナップショット: {0} 件" -f $inputCount) -ForegroundColor Green
 for ($i = 0; $i -lt $inputCount; $i++) {
     $it = $inputs[$i]
-    $role = if ($it.PairPhase) { "$($it.PairPhase) (元ラベル)" } else { $it.Phase }
+    $role = if ($it.PairPhase) {
+        "$($it.PairPhase) (元ラベル)"
+    }
+    elseif ($it.IsDatedTriple -and $it.FileName -match '(?i)(before|after)') {
+        $origPhase = [Globalization.CultureInfo]::InvariantCulture.TextInfo.ToTitleCase($Matches[1].ToLowerInvariant())
+        if ($origPhase -ne $it.Phase) { "$($it.Phase) (元:$origPhase)" } else { $it.Phase }
+    }
+    else {
+        $it.Phase
+    }
     Write-Host ("  [{0}] ({1,-6}) [{2,-9}] {3}" -f ($i + 1), $role, $it.SourceType, $it.FileName)
 }
 
@@ -531,13 +540,14 @@ $conflict = ''
 $datedPair = $inputCount -eq 2 -and $inputs[0].PairPhase -and $inputs[0].HasFileNameTimestamp -and $inputs[1].HasFileNameTimestamp
 if ($inputs[0].IsDatedTriple -or $datedPair) {
     $names = @()
+    $conflicts = New-Object System.Collections.Generic.List[string]
     $lastAcquired = $null
     for ($j = 0; $j -lt $inputCount; $j++) {
         $point = $snapshotList[$j]
         if ($point.HasAcquisitionTimestamp) {
             if ($null -ne $lastAcquired -and $lastAcquired -ge $point.AcquisitionTimestampUtc) {
                 $source = if ($point.SourceType -eq 'HPROF') { 'HPROF ヘッダー' } else { 'マニフェスト' }
-                $conflict = ("{0} の採取時刻（{1:o} → {2:o}）と順序が一致しないため、ファイル名の日時を優先しました。" -f $source, $lastAcquired, $point.AcquisitionTimestampUtc)
+                $conflicts.Add(("{0} の採取時刻（{1:o} → {2:o}）と順序が一致しないため、ファイル名の日時を優先しました。" -f $source, $lastAcquired, $point.AcquisitionTimestampUtc))
             }
             $lastAcquired = $point.AcquisitionTimestampUtc
         }
@@ -549,9 +559,12 @@ if ($inputs[0].IsDatedTriple -or $datedPair) {
             $names += $(if ($zipInputByPath.ContainsKey($point.FilePath)) { $zipInputByPath[$point.FilePath] } else { $point.FileName })
         }
     }
-    if ($conflict) { Write-Warning $conflict }
+    if ($conflicts.Count -gt 0) {
+        $conflict = [string]::Join(' ', $conflicts.ToArray())
+        Write-Warning $conflict
+    }
     if (-not $datedPair) {
-        $orderNote = "ファイル名の日時順に3時点を比較しました。During は2回目の計測で、負荷のピークとは限りません。$($names -join ' → ')。$conflict"
+        $orderNote = "ファイル名の日時順に3時点を比較しました（During は2回目の計測であり、負荷のピークとは限りません）。対象順: $($names -join ' → ')。$conflict"
     }
 }
 if ($inputCount -eq 2 -and $inputs[0].PairPhase) {

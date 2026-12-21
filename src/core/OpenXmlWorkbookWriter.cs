@@ -77,6 +77,17 @@ namespace JavaHeapDumpTool
         }
     }
 
+    internal struct XlsxCellEntry
+    {
+        public long Key;
+        public int Seq;
+        public int Row;
+        public int Col;
+        public object Value;
+        public string Formula;
+        public XlsxCellStyle Style;
+    }
+
     public class XlsxSheet
     {
         public string Name;
@@ -88,7 +99,10 @@ namespace JavaHeapDumpTool
         public Dictionary<int, double> RowHeights;
         public List<string> MergedRanges;
         public List<XlsxChartSpec> Charts;
-        internal SortedDictionary<long, XlsxCell> Cells;
+        internal List<XlsxCellEntry> CellList;
+        private long _lastCellKey;
+        private bool _cellsSorted;
+        private bool _hasDuplicates;
 
         public XlsxSheet(string name, string tabColorHex)
         {
@@ -98,7 +112,10 @@ namespace JavaHeapDumpTool
             RowHeights = new Dictionary<int, double>();
             MergedRanges = new List<string>();
             Charts = new List<XlsxChartSpec>();
-            Cells = new SortedDictionary<long, XlsxCell>();
+            CellList = new List<XlsxCellEntry>(256);
+            _lastCellKey = -1;
+            _cellsSorted = true;
+            _hasDuplicates = false;
         }
 
         internal static string SanitizeSheetName(string name)
@@ -117,13 +134,68 @@ namespace JavaHeapDumpTool
             return s.Length == 0 ? "Sheet" : s;
         }
 
+        private void AddEntry(int row, int col, object value, string formula, XlsxCellStyle style)
+        {
+            long key = ((long)row << 20) | (uint)col;
+            int count = CellList.Count;
+            if (count > 0)
+            {
+                if (key == _lastCellKey)
+                {
+                    XlsxCellEntry updated = CellList[count - 1];
+                    updated.Value = value;
+                    updated.Formula = formula;
+                    updated.Style = style;
+                    CellList[count - 1] = updated;
+                    return;
+                }
+                if (key < _lastCellKey)
+                {
+                    _cellsSorted = false;
+                    _hasDuplicates = true;
+                }
+            }
+            CellList.Add(new XlsxCellEntry
+            {
+                Key = key,
+                Seq = count,
+                Row = row,
+                Col = col,
+                Value = value,
+                Formula = formula,
+                Style = style
+            });
+            if (_cellsSorted) _lastCellKey = key;
+        }
+
+        internal List<XlsxCellEntry> PrepareSortedCells()
+        {
+            if (_cellsSorted && !_hasDuplicates) return CellList;
+            CellList.Sort(delegate(XlsxCellEntry a, XlsxCellEntry b)
+            {
+                int c = a.Key.CompareTo(b.Key);
+                return c != 0 ? c : a.Seq.CompareTo(b.Seq);
+            });
+            int write = 0;
+            int n = CellList.Count;
+            for (int i = 0; i < n; i++)
+            {
+                if (i + 1 < n && CellList[i].Key == CellList[i + 1].Key) continue; // Keep last write
+                CellList[write++] = CellList[i];
+            }
+            if (write < n) CellList.RemoveRange(write, n - write);
+            _cellsSorted = true;
+            _hasDuplicates = false;
+            _lastCellKey = write > 0 ? CellList[write - 1].Key : -1;
+            return CellList;
+        }
+
         public void SetCell(int row, int col, object value, XlsxCellStyle style)
         {
             if (row < 1 || row > 1048576) throw new ArgumentOutOfRangeException("row");
             if (col < 1 || col > 16384) throw new ArgumentOutOfRangeException("col");
             if ((int)style < 0 || (int)style > (int)XlsxCellStyle.BoldLabel) style = XlsxCellStyle.Normal;
-            long key = ((long)row << 20) | (uint)col;
-            Cells[key] = new XlsxCell { Row = row, Col = col, Value = value, Style = style };
+            AddEntry(row, col, value, null, style);
         }
 
         public void SetFormula(int row, int col, string formula, XlsxCellStyle style)
@@ -131,8 +203,7 @@ namespace JavaHeapDumpTool
             if (row < 1 || row > 1048576) throw new ArgumentOutOfRangeException("row");
             if (col < 1 || col > 16384) throw new ArgumentOutOfRangeException("col");
             if ((int)style < 0 || (int)style > (int)XlsxCellStyle.BoldLabel) style = XlsxCellStyle.Normal;
-            long key = ((long)row << 20) | (uint)col;
-            Cells[key] = new XlsxCell { Row = row, Col = col, Formula = formula, Style = style };
+            AddEntry(row, col, null, formula, style);
         }
 
         public void SetColumnWidth(int col, double width)
@@ -190,8 +261,39 @@ namespace JavaHeapDumpTool
             return false;
         }
 
+        private static readonly string[] ColLetterCache = BuildColLetterCache();
+        private static readonly string[] StyleIdStrings = BuildStyleIdStrings();
+
+        private static string[] BuildColLetterCache()
+        {
+            string[] arr = new string[257];
+            char[] buf = new char[4];
+            for (int col = 1; col <= 256; col++)
+            {
+                int c = col;
+                int pos = 4;
+                while (c > 0)
+                {
+                    int rem = (c - 1) % 26;
+                    buf[--pos] = (char)('A' + rem);
+                    c = (c - 1) / 26;
+                }
+                arr[col] = new string(buf, pos, 4 - pos);
+            }
+            return arr;
+        }
+
+        private static string[] BuildStyleIdStrings()
+        {
+            int count = (int)XlsxCellStyle.BoldLabel + 1;
+            string[] arr = new string[count];
+            for (int i = 0; i < count; i++) arr[i] = i.ToString(CultureInfo.InvariantCulture);
+            return arr;
+        }
+
         public static string ToColLetter(int col)
         {
+            if (col >= 1 && col <= 256) return ColLetterCache[col];
             StringBuilder sb = new StringBuilder();
             int c = col;
             while (c > 0)
@@ -206,6 +308,53 @@ namespace JavaHeapDumpTool
         public static string ToCellRef(int row, int col)
         {
             return ToColLetter(col) + row.ToString(CultureInfo.InvariantCulture);
+        }
+
+        // Fast native normalization for Excel COM Value2 bulk writes (avoids PowerShell loop overhead).
+        public static object[,] NormalizeComMatrix(object[,] matrix)
+        {
+            if (matrix == null) return null;
+            int rows = matrix.GetLength(0);
+            int cols = matrix.GetLength(1);
+            object[,] clean = new object[rows, cols];
+            for (int r = 0; r < rows; r++)
+            {
+                for (int c = 0; c < cols; c++)
+                {
+                    object v = matrix[r, c];
+                    if (v == null) continue;
+                    if (v is string || v is double || v is int || v is bool)
+                    {
+                        clean[r, c] = v;
+                        continue;
+                    }
+                    if (v is long) { clean[r, c] = (double)(long)v; continue; }
+                    if (v is float) { clean[r, c] = (double)(float)v; continue; }
+                    if (v is decimal) { clean[r, c] = (double)(decimal)v; continue; }
+                    if (v is ulong) { clean[r, c] = (double)(ulong)v; continue; }
+                    if (v is uint) { clean[r, c] = (double)(uint)v; continue; }
+                    if (v is short) { clean[r, c] = (int)(short)v; continue; }
+                    if (v is ushort) { clean[r, c] = (int)(ushort)v; continue; }
+                    if (v is byte) { clean[r, c] = (int)(byte)v; continue; }
+                    if (v is sbyte) { clean[r, c] = (int)(sbyte)v; continue; }
+                    if (v.GetType().FullName == "System.Management.Automation.PSObject")
+                    {
+                        System.Reflection.PropertyInfo pi = v.GetType().GetProperty("BaseObject");
+                        if (pi != null) v = pi.GetValue(v, null);
+                        if (v is long) v = (double)(long)v;
+                        else if (v is ulong) v = (double)(ulong)v;
+                        else if (v is float) v = (double)(float)v;
+                        else if (v is decimal) v = (double)(decimal)v;
+                        else if (v is uint) v = (double)(uint)v;
+                        else if (v is short) v = (int)(short)v;
+                        else if (v is ushort) v = (int)(ushort)v;
+                        else if (v is byte) v = (int)(byte)v;
+                        else if (v is sbyte) v = (int)(sbyte)v;
+                    }
+                    clean[r, c] = v;
+                }
+            }
+            return clean;
         }
 
         internal static string CleanXmlString(string s)
@@ -550,59 +699,114 @@ namespace JavaHeapDumpTool
             }
 
             w.Write("<sheetData>");
+            List<XlsxCellEntry> cells = sheet.PrepareSortedCells();
+            int cellCount = cells.Count;
             int currentRow = -1;
-            foreach (KeyValuePair<long, XlsxCell> kv in sheet.Cells)
+            string currentRowStr = "";
+            for (int i = 0; i < cellCount; i++)
             {
-                XlsxCell cell = kv.Value;
+                XlsxCellEntry cell = cells[i];
                 if (cell.Row != currentRow)
                 {
                     if (currentRow != -1) w.Write("</row>");
                     currentRow = cell.Row;
+                    currentRowStr = currentRow.ToString(CultureInfo.InvariantCulture);
                     double rh;
                     if (sheet.RowHeights.TryGetValue(currentRow, out rh))
-                        w.Write(string.Format(CultureInfo.InvariantCulture, "<row r=\"{0}\" ht=\"{1:0.##}\" customHeight=\"1\">", currentRow, rh));
+                    {
+                        w.Write("<row r=\"");
+                        w.Write(currentRowStr);
+                        w.Write("\" ht=\"");
+                        w.Write(rh.ToString("0.##", CultureInfo.InvariantCulture));
+                        w.Write("\" customHeight=\"1\">");
+                    }
                     else
-                        w.Write(string.Format("<row r=\"{0}\">", currentRow));
+                    {
+                        w.Write("<row r=\"");
+                        w.Write(currentRowStr);
+                        w.Write("\">");
+                    }
                 }
 
-                string cellRef = ToCellRef(cell.Row, cell.Col);
                 int styleId = (int)cell.Style;
+                string styleStr = (styleId >= 0 && styleId < StyleIdStrings.Length)
+                    ? StyleIdStrings[styleId]
+                    : styleId.ToString(CultureInfo.InvariantCulture);
+
+                w.Write("<c r=\"");
+                w.Write(ToColLetter(cell.Col));
+                w.Write(currentRowStr);
+                w.Write("\" s=\"");
+                w.Write(styleStr);
 
                 if (!string.IsNullOrEmpty(cell.Formula))
                 {
-                    w.Write(string.Format("<c r=\"{0}\" s=\"{1}\"><f>{2}</f></c>",
-                        cellRef, styleId, EscapeXmlText(cell.Formula.TrimStart('='))));
+                    w.Write("\"><f>");
+                    w.Write(EscapeXmlText(cell.Formula.TrimStart('=')));
+                    w.Write("</f></c>");
                 }
                 else if (cell.Value == null)
                 {
-                    w.Write(string.Format("<c r=\"{0}\" s=\"{1}\"/>", cellRef, styleId));
-                }
-                else if (cell.Value is int || cell.Value is long || cell.Value is short || cell.Value is ushort ||
-                         cell.Value is uint || cell.Value is ulong || cell.Value is byte || cell.Value is sbyte || cell.Value is decimal)
-                {
-                    string numStr = Convert.ToString(cell.Value, CultureInfo.InvariantCulture);
-                    w.Write(string.Format(CultureInfo.InvariantCulture, "<c r=\"{0}\" s=\"{1}\"><v>{2}</v></c>", cellRef, styleId, numStr));
-                }
-                else if (cell.Value is double || cell.Value is float)
-                {
-                    double dv = Convert.ToDouble(cell.Value, CultureInfo.InvariantCulture);
-                    if (double.IsNaN(dv) || double.IsInfinity(dv)) dv = 0.0;
-                    w.Write(string.Format(CultureInfo.InvariantCulture, "<c r=\"{0}\" s=\"{1}\"><v>{2}</v></c>", cellRef, styleId, dv));
-                }
-                else if (cell.Value is bool)
-                {
-                    w.Write(string.Format("<c r=\"{0}\" s=\"{1}\" t=\"inlineStr\"><is><t>{2}</t></is></c>",
-                        cellRef, styleId, ((bool)cell.Value) ? "YES" : "NO"));
+                    w.Write("\"/>");
                 }
                 else
                 {
-                    // CleanXmlString removes invalid XML characters and applies Excel's cell length
-                    // limit; escape the cleaned text without cleaning it a second time.
-                    string txt = CleanXmlString(Convert.ToString(cell.Value, CultureInfo.InvariantCulture));
-                    // Written in parts so a long path is not copied once more into a formatted string.
-                    w.Write(string.Format("<c r=\"{0}\" s=\"{1}\" t=\"inlineStr\"><is><t xml:space=\"preserve\">", cellRef, styleId));
-                    w.Write(EscapeCleanXmlText(txt));
-                    w.Write("</t></is></c>");
+                    object val = cell.Value;
+                    string strVal = val as string;
+                    if (strVal != null)
+                    {
+                        string txt = CleanXmlString(strVal);
+                        w.Write("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+                        w.Write(EscapeCleanXmlText(txt));
+                        w.Write("</t></is></c>");
+                    }
+                    else if (val is double)
+                    {
+                        double dv = (double)val;
+                        if (double.IsNaN(dv) || double.IsInfinity(dv)) dv = 0.0;
+                        w.Write("\"><v>");
+                        w.Write(dv.ToString(CultureInfo.InvariantCulture));
+                        w.Write("</v></c>");
+                    }
+                    else if (val is long)
+                    {
+                        w.Write("\"><v>");
+                        w.Write(((long)val).ToString(CultureInfo.InvariantCulture));
+                        w.Write("</v></c>");
+                    }
+                    else if (val is int)
+                    {
+                        w.Write("\"><v>");
+                        w.Write(((int)val).ToString(CultureInfo.InvariantCulture));
+                        w.Write("</v></c>");
+                    }
+                    else if (val is float)
+                    {
+                        double dv = (float)val;
+                        if (double.IsNaN(dv) || double.IsInfinity(dv)) dv = 0.0;
+                        w.Write("\"><v>");
+                        w.Write(dv.ToString(CultureInfo.InvariantCulture));
+                        w.Write("</v></c>");
+                    }
+                    else if (val is short || val is ushort || val is uint || val is ulong || val is byte || val is sbyte || val is decimal)
+                    {
+                        w.Write("\"><v>");
+                        w.Write(Convert.ToString(val, CultureInfo.InvariantCulture));
+                        w.Write("</v></c>");
+                    }
+                    else if (val is bool)
+                    {
+                        w.Write("\" t=\"inlineStr\"><is><t>");
+                        w.Write(((bool)val) ? "YES" : "NO");
+                        w.Write("</t></is></c>");
+                    }
+                    else
+                    {
+                        string txt = CleanXmlString(Convert.ToString(val, CultureInfo.InvariantCulture));
+                        w.Write("\" t=\"inlineStr\"><is><t xml:space=\"preserve\">");
+                        w.Write(EscapeCleanXmlText(txt));
+                        w.Write("</t></is></c>");
+                    }
                 }
             }
             if (currentRow != -1) w.Write("</row>");

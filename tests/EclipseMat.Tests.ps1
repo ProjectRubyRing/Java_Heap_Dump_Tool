@@ -164,6 +164,28 @@ try {
             $row.c[6].InnerText -eq '3' -and $row.c[7].InnerText -eq '-2') 'MAT workbook shows all three measurements and both differences'
     }
 
+    # Regression: MergeSeries keeps sub-0.01MB non-zero precision and preserves valid DuringDisplay when interval 2 has N/A.
+    $m1 = New-Object JavaHeapDumpTool.EclipseMatComparisonResult
+    $m1.Status = 'Success'; $m1.HasData = $true; $m1.BeforeHprofFile = 'b.hprof'; $m1.AfterHprofFile = 'd.hprof'; $m1.ExecutionSeconds = 1.5
+    $d1 = New-Object JavaHeapDumpTool.EclipseMatMetricDelta
+    $d1.MetricName = 'Objects'; $d1.Unit = '件'; $d1.BeforeDisplay = '100'; $d1.AfterDisplay = '150'; $d1.DeltaDisplay = '+50'; $d1.ChangePercentDisplay = '+50.0%'
+    $m1.OverviewDeltas.Add($d1)
+    $c1 = New-Object JavaHeapDumpTool.EclipseMatComponentItem
+    $c1.Category = 'Top Component'; $c1.DetailNote = 'Retained Heap (MAT)'; $c1.ComponentName = 'example.Small'
+    $c1.HasBefore = $true; $c1.BeforeBytes = 1024; $c1.HasAfter = $true; $c1.AfterBytes = 2048; $c1.HasDelta = $true; $c1.DeltaBytes = 1024
+    $m1.Components.Add($c1)
+
+    $m2 = New-Object JavaHeapDumpTool.EclipseMatComparisonResult
+    $m2.Status = 'PartialSuccess'; $m2.HasData = $true; $m2.BeforeHprofFile = 'd.hprof'; $m2.AfterHprofFile = 'a.hprof'; $m2.ExecutionSeconds = 2.5
+    $d2 = New-Object JavaHeapDumpTool.EclipseMatMetricDelta
+    $d2.MetricName = 'Objects'; $d2.Unit = '件'; $d2.BeforeDisplay = 'N/A'; $d2.AfterDisplay = '200'; $d2.DeltaDisplay = 'N/A'; $d2.ChangePercentDisplay = 'N/A'
+    $m2.OverviewDeltas.Add($d2)
+
+    $ms = [JavaHeapDumpTool.EclipseMatReportParser]::MergeSeries($m1, $m2)
+    Assert-Case ($ms.SeriesOverviewRow(0)[2] -eq '150' -and $ms.ExecutionSeconds -eq 4.0) 'MergeSeries preserves valid DuringDisplay when interval 2 has N/A and sums ExecutionSeconds'
+    $smallRow = $ms.SeriesComponentRow(0)
+    Assert-Case ([double]$smallRow[3] -gt 0 -and [double]$smallRow[6] -gt 0 -and [Math]::Abs([double]$smallRow[6] - (1024.0 / 1048576.0)) -lt 1e-9) 'SeriesComponentRow preserves sub-0.01MB non-zero changes without rounding to zero'
+
     # A timed-out ParseHeapDump.bat must not leave MemoryAnalyzer.exe (a child of cmd.exe) running.
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {
         $pidFile = Join-Path $dir 'child.pid'

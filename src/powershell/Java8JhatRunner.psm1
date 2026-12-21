@@ -84,6 +84,8 @@ function Invoke-JhatProcess {
         if (-not $proc.WaitForExit($TimeoutSeconds * 1000)) {
             throw "$([IO.Path]::GetFileName($File)) がタイムアウトしました ($TimeoutSeconds 秒)。"
         }
+        # Ensure redirected stdout/stderr async streams flush before reading ExitCode/output.
+        $proc.WaitForExit()
         if ($proc.ExitCode -ne 0) {
             throw "$([IO.Path]::GetFileName($File)) の実行に失敗しました (終了コード $($proc.ExitCode))。"
         }

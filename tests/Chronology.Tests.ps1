@@ -190,5 +190,31 @@ try {
         ($r.analysisNotes -join ' ') -like '*HPROF ヘッダー*順序が一致しない*') 'three HPROFs retain original header evidence and take the final graph in filename order'
     $r = Invoke-Case 'different-group-hprof' @((New-Entry 'before.txt' Before $before 'same-jvm'),(New-Entry 'same.txt' After $after 'same-jvm'),(New-Entry 'after.hprof' After $after 'another-jvm'))
     Check ($null -eq $r.retentionEvidenceSnapshot) 'same time alone does not associate an unrelated JVM'
+
+    # Space-separated date + time in filenames (e.g. "2026-12-14 09-30-00") for 3-point comparison,
+    # while "20261214 2026" without time separators must NOT false-match a timestamp.
+    . (Join-Path $repo 'src\powershell\SnapshotFileName.ps1')
+    $parsedSpace = Resolve-TimestampFromName -FileName 'heap_after_2026-12-14 09-30-45.hprof'
+    Check ($null -ne $parsedSpace -and $parsedSpace.ToString('yyyyMMddHHmmss') -eq '20261214093045') 'space-separated date and time parses cleanly'
+    Check ($null -eq (Resolve-TimestampFromName -FileName 'heap_after_20261214 2026.txt')) 'space followed by bare year does not false-match a timestamp'
+    $sp1 = 'heap_after_2026-12-14 09-00-00.txt'
+    $sp2 = 'heap_before_2026-12-14 09-30-00.txt'
+    $sp3 = 'heap_after_2026-12-14 10-00-00.txt'
+    Copy-Item -LiteralPath (Join-Path $root 'before.txt') -Destination (Join-Path $root $sp1) -Force
+    Copy-Item -LiteralPath (Join-Path $root 'during.txt') -Destination (Join-Path $root $sp2) -Force
+    Copy-Item -LiteralPath (Join-Path $root 'after.txt') -Destination (Join-Path $root $sp3) -Force
+    $r = Invoke-Case 'space-dated-triple' @(@{path=$sp3},@{path=$sp1},@{path=$sp2})
+    Check ($r.comparisonMode -eq 'TIME_SERIES' -and $r.beforeSnapshot.fileName -eq $sp1 -and
+        $r.duringSnapshot.fileName -eq $sp2 -and $r.afterSnapshot.fileName -eq $sp3) 'space-separated filenames sort into Before / During / After'
+
+    # Two reversed acquisition timestamps in a 3-point dated triple disclose both conflicts.
+    $r = Invoke-Case 'triple-double-conflict' @(
+        @{path=$sp1; timestampUtc='2026-12-14T12:00:00Z'},
+        @{path=$sp2; timestampUtc='2026-12-14T11:00:00Z'},
+        @{path=$sp3; timestampUtc='2026-12-14T10:00:00Z'}
+    )
+    $noteAll = $r.analysisNotes -join ' '
+    Check ($noteAll -like '*2026-12-14T12:00:00*2026-12-14T11:00:00*' -and
+        $noteAll -like '*2026-12-14T11:00:00*2026-12-14T10:00:00*') '3-point triple discloses both timestamp conflicts instead of overwriting the first'
 }
 finally { Remove-Item -LiteralPath $root -Recurse -Force }

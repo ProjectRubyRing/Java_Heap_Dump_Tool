@@ -806,6 +806,37 @@ Test-Case 'perf 配下の heap_before_ / heap_after_ 形式は従来どおり Be
     $its[1].Phase -eq 'After'
 }
 
+$zipCompanionDuring = Join-Path $tmpRoot 'companion_during.zip'
+New-TestZip -ZipPath $zipCompanionDuring -Entries @(
+    @{ Name = 'run03/heap_before_20261214_090000.hprof'; Text = 'B' },
+    @{ Name = 'run03/heap_during_20261214_093000.hprof'; Text = 'D' },
+    @{ Name = 'run03/heap_after_20261214_100000.hprof'; Text = 'A' },
+    @{ Name = 'run03/before_20261214_090000.txt'; Text = 'HB' },
+    @{ Name = 'run03/during_20261214_093000.txt'; Text = 'HD' },
+    @{ Name = 'run03/after_20261214_100000.txt'; Text = 'HA' }
+)
+$foundCompanion = Find-ZipHeapDumpTargets -ZipPath $zipCompanionDuring
+Test-Case '同フォルダに標準 Before/After と同居する During ファイル (HPROF/Histogram) を取りこぼさない' {
+    $its = @($foundCompanion.AllItems)
+    $its.Count -eq 6 -and
+    (@($its | Where-Object { $_.Phase -eq 'During' -and $_.SourceType -eq 'HPROF' }).Count -eq 1) -and
+    (@($its | Where-Object { $_.Phase -eq 'During' -and $_.SourceType -eq 'HISTOGRAM' }).Count -eq 1)
+}
+
+$zipPerfDuring = Join-Path $tmpRoot 'perf_companion_during.zip'
+New-TestZip -ZipPath $zipPerfDuring -Entries @(
+    @{ Name = 'run04/perf/before/heap_before_20261214_090000.hprof'; Text = 'B' },
+    @{ Name = 'run04/perf/during/heap_during_20261214_093000.hprof'; Text = 'D' },
+    @{ Name = 'run04/perf/after/heap_after_20261214_100000.hprof'; Text = 'A' }
+)
+$foundPerfDuring = Find-ZipHeapDumpTargets -ZipPath $zipPerfDuring
+Test-Case 'perf 配下のサブフォルダに分かれた Before / During / After を 1 グループにまとめる' {
+    $foundPerfDuring.Groups.Count -eq 1 -and
+    $foundPerfDuring.Groups[0].BaseDir -eq 'run04/perf' -and
+    (@($foundPerfDuring.AllItems | Where-Object { $_.Phase -eq 'During' }).Count -eq 1) -and
+    @($foundPerfDuring.AllItems).Count -eq 3
+}
+
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" ZIP 機能テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })

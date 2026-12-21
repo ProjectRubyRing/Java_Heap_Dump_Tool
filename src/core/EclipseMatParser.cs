@@ -131,7 +131,13 @@ namespace JavaHeapDumpTool
         public static readonly string[] SeriesComponentHeaders = { "順位", "分類", "コンポーネント / クラス名", "Before (MB)", "During (MB)", "After (MB)", "前半差分 (MB)", "後半差分 (MB)" };
         public string SeriesSubtitle
         {
-            get { return "Before  " + BeforeHprofFile + "  |  During  " + DuringHprofFile + "  |  After  " + AfterHprofFile; }
+            get
+            {
+                string launcher = string.IsNullOrEmpty(LauncherUsed) ? "Batch" : LauncherUsed;
+                return string.Format(CultureInfo.InvariantCulture,
+                    "実行エンジン: Eclipse MAT ({0})  |  Before  {1}  |  During  {2}  |  After  {3}  |  所要時間: {4:0.0}秒",
+                    launcher, BeforeHprofFile, DuringHprofFile, AfterHprofFile, ExecutionSeconds);
+            }
         }
 
         public string[] SeriesOverviewRow(int index)
@@ -143,7 +149,7 @@ namespace JavaHeapDumpTool
 
         private static object Megabytes(long? bytes)
         {
-            return bytes.HasValue ? (object)Math.Round(bytes.Value / 1048576.0, 2) : "N/A";
+            return bytes.HasValue ? (object)(bytes.Value / 1048576.0) : "N/A";
         }
 
         public object[] SeriesComponentRow(int index)
@@ -208,6 +214,10 @@ namespace JavaHeapDumpTool
             RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex NumericEntityRegex = new Regex(@"&#(\d+);", RegexOptions.Compiled);
         private static readonly Regex HexEntityRegex = new Regex(@"&#x([0-9a-fA-F]+);", RegexOptions.Compiled);
+        private static readonly Regex MatClassicBytesRegex = new Regex(@"([\d,]+)\s*\(\d{1,3}(?:\.\d+)?%\)\s*bytes?", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex BlockTagBreakRegex = new Regex(@"</?(p|div|br|li|tr|h[1-6])\b[^>]*>", RegexOptions.Compiled | RegexOptions.IgnoreCase);
+        private static readonly Regex MatAddressSuffixRegex = new Regex(@"\s*@\s*0x[0-9a-fA-F]+\b", RegexOptions.Compiled);
+        private static readonly Regex LeadingIntRegex = new Regex(@"^[\+\-]?[\d,]+", RegexOptions.Compiled);
 
         public static EclipseMatComparisonResult BuildComparison(
             string matInstallPath,
@@ -249,35 +259,37 @@ namespace JavaHeapDumpTool
             List<EclipseMatSuspectItem> beforeSuspects = new List<EclipseMatSuspectItem>();
 
             // 1. Parse Before snapshot reports
+            string beforePhase = late ? "During" : "Before";
             if (!string.IsNullOrEmpty(beforeOverviewZip) && File.Exists(beforeOverviewZip))
             {
-                res.BeforeOverview = ParseSystemOverviewZip(beforeOverviewZip, late ? "During" : "Before", beforeHprofFile, beforeComps);
+                res.BeforeOverview = ParseSystemOverviewZip(beforeOverviewZip, beforePhase, beforeHprofFile, beforeComps);
             }
             if (!string.IsNullOrEmpty(beforeSuspectsZip) && File.Exists(beforeSuspectsZip))
             {
                 beforeSuspects.AddRange(ParseLeakSuspectsZip(beforeSuspectsZip, "試験前 (Before)"));
-                EnsureOverview(ref res, true, beforeHprofFile).ParsedReports.Add("Leak_Suspects");
+                EnsureOverview(ref res, true, beforePhase, beforeHprofFile).ParsedReports.Add("Leak_Suspects");
             }
             if (!string.IsNullOrEmpty(beforeTopComponentsZip) && File.Exists(beforeTopComponentsZip))
             {
                 beforeComps.AddRange(ParseTopComponentsZip(beforeTopComponentsZip, "Top Component"));
-                EnsureOverview(ref res, true, beforeHprofFile).ParsedReports.Add("Top_Components");
+                EnsureOverview(ref res, true, beforePhase, beforeHprofFile).ParsedReports.Add("Top_Components");
             }
 
             // 2. Parse After snapshot reports
+            string afterPhase = early ? "During" : "After";
             if (!string.IsNullOrEmpty(afterOverviewZip) && File.Exists(afterOverviewZip))
             {
-                res.AfterOverview = ParseSystemOverviewZip(afterOverviewZip, early ? "During" : "After", afterHprofFile, afterComps);
+                res.AfterOverview = ParseSystemOverviewZip(afterOverviewZip, afterPhase, afterHprofFile, afterComps);
             }
             if (!string.IsNullOrEmpty(afterSuspectsZip) && File.Exists(afterSuspectsZip))
             {
                 afterSuspects.AddRange(ParseLeakSuspectsZip(afterSuspectsZip, early ? "中間 (During)" : "試験後 (After)"));
-                EnsureOverview(ref res, false, afterHprofFile).ParsedReports.Add("Leak_Suspects");
+                EnsureOverview(ref res, false, afterPhase, afterHprofFile).ParsedReports.Add("Leak_Suspects");
             }
             if (!string.IsNullOrEmpty(afterTopComponentsZip) && File.Exists(afterTopComponentsZip))
             {
                 afterComps.AddRange(ParseTopComponentsZip(afterTopComponentsZip, "Top Component"));
-                EnsureOverview(ref res, false, afterHprofFile).ParsedReports.Add("Top_Components");
+                EnsureOverview(ref res, false, afterPhase, afterHprofFile).ParsedReports.Add("Top_Components");
             }
 
             // 3. Parse two-snapshot comparison reports (suspects2 / compare)
@@ -354,6 +366,7 @@ namespace JavaHeapDumpTool
                 MatInstallPath = first.MatInstallPath, LauncherUsed = first.LauncherUsed,
                 BeforeHprofFile = first.BeforeHprofFile, DuringHprofFile = first.AfterHprofFile, AfterHprofFile = second.AfterHprofFile,
                 BeforeOverview = first.BeforeOverview, DuringOverview = first.AfterOverview, AfterOverview = second.AfterOverview,
+                ExecutionSeconds = first.ExecutionSeconds + second.ExecutionSeconds,
                 HasFirstSuspects2 = first.HasSuspects2Comparison, HasSecondSuspects2 = second.HasSuspects2Comparison,
                 HasSuspects2Comparison = first.HasSuspects2Comparison && second.HasSuspects2Comparison,
                 HasData = first.HasData || second.HasData
@@ -400,7 +413,8 @@ namespace JavaHeapDumpTool
                     }
                     else
                     {
-                        row.DuringDisplay = d.BeforeDisplay;
+                        if (d.BeforeDisplay != "N/A" || row.DuringDisplay == "N/A")
+                            row.DuringDisplay = d.BeforeDisplay;
                         row.AfterDisplay = d.AfterDisplay;
                         row.SecondDeltaDisplay = d.DeltaDisplay;
                         row.SecondRateDisplay = d.ChangePercentDisplay;
@@ -450,19 +464,19 @@ namespace JavaHeapDumpTool
             return Math.Max(Math.Abs(item.DeltaBeforeToDuringBytes ?? 0), Math.Abs(item.DeltaDuringToAfterBytes ?? 0));
         }
 
-        private static EclipseMatSnapshotOverview EnsureOverview(ref EclipseMatComparisonResult res, bool isBefore, string hprofFile)
+        private static EclipseMatSnapshotOverview EnsureOverview(ref EclipseMatComparisonResult res, bool isBefore, string phase, string hprofFile)
         {
             if (isBefore)
             {
                 if (res.BeforeOverview == null)
                 {
-                    res.BeforeOverview = new EclipseMatSnapshotOverview { Phase = "Before", HprofFileName = hprofFile ?? "" };
+                    res.BeforeOverview = new EclipseMatSnapshotOverview { Phase = phase, HprofFileName = hprofFile ?? "" };
                 }
                 return res.BeforeOverview;
             }
             if (res.AfterOverview == null)
             {
-                res.AfterOverview = new EclipseMatSnapshotOverview { Phase = "After", HprofFileName = hprofFile ?? "" };
+                res.AfterOverview = new EclipseMatSnapshotOverview { Phase = phase, HprofFileName = hprofFile ?? "" };
             }
             return res.AfterOverview;
         }
@@ -699,7 +713,7 @@ namespace JavaHeapDumpTool
             if (!item.HasOccupiedBytes)
             {
                 // Eclipse MAT classic format: "occupies 300,312,166 (59.03%) bytes"
-                Match matBytes = Regex.Match(desc, @"([\d,]+)\s*\(\d{1,3}(?:\.\d+)?%\)\s*bytes?", RegexOptions.IgnoreCase);
+                Match matBytes = MatClassicBytesRegex.Match(desc);
                 if (matBytes.Success)
                 {
                     long b;
@@ -1136,7 +1150,7 @@ namespace JavaHeapDumpTool
         {
             if (string.IsNullOrEmpty(html)) return "";
             string noScript = ScriptStyleRegex.Replace(html, " ");
-            string withBreaks = Regex.Replace(noScript, @"</?(p|div|br|li|tr|h[1-6])\b[^>]*>", "\n", RegexOptions.IgnoreCase);
+            string withBreaks = BlockTagBreakRegex.Replace(noScript, "\n");
             string noTags = TagRegex.Replace(withBreaks, " ");
             return DecodeHtmlEntities(noTags);
         }
@@ -1180,7 +1194,7 @@ namespace JavaHeapDumpTool
         {
             if (string.IsNullOrEmpty(name)) return "";
             // Remove trailing "@ 0x7f123456" hex address suffix if present for clean Before/After matching
-            string cleaned = Regex.Replace(name, @"\s*@\s*0x[0-9a-fA-F]+\b", "").Trim();
+            string cleaned = MatAddressSuffixRegex.Replace(name, "").Trim();
             return cleaned;
         }
 
@@ -1189,7 +1203,7 @@ namespace JavaHeapDumpTool
             value = 0;
             if (string.IsNullOrEmpty(text)) return false;
             string s = text.Trim();
-            Match m = Regex.Match(s, @"^[\+\-]?[\d,]+");
+            Match m = LeadingIntRegex.Match(s);
             if (!m.Success) return false;
             string digits = m.Value.Replace(",", "");
             return long.TryParse(digits, NumberStyles.Integer, CultureInfo.InvariantCulture, out value);

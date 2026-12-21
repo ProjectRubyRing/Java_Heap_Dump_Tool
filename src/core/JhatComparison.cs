@@ -67,12 +67,12 @@ namespace JavaHeapDumpTool
     public sealed class JhatComparison
     {
         public const string SheetName = "java8_jhat分析結果";
-        public const string Note = "サイズは jhat の getSize() 推定値。同名クラスは合算。増減は After − Before。個体の生存やリークの判定には使用しません。";
+        public const string Note = "サイズは jhat の getSize() による推定値です。同名クラスは合算し、増減は After − Before で算出します（個々のオブジェクトの生存確認やリーク判定には使用しません）。";
         public static readonly double[] Widths = { 52, 16, 16, 16, 16, 19, 19, 19, 16, 19, 19 };
         private static readonly double[] SeriesWidths = { 52, 16, 16, 16, 16, 16, 16, 16, 19, 19, 19, 19, 19, 16, 16, 19, 19, 19 };
         public double[] ColumnWidths { get { return During == null ? Widths : SeriesWidths; } }
         public string MeasurementNote { get { return During == null ? Note :
-            "前半は Before→During、後半は During→After。サイズは jhat の getSize() 推定値。同名クラスは合算。個体の生存やリークの判定には使用しません。"; } }
+            "前半は Before → During、後半は During → After の差分です。サイズは jhat の getSize() による推定値で、同名クラスは合算します（個々のオブジェクトの生存確認やリーク判定には使用しません）。"; } }
         public string Status { get; set; }
         public string WarningMessage { get; set; }
         public string Version { get; set; }

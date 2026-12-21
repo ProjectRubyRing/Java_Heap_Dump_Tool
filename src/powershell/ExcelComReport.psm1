@@ -261,20 +261,25 @@ function Set-ExcelRangeMatrixSafe {
     if ($rows -le 0 -or $cols -le 0) { return }
 
     # PSObject ラッパーや Int64 (32bit Excel COM で失敗し得る) を正規化した純粋な object[,] を構築
-    $clean = New-Object 'object[,]' $rows, $cols
-    for ($r = 0; $r -lt $rows; $r++) {
-        for ($c = 0; $c -lt $cols; $c++) {
-            $v = $Matrix[$r, $c]
-            if ($null -ne $v -and $v -is [psobject]) {
-                $v = $v.PSObject.BaseObject
+    if (([System.Management.Automation.PSTypeName]'JavaHeapDumpTool.OpenXmlWorkbookWriter').Type -ne $null) {
+        $clean = [JavaHeapDumpTool.OpenXmlWorkbookWriter]::NormalizeComMatrix($Matrix)
+    }
+    else {
+        $clean = New-Object 'object[,]' $rows, $cols
+        for ($r = 0; $r -lt $rows; $r++) {
+            for ($c = 0; $c -lt $cols; $c++) {
+                $v = $Matrix[$r, $c]
+                if ($null -ne $v -and $v -is [psobject]) {
+                    $v = $v.PSObject.BaseObject
+                }
+                if ($v -is [long] -or $v -is [uint64] -or $v -is [float] -or $v -is [decimal] -or $v -is [uint32]) {
+                    $v = [double]$v
+                }
+                elseif ($v -is [int16] -or $v -is [uint16] -or $v -is [byte] -or $v -is [sbyte]) {
+                    $v = [int]$v
+                }
+                $clean[$r, $c] = $v
             }
-            if ($v -is [long] -or $v -is [uint64] -or $v -is [float] -or $v -is [decimal] -or $v -is [uint32]) {
-                $v = [double]$v
-            }
-            elseif ($v -is [int16] -or $v -is [uint16] -or $v -is [byte] -or $v -is [sbyte]) {
-                $v = [int]$v
-            }
-            $clean[$r, $c] = $v
         }
     }
 
@@ -793,7 +798,7 @@ function Export-HeapAnalysisExcelCom {
         Set-ExcelBanner -Sheet $ws01 `
             -Title 'Java ヒープダンプ / メモリリーク分析レポート (エグゼクティブサマリー)' `
             -Subtitle ("対象環境: {0} | 出力日時: {1} | 検出WAR: {2}" -f $Report.EnvironmentName, $Report.GeneratedAtLocal.ToString('yyyy-MM-dd HH:mm:ss'), $warListStr) `
-            -SpanCols 10 -FontName $FontName
+            -SpanCols 11 -FontName $FontName
 
         # KPI カード (Rows 4-5)
         $kpiDefs = @(
@@ -801,7 +806,7 @@ function Export-HeapAnalysisExcelCom {
             @{ C1 = 3; C2 = 4; Label = '総ヒープ純増 (Before→After)'; Value = [JavaHeapDumpTool.ReportText]::HeapGrowthKpi($Report); Verdict = '' },
             @{ C1 = 5; C2 = 6; Label = '試験後 残存率 (Unreclaimed)'; Value = [JavaHeapDumpTool.ReportText]::UnreclaimedKpi($Report); Verdict = $(if ($Report.IsTotalUnreclaimedHigh) { 'CRITICAL' } else { '' }) },
             @{ C1 = 7; C2 = 8; Label = 'WAR/APP領域 純増'; Value = [JavaHeapDumpTool.ReportText]::WarGrowthKpi($Report); Verdict = '' },
-            @{ C1 = 9; C2 = 10; Label = '検出された主要リスク件数'; Value = ("{0} 件 (分析スナップショット: {1})" -f (Get-ComSafeCount $Report.Findings), (Get-ComSafeCount $Report.Snapshots)); Verdict = '' }
+            @{ C1 = 9; C2 = 10; Label = '検出された主要リスク件数'; Value = ("{0} 件 (分析対象: {1} 件)" -f (Get-ComSafeCount $Report.Findings), (Get-ComSafeCount $Report.Snapshots)); Verdict = '' }
         )
         $ws01.Rows.Item(4).RowHeight = 20
         $ws01.Rows.Item(5).RowHeight = 36
@@ -855,7 +860,7 @@ function Export-HeapAnalysisExcelCom {
 
         $notes = [JavaHeapDumpTool.ReportText]::SummaryNotes($Report)
         if ($notes.Length -gt 0) {
-            $noteRng = $ws01.Range('A6:J6')
+            $noteRng = $ws01.Range('A6:K6')
             $noteRng.Merge()
             Set-ExcelCellValueSafe -TargetRange $noteRng -Value (Protect-ExcelCellText $notes)
             $noteFnt = $noteRng.Font; $noteFnt.Name = $FontName; $noteFnt.Size = 9.5; $noteFnt.Color = ConvertTo-ExcelBgrColor '#1F1F1F'
@@ -869,7 +874,7 @@ function Export-HeapAnalysisExcelCom {
 
         # Section 1: Priority Findings
         Set-ExcelSectionBar -Sheet $ws01 -Row 7 -Title '1. 優先して調べる項目と確認方法' -SpanCols 10 -FontName $FontName
-        $fHeaders = @('優先度', '重要度', '分類', '調査対象のクラスなど', '判定の根拠', '', '保持経路 / GC Root (抜粋)', '', '次に確認すること', '')
+        $fHeaders = @('優先度', '重要度', '分類', '調査対象（クラス・モジュール等）', '判定の根拠', '', '保持経路 / GC Root (抜粋)', '', '次に確認すること', '')
         Set-ExcelTableHeader -Sheet $ws01 -Row 8 -Headers $fHeaders -FontName $FontName -RowHeight 24
         $ws01.Range('E8:F8').Merge()
         $ws01.Range('G8:H8').Merge()
@@ -1188,7 +1193,7 @@ function Export-HeapAnalysisExcelCom {
         Write-Host '  -> [Excel 4/9] 04_HPROF_Dominator分析 作成中...' -ForegroundColor Gray
         $hp = $Report.PrimaryHprof
         $sub04 = [JavaHeapDumpTool.ReportText]::DominatorSubtitle($Report)
-        Set-ExcelBanner -Sheet $ws04 -Title 'HPROF Dominator Tree 分析 (Retained Size 上位オブジェクト / 蓄積点 / GC Root経路)' -Subtitle $sub04 -SpanCols 13 -FontName $FontName
+        Set-ExcelBanner -Sheet $ws04 -Title 'HPROF Dominator Tree 分析 (Retained Size 上位オブジェクト / 蓄積点 / GC Root 経路)' -Subtitle $sub04 -SpanCols 13 -FontName $FontName
         Set-ExcelTableHeader -Sheet $ws04 -Row 4 -Headers @(
             '順位', 'Object ID', 'レイヤー', 'Dominator クラス名', 'ClassLoader',
             'Shallow (MB)', 'Retained (MB)', 'ヒープ占有(%)', '蓄積点 (Accumulation Point)',
@@ -1239,7 +1244,7 @@ function Export-HeapAnalysisExcelCom {
         Write-Host '  -> [Excel 5/9] 05_WAR_ClassLoader分析 作成中...' -ForegroundColor Gray
         Set-ExcelBanner -Sheet $ws05 `
             -Title 'JBoss EAP 8.1.9 WAR / ModuleClassLoader・レイヤー・パッケージ別 ヒープ内訳' `
-            -Subtitle 'org.jboss.modules.ModuleClassLoader (deployment.<app>.war) を自動検出し、WAR別メモリ占有とClassLoaderリークを診断します。' `
+            -Subtitle 'org.jboss.modules.ModuleClassLoader (deployment.<app>.war) を自動検出し、WAR 別のメモリ占有と ClassLoader リークを診断します。' `
             -SpanCols 11 -FontName $FontName
 
         $r05 = 4
@@ -1352,8 +1357,8 @@ function Export-HeapAnalysisExcelCom {
         # =====================================================================
         Write-Host '  -> [Excel 6/9] 06_Static保持_コレクション分析 作成中...' -ForegroundColor Gray
         Set-ExcelBanner -Sheet $ws06 `
-            -Title 'Staticフィールド保持 & 肥大化コレクション (Map / List / Set) 分析' `
-            -Subtitle 'WARアプリのStatic変数・シングルトンキャッシュおよび要素数の肥大化したコレクションと保持元GC Rootを一覧表示します。' `
+            -Title 'Static フィールド保持 & 肥大化コレクション (Map / List / Set) 分析' `
+            -Subtitle 'WAR アプリの Static 変数・シングルトンキャッシュおよび要素数が肥大化したコレクションと保持元 GC Root を一覧表示します。' `
             -SpanCols 11 -FontName $FontName
 
         $r06 = 4
@@ -1445,7 +1450,7 @@ function Export-HeapAnalysisExcelCom {
         $r07 = 4
         Set-ExcelSectionBar -Sheet $ws07 -Row $r07 -Title 'A. スレッド / ThreadLocal リーク診断 (Undertow default task-* 等)' -SpanCols 9 -FontName $FontName
         $r07++
-        Set-ExcelTableHeader -Sheet $ws07 -Row $r07 -Headers @('リスク', 'スレッド名', 'Workerスレッド', 'ThreadLocal Key クラス', '保持値(Value) クラス', 'Valueレイヤー', 'Retained (MB)', 'スレッド実行スタック先頭', '診断・対策') -FontName $FontName -RowHeight 24
+        Set-ExcelTableHeader -Sheet $ws07 -Row $r07 -Headers @('リスク', 'スレッド名', 'ワーカースレッド', 'ThreadLocal Key クラス', '保持値（Value）クラス', '値のレイヤー', 'Retained (MB)', 'スレッド実行スタック先頭', '診断・対策') -FontName $FontName -RowHeight 24
         $r07++
         $nTl = if ($null -ne $hp) { Get-ComSafeCount $hp.ThreadLocals } else { 0 }
         if ($nTl -gt 0) {
@@ -1820,17 +1825,20 @@ function Export-HeapAnalysisExcelCom {
             Set-ExcelSectionBar -Sheet $wsJhat -Row 11 -Title $jhat.Section -SpanCols $jhatColumns -FontName $FontName
             Set-ExcelTableHeader -Sheet $wsJhat -Row 12 -Headers $jhat.ClassHeaders -FontName $FontName -RowHeight 28
             $classes = $jhat.ClassRows.Clone()
-            for ($i = 0; $i -lt $classes.GetLength(0); $i++) {
-                $classes[$i, 0] = Protect-ExcelCellText $classes[$i, 0]
+            $classCount = $classes.GetLength(0)
+            $lastRow = 12 + $classCount
+            if ($classCount -gt 0) {
+                for ($i = 0; $i -lt $classCount; $i++) {
+                    $classes[$i, 0] = Protect-ExcelCellText $classes[$i, 0]
+                }
+                $classRange = Write-ExcelBulkMatrix -Sheet $wsJhat -StartRow 13 -StartCol 1 -Matrix $classes -FontName $FontName
+                Release-ComObjectSafe $classRange
+                $numbers = if ($isSeries) { "D13:R$lastRow" } else { "C13:K$lastRow" }
+                $rates = if ($isSeries) { "N13:O$lastRow" } else { "I13:I$lastRow" }
+                $rNum = $wsJhat.Range($numbers); $rNum.NumberFormat = '#,##0'; Release-ComObjectSafe $rNum
+                $rRat = $wsJhat.Range($rates); $rRat.NumberFormat = '0.0%'; Release-ComObjectSafe $rRat
+                Set-ExcelZebraShading -Sheet $wsJhat -StartRow 13 -EndRow $lastRow -LastCol $jhatColumns
             }
-            $lastRow = 12 + $classes.GetLength(0)
-            $classRange = Write-ExcelBulkMatrix -Sheet $wsJhat -StartRow 13 -StartCol 1 -Matrix $classes -FontName $FontName
-            Release-ComObjectSafe $classRange
-            $numbers = if ($isSeries) { "D13:R$lastRow" } else { "C13:K$lastRow" }
-            $rates = if ($isSeries) { "N13:O$lastRow" } else { "I13:I$lastRow" }
-            $wsJhat.Range($numbers).NumberFormat = '#,##0'
-            $wsJhat.Range($rates).NumberFormat = '0.0%'
-            Set-ExcelZebraShading -Sheet $wsJhat -StartRow 13 -EndRow $lastRow -LastCol $jhatColumns
             Set-ExcelColumnWidths -Sheet $wsJhat -Widths $jhat.ColumnWidths
             Set-ExcelSheetPrintAndView -Excel $excel -Sheet $wsJhat -TabColorHex '#35736B' -FreezeRow 12 -FreezeCol 1 -FilterHeaderRow 12 -FilterLastCol $jhatColumns -FilterLastRow $lastRow
         }

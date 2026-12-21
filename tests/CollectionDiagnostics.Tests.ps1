@@ -266,6 +266,18 @@ try {
     Check (@($full.OversizedCollections | Where-Object { -not $_.HasRetainedBytes }).Count -eq 0) 'Full mode marks retained sizes as measured'
     Check (@($stream.OversizedCollections | Where-Object { $_.HasRetainedBytes }).Count -eq 0) 'Streaming does not present retained sizes as measured'
 
+    # Regression: real HPROF OversizedCollections must populate OwnerHolderClassName so CollectionOwnerPoints
+    # is awarded in LeakAnalyzer, and 0-instance static-holder classes get a GC Root sample path.
+    $chmFull = (Get-ById $full ([CollectionHprofFixture]::CHM_WITH_CELLS))[0]
+    Check ($chmFull.OwnerClassName -eq 'fixture.Holder.static s0' -and $chmFull.OwnerHolderClassName -eq 'fixture.Holder') 'Full mode exposes bare OwnerHolderClassName alongside field-qualified OwnerClassName'
+    Check ($full.ClassSampleGcRootPaths.ContainsKey('fixture.Holder') -and $full.ClassSampleGcRootPaths['fixture.Holder'] -like '*fixture.Holder*') '0-instance static-holder class gets a GC Root sample path'
+    $snapSingle = [JavaHeapDumpTool.HistogramParser]::FromHprofResult($full)
+    $snapList = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
+    $snapList.Add($snapSingle)
+    $repSingle = [JavaHeapDumpTool.LeakAnalyzer]::AnalyzeSnapshots($snapList, (New-Object JavaHeapDumpTool.ScoringOptions))
+    $holderSus = @($repSingle.LeakSuspects | Where-Object { $_.ClassName -eq 'fixture.Holder' })
+    Check ($holderSus.Count -eq 1 -and $holderSus[0].ScoreBreakdown.CollectionOwnerPoints -eq 12) 'real HPROF collection owner receives CollectionOwnerPoints'
+
     # Sheet 06 shows N/A, not a measured 0, for values that were not measured (OpenXML report).
     Add-Type -AssemblyName System.IO.Compression.FileSystem
     $config = Join-Path $work 'config.json'
