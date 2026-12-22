@@ -22,6 +22,32 @@ namespace JavaHeapDumpTool
         public long Bytes { get; private set; }
         public int ClassCount { get { return Classes.Count; } }
 
+        // jhat writes JVM names: "[B", "[Ljava.lang.String;". Classes of the same name are added up.
+        internal Stats StatsOf(string formattedName)
+        {
+            if (_byName == null)
+            {
+                _byName = new Dictionary<string, Stats>(StringComparer.Ordinal);
+                foreach (KeyValuePair<string, Stats> kv in Classes)
+                {
+                    string name = ClassClassifier.FormatJvmClassName(kv.Key);
+                    Stats sum;
+                    _byName.TryGetValue(name, out sum);
+                    sum.Count += kv.Value.Count;
+                    sum.Bytes += kv.Value.Bytes;
+                    sum.Largest = Math.Max(sum.Largest, kv.Value.Largest);
+                    _byName[name] = sum;
+                }
+            }
+            Stats found;
+            _byName.TryGetValue(formattedName, out found);
+            return found;
+        }
+
+        internal IEnumerable<string> FormattedNames { get { StatsOf(""); return _byName.Keys; } }
+        internal long CountOf(string formattedName) { return StatsOf(formattedName).Count; }
+        private Dictionary<string, Stats> _byName;
+
         private static long Number(string value)
         {
             return long.Parse(value, NumberStyles.None, CultureInfo.InvariantCulture);

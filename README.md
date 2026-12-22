@@ -41,6 +41,9 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
    - 既定は **Microsoft Excel COM (`-ExcelEngine Com`)** により、2次元配列一括書き込みで高速出力（ネイティブ折れ線/棒グラフ、データバー、リスク色分け、ウィンドウ枠固定、オートフィルタ、印刷設定付き、`try/finally` で `EXCEL.EXE` 残留ゼロ）。
    - Excel 未導入サーバ・CI 検証向けに純粋 .NET OpenXML エンジン (`-ExcelEngine OpenXml` / `-ExcelEngine Auto`) も同梱。
 
+5. **Eclipse MAT・jhat の図解と、容疑対象の前後比較図**
+   - MAT または jhat を指定すると、それぞれの結果を図で示すシートと、**容疑対象に何が入っているかを試験前後で並べた図**を追加します（[図の読み方](#mat--jhat-の図解と容疑対象の前後比較)）。
+
 ---
 
 ## ディレクトリ構成
@@ -57,8 +60,18 @@ Java_Heap_Dump_Tool/
 │   │   ├── HistogramParser.cs           # C# 5.0 GC.class_histogram 解析・時系列比較・リークスコアリング
 │   │   ├── JhatComparison.cs            # jhat 集計の検証、クラス別差分、両 Excel 出力方式の共通データ
 │   │   ├── EclipseMatParser.cs          # Eclipse MAT のレポート ZIP 解析
+│   │   ├── EclipseMatSuspectDetails.cs  # MAT の容疑ページから GC Root までの経路・溜まっているクラス・保持元を取得
+│   │   ├── HeapObjectReader.cs          # HPROF 内のオブジェクトを ID で読み出す索引
+│   │   ├── HeapContentInspector.cs      # コレクションの中身・フィールド値の読み取りと伏せ字
+│   │   ├── SuspectDeepDive.cs           # 容疑対象の選定と、前後の中身の照合
 │   │   ├── OpenXmlWorkbookWriter.cs     # C# 5.0 純粋 .NET OpenXML (.xlsx) + グラフ生成エンジン
-│   │   └── OpenXmlReportBuilder.cs      # OpenXML レポート生成
+│   │   ├── OpenXmlDrawing.cs            # 図形 (箱・矢印・文字) の OpenXML 出力
+│   │   ├── OpenXmlReportBuilder.cs      # OpenXML レポート生成
+│   │   ├── FigureReportBuilder.cs       # 図解シートの追加 (Excel COM と OpenXML で共通)
+│   │   ├── FigureSheet.cs               # 図解シート共通のレイアウト・配色・グラフ
+│   │   ├── MatFigureSheet.cs            # MAT図解 シート
+│   │   ├── JhatFigureSheet.cs           # jhat図解 シート
+│   │   └── SuspectFigureSheet.cs        # 容疑対象_前後比較図 シート
 │   ├── java/
 │   │   └── QueryListener.java           # jhat の解析モデルから HTTP を介さず集計値を出力
 │   └── powershell/
@@ -70,6 +83,7 @@ Java_Heap_Dump_Tool/
 │       ├── HprofComparison.ps1          # 補助解析用の HPROF 選択・gzip 展開
 │       ├── Java8JhatRunner.psm1         # JDK 8 の検出、jhat の実行、一時ファイルの削除
 │       ├── EclipseMatRunner.psm1        # Eclipse MAT の実行とレポート収集
+│       ├── SuspectDeepDive.psm1         # 容疑対象の前後比較の実行、gzip 展開、一時ファイルの削除
 │       ├── ExcelComReport.psm1          # Microsoft Excel COM レポート出力 (既定)
 │       └── OpenXmlReport.psm1           # OpenXML フォールバック出力モジュール
 ├── scripts/
@@ -96,6 +110,8 @@ Java_Heap_Dump_Tool/
     ├── ZipInputDiscovery.Tests.ps1      # ZIP 自動認識・選択ダイアログ・E2E 検証テスト (JDK・Excel 不要)
     ├── EclipseMat.Tests.ps1             # Eclipse MAT の2時点・3時点比較およびパース検証
     ├── Java8Jhat.Tests.ps1              # jhat の集計・警告・実行・Excel 出力の確認
+    ├── SuspectFigures.Tests.ps1         # MAT・jhat の図解、容疑対象の前後比較、伏せ字の検証 (JDK・MAT・Excel 不要)
+    ├── java/HeldCollections.java        # 実 JVM の各種コレクションを照合するためのダンプ生成 (-JavaHome 指定時)
     ├── CaptureCommand.Tests.ps1         # ECS 取得コマンドの構築・失敗処理の検証
     └── LauncherDialog.Tests.ps1         # .bat 起動・GUI 実行設定ランチャーダイアログ検証テスト (JDK・Excel 不要)
 ```
@@ -128,6 +144,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\GraphRetention.Tests.ps1      #
 powershell -ExecutionPolicy Bypass -File .\tests\CollectionDiagnostics.Tests.ps1 # 肥大化コレクションの要素数・容量・N/A 表示を確認
 powershell -ExecutionPolicy Bypass -File .\tests\RootPathAndNames.Tests.ps1    # GC Root 最短経路・フレーム表示・WAR 名の解決を確認
 powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      # ECS取得コマンドの構築と失敗処理をAWS接続なしで確認
+powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      # MAT・jhat の図解と容疑対象の前後比較を確認
 ```
 
 ### 2. GUI ダイアログから起動して分析する（ダブルクリックで実行）
@@ -432,6 +449,9 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
 | 9 | `09_分析ガイド・凡例` | Shallow / Retained Size・残存率・GC Root 最短経路の読み方と、JBoss / ECS 環境での確認手順 |
 | 任意 | `10_Eclipse_MAT分析結果` | Eclipse MAT の概要・リーク容疑・上位コンポーネント比較 |
 | 任意 | `java8_jhat分析結果` | Java 8 jhat のオブジェクト数、サイズ、GC Root 数、クラスごとの前後差分 |
+| 任意 | `MAT図解` | MAT の結果の図。容疑がヒープに占める割合、GC Root から蓄積点までの経路、溜まっているオブジェクト、保持元ごとの前後の保持量 |
+| 任意 | `jhat図解` | jhat の結果の図。クラス別の合計サイズと件数の前後比較、試験後に残った件数と解放された件数 |
+| 任意 | `容疑対象_前後比較図` | 疑いのある対象ごとに、何が入っているかを試験前後で並べた図と表 |
 
 ---
 
@@ -470,6 +490,36 @@ powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      #
   - `GC.heap_dump` はヒープ使用量と同程度のディスク空き容量を一時消費し、数秒〜数十秒の STW が発生します。本番トラフィックのない性能試験環境・またはターゲットグループから切り離したタスクで実行し、`ephemeralStorage` の余裕を確保してください。
 - **`.hprof.gz` の読み込みで "heap dump end record (0x2C) is missing" 等の EOF エラーになる場合:**
   - `jcmd GC.heap_dump -gz` の出力は複数の gzip メンバーを連結した形式（マルチメンバー）になることがあり、Windows PowerShell 5.1（.NET Framework）の `GZipStream` は先頭メンバーしか展開できません。末尾メンバーの CRC / サイズ検証で弾かれるか、途中で EOF になります。採取は `-gz` なし（非圧縮）にするか、外部で展開してから `.hprof` を渡してください。
+
+## MAT / jhat の図解と、容疑対象の前後比較
+
+Eclipse MAT（`-EclipseMatPath`）または Java 8 jhat（`-Java8Path`）の結果があると、既存シートの後ろに図解シートを追加します。Excel COM と OpenXML のどちらでも同じ図になります。`-NoCharts` または `report.includeCharts: false` では追加しません。
+
+| シート | 分かること |
+|---|---|
+| `MAT図解` | 容疑がヒープの何 % を占めるか、どの GC Root からどのフィールドを通って保持されているか、そこに何が溜まっているか、保持元ごとの保持量が前後でどう変わったか |
+| `jhat図解` | どのクラスが何件・何 MB 増えたか、試験後にどれだけ残り、どれだけ解放されたか |
+| `容疑対象_前後比較図` | 容疑対象（例: `OrderCache.ORDERS`）に **何が入っているか** を Before / During / After で左右に並べたもの |
+
+**`容疑対象_前後比較図` の読み方**
+
+- 左から右へ時点が進みます。データは「どの時点で最初に現れたか」で段に分け、残存・消失・新規の件数を矢印に書きます。3 点比較では、試験中に入ったデータが試験後も残っているかを確認できます。
+- 段ごとに、キーの形（`ORD-#`）、値の型、実際に入っている 1 件の例を示します。例は同じキーの項目を各時点で並べ、値が変わった項目があればそれを優先します。変わった値はオレンジです。
+- 図の下に、クラス別の容量と件数、キーの形ごとの件数、項目の例、保持元のほかのフィールド（上限設定など）の前後比較を表で示します。
+- 対象は、MAT の容疑、jhat と本ツールの分析で増えたクラスの保持元、前後で中身が増えた static フィールド・ThreadLocal から選びます。リークの確定ではなく、既存のリークスコアと総合判定は変わりません。
+- 件数・値・容量は同じ HPROF から直接読み取ります。容量は保持元からたどれるオブジェクトの合計で、ほかと共有する分も含むため、MAT の Retained Heap とは一致しません。
+- HPROF が必要です。1 件だけの入力では、その時点の中身を表示します。1 つのコレクションが 100 万件を超える場合は 1 件ずつの照合を行わず、件数と種類だけを比較します。
+
+**実データの表示**
+
+このシートには、ヒープに入っていたキーや値の一部がそのまま載ります。レポートを共有する前に内容を確認してください。`password`・`token`・`sessionId` など機密情報を示す名前の値や、セッション ID のような生成された文字列は伏せ、文字列は先頭 40 文字までにしています。氏名やメールアドレスなど、名前から判断できない個人情報は伏せません。値を一切載せない場合は `hidden` を指定してください。JSON サマリーには値を出力しません。
+
+| 設定 JSON のキー | 既定値 | 説明 |
+|---|---|---|
+| `analysis.topSuspectDetails` | `5` | 前後比較する容疑対象の数。`0` で `容疑対象_前後比較図` を作りません |
+| `report.suspectValueDisplay` | `masked` | `masked`: 機密情報らしい値を伏せて表示 / `hidden`: 値を表示せず、型・長さ・件数だけを表示 |
+
+検証には `.\tests\SuspectFigures.Tests.ps1` を使用します。`-JavaHome` に JDK 8 以降を指定すると、実際の JVM が作る 32 種類のコレクションも照合します。
 
 ## Java 8 jhat による試験前後比較
 

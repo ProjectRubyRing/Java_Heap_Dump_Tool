@@ -297,6 +297,8 @@ namespace JavaHeapDumpTool
             if (report.JhatResult != null && report.JhatResult.HasData)
                 BuildJhatSheet(wb, report.JhatResult);
 
+            if (includeCharts) FigureReportBuilder.AddSheets(wb, report);
+
             wb.Save(outputPath);
         }
 

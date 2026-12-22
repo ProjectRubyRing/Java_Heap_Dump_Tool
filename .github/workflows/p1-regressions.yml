@@ -33,7 +33,8 @@ jobs:
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1',
             '.\tests\EclipseMat.Tests.ps1',
-            '.\tests\ReportBoundaries.Tests.ps1'
+            '.\tests\ReportBoundaries.Tests.ps1',
+            '.\tests\SuspectFigures.Tests.ps1'
           )) {
             Write-Host "Running $test"
             & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test
@@ -84,7 +85,8 @@ jobs:
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1',
             '.\tests\EclipseMat.Tests.ps1',
-            '.\tests\ReportBoundaries.Tests.ps1'
+            '.\tests\ReportBoundaries.Tests.ps1',
+            '.\tests\SuspectFigures.Tests.ps1'
           )) {
             Write-Host "Running $test"
             & $testHost -NoProfile -NonInteractive -ExecutionPolicy Bypass -File $test
@@ -108,7 +110,15 @@ jobs:
       - uses: actions/setup-java@v4
         with:
           distribution: temurin
-          java-version: '8'
+          # The last one becomes JAVA_HOME.
+          java-version: |
+            21
+            8
       - name: Offline jhat comparison on PowerShell 7
         shell: pwsh
         run: ./tests/Java8Jhat.Tests.ps1 -Java8Path "$env:JAVA_HOME/bin/java"
+      - name: Figures and contents of suspects with the collections of JDK 8 and 21
+        shell: bash
+        run: |
+          pwsh -NoProfile -File tests/SuspectFigures.Tests.ps1 -JavaHome "$JAVA_HOME"
+          pwsh -NoProfile -File tests/SuspectFigures.Tests.ps1 -JavaHome "$JAVA_HOME_21_X64"

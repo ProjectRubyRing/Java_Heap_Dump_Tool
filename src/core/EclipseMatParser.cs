@@ -92,6 +92,7 @@ namespace JavaHeapDumpTool
         public bool HasAfterShare { get; set; }
         public string Status { get; set; }        // "新規出現", "大幅増加", "増加", "変化小", "減少", "解消", "単一時点"
         public string DetailNote { get; set; }
+        public string Kind { get; set; }          // "オブジェクト", "クラス", "ClassLoader", "パッケージ" or ""
     }
 
     public class EclipseMatComparisonResult
@@ -122,6 +123,8 @@ namespace JavaHeapDumpTool
         public List<EclipseMatMetricDelta> OverviewDeltas { get; set; }
         public List<EclipseMatSuspectItem> Suspects { get; set; }
         public List<EclipseMatComponentItem> Components { get; set; }
+        public List<EclipseMatSuspectDetail> SuspectDetails { get; set; }
+        public List<EclipseMatHolderSize> HolderSizes { get; set; }
 
         // Both Excel writers use the same column order and N/A rules for three measurements.
         public const string SeriesTitle = "Eclipse MAT  |  3時点比較（前半 Before→During、後半 During→After）";
@@ -173,6 +176,8 @@ namespace JavaHeapDumpTool
             OverviewDeltas = new List<EclipseMatMetricDelta>();
             Suspects = new List<EclipseMatSuspectItem>();
             Components = new List<EclipseMatComponentItem>();
+            SuspectDetails = new List<EclipseMatSuspectDetail>();
+            HolderSizes = new List<EclipseMatHolderSize>();
         }
     }
 
@@ -184,6 +189,7 @@ namespace JavaHeapDumpTool
         public double SharePercent;
         public bool HasShare;
         public string Note;
+        public string Kind;
     }
 
     public enum MatInterval { BeforeAfter, BeforeDuring, DuringAfter }
@@ -217,6 +223,7 @@ namespace JavaHeapDumpTool
         private static readonly Regex MatClassicBytesRegex = new Regex(@"([\d,]+)\s*\(\d{1,3}(?:\.\d+)?%\)\s*bytes?", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex BlockTagBreakRegex = new Regex(@"</?(p|div|br|li|tr|h[1-6])\b[^>]*>", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex MatAddressSuffixRegex = new Regex(@"\s*@\s*0x[0-9a-fA-F]+\b", RegexOptions.Compiled);
+        private static readonly Regex LastHeadingRegex = new Regex(@"<h[1-6]\b[^>]*>(.*?)</h[1-6]>", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.Singleline | RegexOptions.RightToLeft);
         private static readonly Regex LeadingIntRegex = new Regex(@"^[\+\-]?[\d,]+", RegexOptions.Compiled);
 
         public static EclipseMatComparisonResult BuildComparison(
@@ -258,15 +265,24 @@ namespace JavaHeapDumpTool
             List<EclipseMatSuspectItem> afterSuspects = new List<EclipseMatSuspectItem>();
             List<EclipseMatSuspectItem> beforeSuspects = new List<EclipseMatSuspectItem>();
 
+            Dictionary<string, EclipseMatHolderSize> holderSizes = new Dictionary<string, EclipseMatHolderSize>(StringComparer.Ordinal);
+            int fromPhase = late ? 1 : 0, toPhase = early ? 1 : 2;
+
             // 1. Parse Before snapshot reports
             string beforePhase = late ? "During" : "Before";
             if (!string.IsNullOrEmpty(beforeOverviewZip) && File.Exists(beforeOverviewZip))
             {
-                res.BeforeOverview = ParseSystemOverviewZip(beforeOverviewZip, beforePhase, beforeHprofFile, beforeComps);
+                Dictionary<string, string> pages = ReadHtmlPagesFromZip(beforeOverviewZip);
+                res.BeforeOverview = ParseSystemOverviewPages(pages, beforePhase, beforeHprofFile, beforeComps);
+                EclipseMatDetailParser.ReadBiggestObjects(pages, fromPhase, holderSizes);
             }
             if (!string.IsNullOrEmpty(beforeSuspectsZip) && File.Exists(beforeSuspectsZip))
             {
-                beforeSuspects.AddRange(ParseLeakSuspectsZip(beforeSuspectsZip, "試験前 (Before)"));
+                Dictionary<string, string> pages = ReadHtmlPagesFromZip(beforeSuspectsZip);
+                beforeSuspects.AddRange(ParseLeakSuspectsPages(pages, "試験前 (Before)"));
+                EclipseMatDetailParser.ReadBiggestObjects(pages, fromPhase, holderSizes);
+                // The second baseline is already described once as the first interval's During.
+                if (!late) res.SuspectDetails.AddRange(EclipseMatDetailParser.ParseSuspects(pages, beforePhase, beforeSuspects));
                 EnsureOverview(ref res, true, beforePhase, beforeHprofFile).ParsedReports.Add("Leak_Suspects");
             }
             if (!string.IsNullOrEmpty(beforeTopComponentsZip) && File.Exists(beforeTopComponentsZip))
@@ -279,11 +295,16 @@ namespace JavaHeapDumpTool
             string afterPhase = early ? "During" : "After";
             if (!string.IsNullOrEmpty(afterOverviewZip) && File.Exists(afterOverviewZip))
             {
-                res.AfterOverview = ParseSystemOverviewZip(afterOverviewZip, afterPhase, afterHprofFile, afterComps);
+                Dictionary<string, string> pages = ReadHtmlPagesFromZip(afterOverviewZip);
+                res.AfterOverview = ParseSystemOverviewPages(pages, afterPhase, afterHprofFile, afterComps);
+                EclipseMatDetailParser.ReadBiggestObjects(pages, toPhase, holderSizes);
             }
             if (!string.IsNullOrEmpty(afterSuspectsZip) && File.Exists(afterSuspectsZip))
             {
-                afterSuspects.AddRange(ParseLeakSuspectsZip(afterSuspectsZip, early ? "中間 (During)" : "試験後 (After)"));
+                Dictionary<string, string> pages = ReadHtmlPagesFromZip(afterSuspectsZip);
+                afterSuspects.AddRange(ParseLeakSuspectsPages(pages, early ? "中間 (During)" : "試験後 (After)"));
+                EclipseMatDetailParser.ReadBiggestObjects(pages, toPhase, holderSizes);
+                res.SuspectDetails.AddRange(EclipseMatDetailParser.ParseSuspects(pages, afterPhase, afterSuspects));
                 EnsureOverview(ref res, false, afterPhase, afterHprofFile).ParsedReports.Add("Leak_Suspects");
             }
             if (!string.IsNullOrEmpty(afterTopComponentsZip) && File.Exists(afterTopComponentsZip))
@@ -295,12 +316,22 @@ namespace JavaHeapDumpTool
             // 3. Parse two-snapshot comparison reports (suspects2 / compare)
             if (!string.IsNullOrEmpty(suspects2Zip) && File.Exists(suspects2Zip))
             {
-                List<EclipseMatSuspectItem> s2 = ParseLeakSuspectsZip(suspects2Zip,
+                Dictionary<string, string> pages = ReadHtmlPagesFromZip(suspects2Zip);
+                List<EclipseMatSuspectItem> s2 = ParseLeakSuspectsPages(pages,
                     early ? "前半差分 (suspects2)" : late ? "後半差分 (suspects2)" : "前後差分 (suspects2)");
+                EclipseMatDetailParser.ReadComparedTrees(pages, fromPhase, toPhase, holderSizes);
+                res.SuspectDetails.AddRange(EclipseMatDetailParser.ParseSuspects(pages,
+                    early ? "Before→During" : late ? "During→After" : "Before→After", s2));
                 if (s2.Count > 0)
                 {
                     res.HasSuspects2Comparison = true;
                     diffSuspects.AddRange(s2);
+                }
+                else if (HasNoSuspectMessage(pages))
+                {
+                    // MAT ran the comparison and says so itself. This is a result, not a missing report.
+                    res.HasSuspects2Comparison = true;
+                    res.Notes.Add("Eclipse MAT suspects2: 増加した容疑はありません (No leak suspect was found)。");
                 }
                 else
                 {
@@ -340,6 +371,7 @@ namespace JavaHeapDumpTool
 
             // 6. Merge Components (Before vs. After) + Compare table items
             MergeComponents(res, beforeComps, afterComps, compareTableItems, early || late);
+            res.HolderSizes = EclipseMatDetailParser.Sorted(holderSizes);
 
             res.HasData = (res.OverviewDeltas.Count > 0) || (res.Suspects.Count > 0) || (res.Components.Count > 0) || res.HasSuspects2Comparison;
             if (res.HasData)
@@ -385,6 +417,13 @@ namespace JavaHeapDumpTool
             if (result.Status == "PartialSuccess")
                 result.WarningMessage = "Eclipse MAT の一部の結果が未取得です。未計測の差分は N/A と表示します。";
 
+            result.SuspectDetails.AddRange(first.SuspectDetails);
+            result.SuspectDetails.AddRange(second.SuspectDetails);
+            Dictionary<string, EclipseMatHolderSize> holderSizes = new Dictionary<string, EclipseMatHolderSize>(StringComparer.Ordinal);
+            EclipseMatDetailParser.Merge(holderSizes, first.HolderSizes);
+            EclipseMatDetailParser.Merge(holderSizes, second.HolderSizes);
+            result.HolderSizes = EclipseMatDetailParser.Sorted(holderSizes);
+
             Dictionary<string, EclipseMatMetricDelta> metrics = new Dictionary<string, EclipseMatMetricDelta>(StringComparer.Ordinal);
             Dictionary<string, EclipseMatComponentItem> components = new Dictionary<string, EclipseMatComponentItem>(StringComparer.Ordinal);
             foreach (EclipseMatComparisonResult interval in new[] { first, second })
@@ -426,7 +465,7 @@ namespace JavaHeapDumpTool
                     EclipseMatComponentItem row;
                     if (!components.TryGetValue(key, out row))
                     {
-                        row = new EclipseMatComponentItem { Category = item.Category, DetailNote = item.DetailNote, ComponentName = item.ComponentName };
+                        row = new EclipseMatComponentItem { Category = item.Category, DetailNote = item.DetailNote, ComponentName = item.ComponentName, Kind = item.Kind };
                         components.Add(key, row);
                     }
                     if (early)
@@ -450,6 +489,7 @@ namespace JavaHeapDumpTool
                 int cmp = LargestChange(y).CompareTo(LargestChange(x));
                 return cmp != 0 ? cmp : StringComparer.Ordinal.Compare(x.ComponentName, y.ComponentName);
             });
+            RemoveRepeated(ranked);
             for (int i = 0; i < Math.Min(40, ranked.Count); i++)
             {
                 ranked[i].Rank = i + 1;
@@ -481,14 +521,13 @@ namespace JavaHeapDumpTool
             return res.AfterOverview;
         }
 
-        private static EclipseMatSnapshotOverview ParseSystemOverviewZip(string zipPath, string phase, string hprofFile, List<ParsedComponentEntry> outConsumers)
+        private static EclipseMatSnapshotOverview ParseSystemOverviewPages(Dictionary<string, string> htmlPages, string phase, string hprofFile, List<ParsedComponentEntry> outConsumers)
         {
             EclipseMatSnapshotOverview ov = new EclipseMatSnapshotOverview();
             ov.Phase = phase;
             ov.HprofFileName = hprofFile ?? "";
             ov.ParsedReports.Add("System_Overview");
 
-            Dictionary<string, string> htmlPages = ReadHtmlPagesFromZip(zipPath);
             foreach (KeyValuePair<string, string> kv in htmlPages)
             {
                 string pageName = kv.Key;
@@ -590,10 +629,16 @@ namespace JavaHeapDumpTool
             return ov;
         }
 
-        private static List<EclipseMatSuspectItem> ParseLeakSuspectsZip(string zipPath, string sourceLabel)
+        private static bool HasNoSuspectMessage(Dictionary<string, string> htmlPages)
+        {
+            foreach (string html in htmlPages.Values)
+                if (html.IndexOf("No leak suspect was found", StringComparison.OrdinalIgnoreCase) >= 0) return true;
+            return false;
+        }
+
+        private static List<EclipseMatSuspectItem> ParseLeakSuspectsPages(Dictionary<string, string> htmlPages, string sourceLabel)
         {
             List<EclipseMatSuspectItem> items = new List<EclipseMatSuspectItem>();
-            Dictionary<string, string> htmlPages = ReadHtmlPagesFromZip(zipPath);
 
             // Prefer index.html first, then pages containing Leak_Suspects / Problem_Suspect
             List<string> orderedKeys = new List<string>(htmlPages.Keys);
@@ -764,6 +809,23 @@ namespace JavaHeapDumpTool
             return list;
         }
 
+        // "# Objects" and "Number of Objects" are counts, not the name of a row.
+        private static bool IsNameHeader(string header)
+        {
+            if (header.StartsWith("#", StringComparison.Ordinal) || header.StartsWith("number", StringComparison.Ordinal) || header == "objects") return false;
+            return header.Contains("class") || header.Contains("component") || header.Contains("package") || header.Contains("object") || header.Contains("label");
+        }
+
+        private static string KindOf(string html, int position)
+        {
+            Match heading = LastHeadingRegex.Match(html, position);
+            string text = heading.Success ? StripHtml(heading.Groups[1].Value) : "";
+            if (text.IndexOf("Class Loaders", StringComparison.OrdinalIgnoreCase) >= 0) return "ClassLoader";
+            if (text.IndexOf("Packages", StringComparison.OrdinalIgnoreCase) >= 0) return "パッケージ";
+            if (text.IndexOf("Dominator Classes", StringComparison.OrdinalIgnoreCase) >= 0) return "クラス";
+            return text.IndexOf("Biggest Objects", StringComparison.OrdinalIgnoreCase) >= 0 ? "オブジェクト" : "";
+        }
+
         private static void ExtractComponentRowsFromHtml(string html, string category, List<ParsedComponentEntry> target)
         {
             MatchCollection trs = TrRegex.Matches(html);
@@ -771,6 +833,8 @@ namespace JavaHeapDumpTool
             int retainedCol = -1;
             int shallowCol = -1;
             int percentCol = -1;
+            string kind = "";
+            List<string> packagePath = new List<string>();
 
             for (int i = 0; i < trs.Count; i++)
             {
@@ -783,17 +847,22 @@ namespace JavaHeapDumpTool
                 if (isHeader)
                 {
                     nameCol = -1; retainedCol = -1; shallowCol = -1; percentCol = -1;
+                    kind = KindOf(html, trs[i].Index);
+                    packagePath.Clear();
                     for (int c = 0; c < cells.Count; c++)
                     {
                         string h = cells[c].ToLowerInvariant();
-                        if (nameCol < 0 && (h.Contains("class") || h.Contains("component") || h.Contains("package") || h.Contains("object") || h.Contains("label")))
+                        if (nameCol < 0 && IsNameHeader(h))
                             nameCol = c;
+                        // "Retained Heap, %" is a share. Taking it as the size turned 43.15 % into 43 bytes.
+                        else if (h.Contains("%") || h.Contains("percent"))
+                            percentCol = c;
+                        else if (h.StartsWith("avg", StringComparison.Ordinal))
+                            continue;
                         else if (h.Contains("retained"))
                             retainedCol = c;
-                        else if (h.Contains("shallow"))
+                        else if (h.Contains("shallow") || h == "used heap size")
                             shallowCol = c;
-                        else if (h.Contains("percent") || h == "%" || h.Contains("percentage"))
-                            percentCol = c;
                     }
                     continue;
                 }
@@ -802,8 +871,16 @@ namespace JavaHeapDumpTool
                 int sizeCol = (retainedCol >= 0) ? retainedCol : shallowCol;
                 if (nameCol >= cells.Count || sizeCol >= cells.Count) continue;
 
-                string name = cells[nameCol].Trim();
+                MatNameCell cell = MatNameCell.Parse(TdThRegex.Matches(trHtml)[nameCol].Groups[2].Value);
+                string name = CleanMatObjectName(cell.Text);
                 if (string.IsNullOrEmpty(name)) continue;
+                if (kind == "パッケージ")
+                {
+                    // The package table is a tree of single name parts below <all>.
+                    while (packagePath.Count > cell.Depth) packagePath.RemoveAt(packagePath.Count - 1);
+                    packagePath.Add(name);
+                    if (cell.Depth > 0) name = string.Join(".", packagePath.ToArray(), 1, packagePath.Count - 1);
+                }
                 string nameLower = name.ToLowerInvariant();
                 if (nameLower == "total" || nameLower.StartsWith("total:") || nameLower == "totals" || nameLower.StartsWith("...")) continue;
 
@@ -827,11 +904,12 @@ namespace JavaHeapDumpTool
 
                 ParsedComponentEntry entry = new ParsedComponentEntry();
                 entry.Category = category;
-                entry.Name = CleanMatObjectName(name);
+                entry.Name = name;
                 entry.Bytes = bytes;
                 entry.SharePercent = pct;
                 entry.HasShare = hasPct;
-                entry.Note = (retainedCol >= 0) ? "Retained Heap (MAT)" : "Shallow Heap (MAT)";
+                entry.Kind = kind;
+                entry.Note = (retainedCol >= 0 ? "Retained Heap (MAT)" : "Shallow Heap (MAT)") + (kind.Length == 0 ? "" : " / " + kind);
                 target.Add(entry);
             }
         }
@@ -1006,7 +1084,8 @@ namespace JavaHeapDumpTool
                     {
                         Category = e.Category,
                         ComponentName = e.Name,
-                        DetailNote = e.Note
+                        DetailNote = e.Note,
+                        Kind = e.Kind
                     };
                     merged[key] = item;
                 }
@@ -1028,7 +1107,8 @@ namespace JavaHeapDumpTool
                     {
                         Category = e.Category,
                         ComponentName = e.Name,
-                        DetailNote = e.Note
+                        DetailNote = e.Note,
+                        Kind = e.Kind
                     };
                     merged[key] = item;
                 }
@@ -1095,12 +1175,23 @@ namespace JavaHeapDumpTool
                 return y.AfterBytes.CompareTo(x.AfterBytes);
             });
 
+            RemoveRepeated(list);
             int limit = series ? list.Count : Math.Min(list.Count, 40);
             for (int i = 0; i < limit; i++)
             {
                 list[i].Rank = i + 1;
                 res.Components.Add(list[i]);
             }
+        }
+
+        // System_Overview and Top_Components print the same consumer tables. Keep one of two equal rows.
+        private static void RemoveRepeated(List<EclipseMatComponentItem> list)
+        {
+            HashSet<string> seen = new HashSet<string>(StringComparer.Ordinal);
+            list.RemoveAll(delegate(EclipseMatComponentItem item) {
+                return !seen.Add(string.Join("\u001f", new string[] { item.DetailNote, item.ComponentName,
+                    item.HasBefore + ":" + item.BeforeBytes, item.DuringBytes + "", item.HasAfter + ":" + item.AfterBytes }));
+            });
         }
 
         private static Dictionary<string, string> ReadHtmlPagesFromZip(string zipPath)
@@ -1137,7 +1228,7 @@ namespace JavaHeapDumpTool
             return list;
         }
 
-        private static string StripHtml(string html)
+        internal static string StripHtml(string html)
         {
             if (string.IsNullOrEmpty(html)) return "";
             string noScript = ScriptStyleRegex.Replace(html, " ");
@@ -1229,7 +1320,7 @@ namespace JavaHeapDumpTool
             return TryParseLongCount(text, out bytes);
         }
 
-        private static bool TryParseSignedByteSize(string text, out long bytes)
+        internal static bool TryParseSignedByteSize(string text, out long bytes)
         {
             bytes = 0;
             if (string.IsNullOrEmpty(text)) return false;
