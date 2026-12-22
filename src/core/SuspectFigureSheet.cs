@@ -205,7 +205,7 @@ namespace JavaHeapDumpTool
             Draw.Box(f, 0, 4, total, 48, FigureColor.White, FigureColor.Accent).LineWidth = 2;
             Draw.Text(f, 14, 8, total - 28, 22, "l", Draw.Run("保持元   ", 9, false, FigureColor.Muted),
                 Draw.Run(FigureText.Fit(t.Title, total - 100, 12, true), 12, true, FigureColor.Ink));
-            Draw.Text(f, 14, 30, total - 28, 18, "l", Draw.Run(FigureText.Fit(t.KindText + "。" + Lifetime(t.Kind), total - 28, 9, false), 9, false, FigureColor.Muted));
+            Draw.Text(f, 14, 30, total - 28, 18, "l", Draw.Run(FigureText.Fit(t.KindText + "。" + Lifetime(t), total - 28, 9, false), 9, false, FigureColor.Muted));
             for (int k = 0; k < phases.Count; k++) Draw.Line(f, g.X(k) + g.Panel / 2, 53, g.X(k) + g.Panel / 2, 73, FigureColor.Muted, 1.5, true);
 
             g.Y = 74;
@@ -225,11 +225,13 @@ namespace JavaHeapDumpTool
             page.Place(f, g.Y + 4, t.Title + " の中身を時点ごとに並べた図。" + t.Headline);
         }
 
-        private static string Lifetime(string kind)
+        private static string Lifetime(SuspectTarget t)
         {
-            if (kind == "static") return "クラスがロードされている間、ここから参照されるデータは解放されません。";
-            if (kind == "threadlocal") return "スレッドが終了するか remove() を呼ぶまで解放されません。スレッドプールでは残り続けます。";
-            if (kind == "local") return "そのメソッドの実行が終わるまで解放されません。";
+            foreach (SuspectSnapshot s in t.States)
+                if (s != null && s.ValueText == "WeakHashMap") return "WeakHashMap のため、キーがほかから参照されなくなった項目は解放されます。";
+            if (t.Kind == "static") return "クラスがロードされている間、ここから強参照されるデータは解放されません。";
+            if (t.Kind == "threadlocal") return "スレッドが終了するか remove() を呼ぶまで解放されません。スレッドプールでは残り続けます。";
+            if (t.Kind == "local") return "そのメソッドの実行が終わるまで解放されません。";
             return "このインスタンスが参照されている間は解放されません。";
         }
 
