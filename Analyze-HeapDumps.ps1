@@ -71,11 +71,13 @@
     Windows 11 環境に展開した Eclipse MAT (Memory Analyzer Tool 1.17.0) のフルパス (任意)。
     展開先フォルダまたは ParseHeapDump.bat / MemoryAnalyzer.exe のフルパスを指定すると、
     Eclipse MAT による詳細解析を実行して「10_Eclipse_MAT分析結果」シートを追加します。
+    結果の図（MAT図解）と、容疑対象に何が入っているかを前後で並べた図（容疑対象_前後比較図）も追加します。
     指定パスに Eclipse MAT が配置されていない場合は警告を出力し、通常分析のみへフォールバックします。
 
 .PARAMETER Java8Path
     Eclipse 同梱の JDK 8 の bin\java.exe のフルパス (任意)。JDK ルート、bin、jhat.exe も指定可。
     jhat の集計結果を「java8_jhat分析結果」シートに追加します。利用できない場合は警告して通常分析を続行します。
+    結果の図（jhat図解）と、容疑対象に何が入っているかを前後で並べた図（容疑対象_前後比較図）も追加します。
 
 .PARAMETER ExcelEngine
     Excel 出力エンジン: Com (既定・Microsoft Excel COM), Auto (COM試行→OpenXml自動切替), OpenXml (Excel不要)。
@@ -182,6 +184,7 @@ Import-Module (Join-Path $psModDir 'LauncherDialog.psm1')    -Force
 Import-Module (Join-Path $psModDir 'ExcelComReport.psm1')    -Force
 Import-Module (Join-Path $psModDir 'OpenXmlReport.psm1')     -Force
 Import-Module (Join-Path $psModDir 'EclipseMatRunner.psm1')  -Force
+Import-Module (Join-Path $psModDir 'SuspectDeepDive.psm1')   -Force
 
 Write-Host '========================================================================' -ForegroundColor Cyan
 Write-Host ' Java Heap Dump & Leak Analyzer (OpenJDK 21 / JBoss EAP 8.1.9 / ECS)' -ForegroundColor Cyan
@@ -310,8 +313,8 @@ try {
         $cfgSchema = [ordered]@{
             target         = @('environmentName', 'appPackagePrefixes', 'warNames', 'jbossPackagePrefixes', 'thirdPartyPackagePrefixes')
             phaseDetection = @('beforePatterns', 'duringPatterns', 'afterPatterns')
-            analysis       = @('mode', 'maxGraphObjects', 'topSuspects', 'topHistogramClasses', 'topDominators', 'topStaticHolders', 'topCollections', 'minCollectionElements', 'minGrowthBytesForAlert', 'highUnreclaimedRatioThreshold', 'criticalLeakScoreThreshold', 'highLeakScoreThreshold', 'mediumLeakScoreThreshold', 'eclipseMatPath', 'java8Path')
-            report         = @('excelEngine', 'includeCharts', 'fontName', 'maxGcRootPathDepth')
+            analysis       = @('mode', 'maxGraphObjects', 'topSuspects', 'topHistogramClasses', 'topDominators', 'topStaticHolders', 'topCollections', 'minCollectionElements', 'minGrowthBytesForAlert', 'highUnreclaimedRatioThreshold', 'criticalLeakScoreThreshold', 'highLeakScoreThreshold', 'mediumLeakScoreThreshold', 'eclipseMatPath', 'java8Path', 'topSuspectDetails')
+            report         = @('excelEngine', 'includeCharts', 'fontName', 'maxGcRootPathDepth', 'suspectValueDisplay')
         }
         if ($null -eq $cfg -or $cfg -isnot [System.Management.Automation.PSCustomObject]) {
             throw "設定ファイルの内容が JSON オブジェクトではありません: $resolvedConfigPath"
@@ -469,6 +472,13 @@ $vMaxDepth = Get-OptionalProp -Object $cfgReport -Name 'maxGcRootPathDepth' -Def
 if ($vMaxDepth -gt 0) {
     $aOpts.MaxGcRootPathDepth = [int]$vMaxDepth
 }
+# A mistyped value must not show data that was meant to be hidden.
+$suspectValueDisplay = [string](Get-OptionalProp -Object $cfgReport -Name 'suspectValueDisplay')
+if ($suspectValueDisplay -notin @('', 'masked', 'hidden')) {
+    throw "設定 report.suspectValueDisplay には masked または hidden を指定してください: $suspectValueDisplay"
+}
+$suspectDetails = Get-OptionalProp -Object $cfgAnalysis -Name 'topSuspectDetails'
+if ($null -eq $suspectDetails) { $suspectDetails = 5 }
 $cfgTarget = Get-OptionalProp -Object $cfg -Name 'target'
 if ($null -ne $cfgTarget) {
     $vAppP = Get-OptionalProp -Object $cfgTarget -Name 'appPackagePrefixes'
@@ -722,6 +732,18 @@ $includeCharts = -not $effectiveNoCharts
 $vIncCharts = Get-OptionalProp -Object $cfgReport -Name 'includeCharts'
 if (-not $effectiveNoCharts -and $null -ne $vIncCharts) {
     $includeCharts = [bool]$vIncCharts
+}
+
+# What the suspects of MAT and jhat hold before and after the test. Also before ZIP cleanup.
+if ($includeCharts -and [JavaHeapDumpTool.FigureReportBuilder]::HasFigures($report)) {
+    if ([int]$suspectDetails -gt 0) {
+        Write-Host '容疑対象の中身を前後で比較しています...' -ForegroundColor Yellow
+        $report.SuspectDeepDive = Invoke-SuspectDeepDive -Report $report -MaxTargets ([int]$suspectDetails) -HideValues:($suspectValueDisplay -eq 'hidden')
+        if ($null -ne $report.SuspectDeepDive) {
+            Write-Host ("  -> 容疑対象の前後比較 完了: {0} 件 ({1:0.0}s)" -f $report.SuspectDeepDive.Targets.Count, $report.SuspectDeepDive.Seconds) -ForegroundColor Green
+        }
+    }
+    $report.AnalysisNotes.Add([JavaHeapDumpTool.FigureReportBuilder]::Note($report))
 }
 
 # Excel レポート生成

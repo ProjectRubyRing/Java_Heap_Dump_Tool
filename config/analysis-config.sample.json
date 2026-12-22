@@ -68,12 +68,14 @@
     "highLeakScoreThreshold": 55,
     "mediumLeakScoreThreshold": 35,
     "eclipseMatPath": "",
-    "java8Path": ""
+    "java8Path": "",
+    "topSuspectDetails": 5
   },
   "report": {
     "excelEngine": "Com",
     "includeCharts": true,
     "fontName": "Meiryo UI",
-    "maxGcRootPathDepth": 25
+    "maxGcRootPathDepth": 25,
+    "suspectValueDisplay": "masked"
   }
 }

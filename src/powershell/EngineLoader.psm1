@@ -63,8 +63,18 @@ function Initialize-HeapDumpEngine {
         (Join-Path $CoreSourceDir 'HeapDumpEngine.cs'),
         (Join-Path $CoreSourceDir 'HistogramParser.cs'),
         (Join-Path $CoreSourceDir 'EclipseMatParser.cs'),
+        (Join-Path $CoreSourceDir 'EclipseMatSuspectDetails.cs'),
         (Join-Path $CoreSourceDir 'JhatComparison.cs'),
+        (Join-Path $CoreSourceDir 'HeapObjectReader.cs'),
+        (Join-Path $CoreSourceDir 'HeapContentInspector.cs'),
+        (Join-Path $CoreSourceDir 'SuspectDeepDive.cs'),
         (Join-Path $CoreSourceDir 'OpenXmlWorkbookWriter.cs'),
+        (Join-Path $CoreSourceDir 'OpenXmlDrawing.cs'),
+        (Join-Path $CoreSourceDir 'FigureSheet.cs'),
+        (Join-Path $CoreSourceDir 'MatFigureSheet.cs'),
+        (Join-Path $CoreSourceDir 'JhatFigureSheet.cs'),
+        (Join-Path $CoreSourceDir 'SuspectFigureSheet.cs'),
+        (Join-Path $CoreSourceDir 'FigureReportBuilder.cs'),
         (Join-Path $CoreSourceDir 'OpenXmlReportBuilder.cs')
     )
 

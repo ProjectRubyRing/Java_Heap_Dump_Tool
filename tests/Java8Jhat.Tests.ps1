@@ -196,6 +196,21 @@ try {
         & $cli @common -Java8Path $jdk.Java -BeforeFiles (Join-Path $dumps '01_before_histogram.txt') | Out-Null
         $noHeap = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
         Check (-not $noHeap.java8Jhat.hasData -and $noHeap.java8Jhat.warningMessage -match 'HPROF') 'histogram-only input falls back'
+
+        $common.NoCharts = $false
+        Set-TestOutput 'figures'
+        & $cli @common -ConfigPath $config @pair | Out-Null
+        $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
+        $names = @((Read-XlsxXml $out 'xl/workbook.xml').workbook.sheets.sheet | ForEach-Object { $_.name })
+        $suspects = (Read-XlsxXml $out 'xl/worksheets/sheet12.xml').DocumentElement.InnerText
+        Check (($names[9..11] -join ',') -ceq 'java8_jhat分析結果,jhat図解,容疑対象_前後比較図' -and $names.Count -eq 12 -and
+            $suspects -match 'WarOrderCache\.WAR_STATIC_MAP' -and $suspects -match '1,350 件加わって、After は 1,450 件' -and
+            $result.overallVerdict -eq $normal.overallVerdict -and ($result.analysisNotes -join '') -match '容疑対象_前後比較図') 'figures of jhat and of what the suspects hold, with the same verdict'
+        @{ analysis=@{ java8Path=$jdk.Java; topSuspectDetails=0 } } | ConvertTo-Json | Set-Content -LiteralPath $config -Encoding UTF8
+        Set-TestOutput 'no-details'
+        & $cli @common -ConfigPath $config @pair | Out-Null
+        $names = @((Read-XlsxXml $out 'xl/workbook.xml').workbook.sheets.sheet | ForEach-Object { $_.name })
+        Check ($names.Count -eq 11 -and $names[10] -ceq 'jhat図解') 'topSuspectDetails 0 leaves out the comparison of the contents'
     }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force

@@ -702,6 +702,37 @@ function New-ComTimeSeriesMatrix {
     return ,$mat3
 }
 
+# The figures are drawn once, by the OpenXML engine, and copied into the workbook here, so that
+# both engines show the same ones.
+function Add-ExcelFigureSheets {
+    param(
+        [Parameter(Mandatory = $true)][object]$Excel,
+        [Parameter(Mandatory = $true)][object]$Workbook,
+        [Parameter(Mandatory = $true)]$Report,
+        [string]$FontName = 'Meiryo UI'
+    )
+    $path = Join-Path ([IO.Path]::GetTempPath()) ('JavaHeapDumpTool_Figures_' + [Guid]::NewGuid().ToString('N') + '.xlsx')
+    $books = $null; $source = $null; $figures = $null; $sheets = $null; $last = $null; $first = $null
+    try {
+        [JavaHeapDumpTool.FigureReportBuilder]::Save($Report, $path, $FontName)
+        $books = $Excel.Workbooks
+        $source = $books.Open($path, 0, $true)
+        $figures = $source.Worksheets
+        $sheets = $Workbook.Worksheets
+        $last = $sheets.Item((Get-ComSafeCount $sheets))
+        # In one step: a link from one figure sheet to another then leads to the copy.
+        [void]$figures.Copy([System.Reflection.Missing]::Value, $last)
+        # The copies are selected as a group. Left like that, an edit would change all of them.
+        $first = $sheets.Item(1)
+        [void]$first.Select()
+    }
+    finally {
+        if ($null -ne $source) { try { [void]$source.Close($false) } catch {} }
+        foreach ($item in $first, $last, $sheets, $figures, $source, $books) { Release-ComObjectSafe $item }
+        try { [IO.File]::Delete($path) } catch { Write-Warning "一時ファイルを削除できません: $path" }
+    }
+}
+
 function Export-HeapAnalysisExcelCom {
     <#
     .SYNOPSIS
@@ -788,6 +819,20 @@ function Export-HeapAnalysisExcelCom {
         $ws10 = $null
         if ($hasMatSheet) {
             $ws10 = & $addSheet '10_Eclipse_MAT分析結果' $ws09
+        }
+
+        # Before sheet 01 is written: its notes say whether the figures are there.
+        if ($IncludeCharts -and [JavaHeapDumpTool.FigureReportBuilder]::HasFigures($Report)) {
+            Write-Host '  -> 図解シート 作成中...' -ForegroundColor Gray
+            try {
+                Add-ExcelFigureSheets -Excel $excel -Workbook $wb -Report $Report -FontName $FontName
+            }
+            catch {
+                $figureError = "図解シートを追加できませんでした。-ExcelEngine OpenXml で出力すると追加できます。詳細: $($_.Exception.Message)"
+                Write-Warning $figureError
+                [void]$Report.AnalysisNotes.Remove([JavaHeapDumpTool.FigureReportBuilder]::Note($Report))
+                $Report.AnalysisNotes.Add($figureError)
+            }
         }
 
         # =====================================================================

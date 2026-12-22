@@ -203,6 +203,7 @@ namespace JavaHeapDumpTool
         public List<TimeSeriesClassRow> TimeSeriesRows { get; set; }
         public JhatComparison JhatResult { get; set; }
         public EclipseMatComparisonResult EclipseMatResult { get; set; }
+        public SuspectDeepDiveResult SuspectDeepDive { get; set; }
 
         public CombinedAnalysisReport()
         {

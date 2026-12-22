@@ -44,7 +44,17 @@ namespace JavaHeapDumpTool
         KpiValueHigh = 27,
         KpiValueLow = 28,
         WarHighlight = 29,
-        BoldLabel = 30
+        BoldLabel = 30,
+        // Figure sheets
+        Headline = 31,
+        NoteText = 32,
+        FigureTitle = 33,
+        SameText = 34,
+        ChangedText = 35,
+        MissingText = 36,
+        LinkText = 37,
+        DataMb = 38,
+        ChangedLabel = 39
     }
 
     public class XlsxCell
@@ -99,7 +109,14 @@ namespace JavaHeapDumpTool
         public Dictionary<int, double> RowHeights;
         public List<string> MergedRanges;
         public List<XlsxChartSpec> Charts;
+        // Figure sheets have square cells of GridPx pixels and no gridlines.
+        public int GridPx;
+        public List<XlsxFigure> Figures;
+        public List<int> PageBreaks;             // the last row of a printed page
+        public Dictionary<string, string> Links; // cell -> location in this workbook
+        internal bool HasDrawing { get { return Charts.Count > 0 || Figures.Count > 0; } }
         internal List<XlsxCellEntry> CellList;
+        internal const XlsxCellStyle LastStyle = XlsxCellStyle.ChangedLabel;
         private long _lastCellKey;
         private bool _cellsSorted;
         private bool _hasDuplicates;
@@ -112,6 +129,9 @@ namespace JavaHeapDumpTool
             RowHeights = new Dictionary<int, double>();
             MergedRanges = new List<string>();
             Charts = new List<XlsxChartSpec>();
+            Figures = new List<XlsxFigure>();
+            PageBreaks = new List<int>();
+            Links = new Dictionary<string, string>();
             CellList = new List<XlsxCellEntry>(256);
             _lastCellKey = -1;
             _cellsSorted = true;
@@ -194,7 +214,7 @@ namespace JavaHeapDumpTool
         {
             if (row < 1 || row > 1048576) throw new ArgumentOutOfRangeException("row");
             if (col < 1 || col > 16384) throw new ArgumentOutOfRangeException("col");
-            if ((int)style < 0 || (int)style > (int)XlsxCellStyle.BoldLabel) style = XlsxCellStyle.Normal;
+            if ((int)style < 0 || (int)style > (int)LastStyle) style = XlsxCellStyle.Normal;
             AddEntry(row, col, value, null, style);
         }
 
@@ -202,7 +222,7 @@ namespace JavaHeapDumpTool
         {
             if (row < 1 || row > 1048576) throw new ArgumentOutOfRangeException("row");
             if (col < 1 || col > 16384) throw new ArgumentOutOfRangeException("col");
-            if ((int)style < 0 || (int)style > (int)XlsxCellStyle.BoldLabel) style = XlsxCellStyle.Normal;
+            if ((int)style < 0 || (int)style > (int)LastStyle) style = XlsxCellStyle.Normal;
             AddEntry(row, col, null, formula, style);
         }
 
@@ -285,7 +305,7 @@ namespace JavaHeapDumpTool
 
         private static string[] BuildStyleIdStrings()
         {
-            int count = (int)XlsxCellStyle.BoldLabel + 1;
+            int count = (int)XlsxSheet.LastStyle + 1;
             string[] arr = new string[count];
             for (int i = 0; i < count; i++) arr[i] = i.ToString(CultureInfo.InvariantCulture);
             return arr;
@@ -428,8 +448,8 @@ namespace JavaHeapDumpTool
                 {
                     XlsxSheet sheet = _sheets[i];
                     int sheetNum = i + 1;
-                    bool hasCharts = sheet.Charts.Count > 0;
-                    int thisDrawingId = hasCharts ? (++drawingCounter) : 0;
+                    bool hasDrawing = sheet.HasDrawing;
+                    int thisDrawingId = hasDrawing ? (++drawingCounter) : 0;
 
                     // The worksheet is written straight into its ZIP entry: a sheet with many
                     // long GC Root paths would otherwise exist twice more as a StringBuilder
@@ -437,10 +457,10 @@ namespace JavaHeapDumpTool
                     ZipArchiveEntry sheetEntry = zip.CreateEntry(string.Format("xl/worksheets/sheet{0}.xml", sheetNum), CompressionLevel.Optimal);
                     using (StreamWriter sw = new StreamWriter(sheetEntry.Open(), new UTF8Encoding(false), 65536))
                     {
-                        WriteWorksheetXml(sw, sheet, hasCharts);
+                        WriteWorksheetXml(sw, sheet, hasDrawing);
                     }
 
-                    if (hasCharts)
+                    if (hasDrawing)
                     {
                         WriteEntry(zip, string.Format("xl/worksheets/_rels/sheet{0}.xml.rels", sheetNum),
                             BuildSheetRelsXml(thisDrawingId));
@@ -450,11 +470,12 @@ namespace JavaHeapDumpTool
                         {
                             chartCounter++;
                             sheetChartIds.Add(chartCounter);
+                            XlsxFigureChart figureChart = sheet.Charts[c] as XlsxFigureChart;
                             WriteEntry(zip, string.Format("xl/charts/chart{0}.xml", chartCounter),
-                                BuildChartXml(sheet.Charts[c]));
+                                figureChart != null ? OpenXmlDrawingWriter.BuildChartXml(figureChart, _fontName) : BuildChartXml(sheet.Charts[c]));
                         }
                         WriteEntry(zip, string.Format("xl/drawings/drawing{0}.xml", thisDrawingId),
-                            BuildDrawingXml(sheet.Charts, sheetChartIds));
+                            BuildDrawingXml(sheet, _fontName));
                         WriteEntry(zip, string.Format("xl/drawings/_rels/drawing{0}.xml.rels", thisDrawingId),
                             BuildDrawingRelsXml(sheetChartIds));
                     }
@@ -498,7 +519,7 @@ namespace JavaHeapDumpTool
             for (int i = 0; i < _sheets.Count; i++)
             {
                 sb.AppendFormat("<Override PartName=\"/xl/worksheets/sheet{0}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.spreadsheetml.worksheet+xml\"/>", i + 1);
-                if (_sheets[i].Charts.Count > 0)
+                if (_sheets[i].HasDrawing)
                 {
                     drawId++;
                     sb.AppendFormat("<Override PartName=\"/xl/drawings/drawing{0}.xml\" ContentType=\"application/vnd.openxmlformats-officedocument.drawing+xml\"/>", drawId);
@@ -565,8 +586,8 @@ namespace JavaHeapDumpTool
             sb.Append("<numFmt numFmtId=\"167\" formatCode=\"0.0%\"/>");
             sb.Append("</numFmts>");
 
-            // Fonts (0..10) - Monotone Palette
-            sb.Append("<fonts count=\"11\">");
+            // Fonts (0..14) - Monotone Palette
+            sb.Append("<fonts count=\"15\">");
             sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FF1F1F1F\"/><name val=\"{0}\"/></font>", f); // 0 Normal Charcoal
             sb.AppendFormat("<font><b/><sz val=\"15\"/><color rgb=\"FFFFFFFF\"/><name val=\"{0}\"/></font>", f); // 1 Title White
             sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FFD4D4D4\"/><name val=\"{0}\"/></font>", f); // 2 Subtitle Silver
@@ -578,10 +599,14 @@ namespace JavaHeapDumpTool
             sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF404040\"/><name val=\"{0}\"/></font>", f); // 8 Low Dark Gray (on #EDEDED)
             sb.AppendFormat("<font><b/><sz val=\"14\"/><color rgb=\"FF171717\"/><name val=\"{0}\"/></font>", f); // 9 KPI Value Near-Black
             sb.AppendFormat("<font><b/><sz val=\"9.5\"/><color rgb=\"FF1F1F1F\"/><name val=\"{0}\"/></font>", f); // 10 Bold Label Charcoal
+            sb.AppendFormat("<font><b/><sz val=\"12\"/><color rgb=\"FF191919\"/><name val=\"{0}\"/></font>", f); // 11 Headline
+            sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FF595959\"/><name val=\"{0}\"/></font>", f); // 12 Note Gray
+            sb.AppendFormat("<font><sz val=\"9.5\"/><color rgb=\"FF737373\"/><name val=\"{0}\"/></font>", f); // 13 Unchanged Gray
+            sb.AppendFormat("<font><u/><sz val=\"9.5\"/><color rgb=\"FF1F74D6\"/><name val=\"{0}\"/></font>", f); // 14 Link
             sb.Append("</fonts>");
 
-            // Fills (0..11) - Monotone Palette
-            sb.Append("<fills count=\"12\">");
+            // Fills (0..12) - Monotone Palette, and one accent for changed values
+            sb.Append("<fills count=\"13\">");
             sb.Append("<fill><patternFill patternType=\"none\"/></fill>"); // 0
             sb.Append("<fill><patternFill patternType=\"gray125\"/></fill>"); // 1
             sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FF1F1F1F\"/></patternFill></fill>"); // 2 Deep Charcoal Header
@@ -594,6 +619,7 @@ namespace JavaHeapDumpTool
             sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF5F5F5\"/></patternFill></fill>"); // 9 Info Subtle Gray
             sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFF5F5F5\"/></patternFill></fill>"); // 10 KPI Bg
             sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFEBEBEB\"/></patternFill></fill>"); // 11 WAR Highlight Gray
+            sb.Append("<fill><patternFill patternType=\"solid\"><fgColor rgb=\"FFFDE6DA\"/></patternFill></fill>"); // 12 Changed value
             sb.Append("</fills>");
 
             // Borders (0..2) - Monotone Palette
@@ -605,8 +631,8 @@ namespace JavaHeapDumpTool
 
             sb.Append("<cellStyleXfs count=\"1\"><xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\"/></cellStyleXfs>");
 
-            // CellXfs matching XlsxCellStyle enum 0..30
-            sb.Append("<cellXfs count=\"31\">");
+            // CellXfs matching XlsxCellStyle enum 0..39
+            sb.Append("<cellXfs count=\"40\">");
             sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"0\" borderId=\"0\" xfId=\"0\"/>"); // 0 Normal
             sb.Append("<xf numFmtId=\"0\" fontId=\"1\" fillId=\"2\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 1 Title
             sb.Append("<xf numFmtId=\"0\" fontId=\"2\" fillId=\"2\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 2 Subtitle
@@ -638,6 +664,15 @@ namespace JavaHeapDumpTool
             sb.Append("<xf numFmtId=\"0\" fontId=\"8\" fillId=\"8\" borderId=\"2\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 28 KpiValueLow
             sb.Append("<xf numFmtId=\"0\" fontId=\"10\" fillId=\"11\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 29 WarHighlight
             sb.Append("<xf numFmtId=\"0\" fontId=\"10\" fillId=\"4\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 30 BoldLabel
+            sb.Append("<xf numFmtId=\"0\" fontId=\"11\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 31 Headline
+            sb.Append("<xf numFmtId=\"0\" fontId=\"12\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 32 NoteText
+            sb.Append("<xf numFmtId=\"0\" fontId=\"3\" fillId=\"0\" borderId=\"0\" xfId=\"0\" applyFont=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\"/></xf>"); // 33 FigureTitle
+            sb.Append("<xf numFmtId=\"0\" fontId=\"13\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 34 SameText
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"12\" borderId=\"1\" xfId=\"0\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 35 ChangedText
+            sb.Append("<xf numFmtId=\"0\" fontId=\"13\" fillId=\"9\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 36 MissingText
+            sb.Append("<xf numFmtId=\"0\" fontId=\"14\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyFont=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"left\" vertical=\"center\" wrapText=\"1\"/></xf>"); // 37 LinkText
+            sb.Append("<xf numFmtId=\"4\" fontId=\"0\" fillId=\"0\" borderId=\"1\" xfId=\"0\" applyNumberFormat=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"right\" vertical=\"center\"/></xf>"); // 38 DataMb
+            sb.Append("<xf numFmtId=\"0\" fontId=\"0\" fillId=\"12\" borderId=\"1\" xfId=\"0\" applyFill=\"1\" applyBorder=\"1\" applyAlignment=\"1\"><alignment horizontal=\"center\" vertical=\"center\"/></xf>"); // 39 ChangedLabel
             sb.Append("</cellXfs>");
             sb.Append("<cellStyles count=\"1\"><cellStyle name=\"Normal\" xfId=\"0\" builtinId=\"0\"/></cellStyles>");
             sb.Append("<dxfs count=\"0\"/>");
@@ -647,7 +682,7 @@ namespace JavaHeapDumpTool
         }
 
         // Emits exactly the characters the former StringBuilder version produced.
-        private static void WriteWorksheetXml(TextWriter w, XlsxSheet sheet, bool hasCharts)
+        private static void WriteWorksheetXml(TextWriter w, XlsxSheet sheet, bool hasDrawing)
         {
             w.Write("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
             w.Write("<worksheet xmlns=\"http://schemas.openxmlformats.org/spreadsheetml/2006/main\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\">");
@@ -670,7 +705,7 @@ namespace JavaHeapDumpTool
                 w.Write("<sheetPr><pageSetUpPr fitToPage=\"1\"/></sheetPr>");
             }
 
-            w.Write("<sheetViews><sheetView workbookViewId=\"0\">");
+            w.Write(sheet.GridPx > 0 ? "<sheetViews><sheetView showGridLines=\"0\" workbookViewId=\"0\">" : "<sheetViews><sheetView workbookViewId=\"0\">");
             if (sheet.FreezeRow > 0 || sheet.FreezeCol > 0)
             {
                 string topLeft = ToCellRef(sheet.FreezeRow + 1, sheet.FreezeCol + 1);
@@ -683,6 +718,8 @@ namespace JavaHeapDumpTool
                 w.Write(string.Format("<selection pane=\"{0}\" activeCell=\"{1}\" sqref=\"{1}\"/>", activePane, topLeft));
             }
             w.Write("</sheetView></sheetViews>");
+            if (sheet.GridPx > 0)
+                w.Write(string.Format(CultureInfo.InvariantCulture, "<sheetFormatPr defaultRowHeight=\"{0:0.##}\" customHeight=\"1\"/>", sheet.GridPx * 0.75));
 
             if (sheet.ColumnWidths.Count > 0)
             {
@@ -823,9 +860,27 @@ namespace JavaHeapDumpTool
                 w.Write("</mergeCells>");
             }
 
-            w.Write("<pageSetup orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/>");
+            if (sheet.Links.Count > 0)
+            {
+                w.Write("<hyperlinks>");
+                foreach (KeyValuePair<string, string> link in sheet.Links)
+                    w.Write(string.Format("<hyperlink ref=\"{0}\" location=\"{1}\"/>", link.Key, EscapeXmlAttr(link.Value)));
+                w.Write("</hyperlinks>");
+            }
 
-            if (hasCharts)
+            if (sheet.GridPx > 0)
+                w.Write("<pageMargins left=\"0.4\" right=\"0.4\" top=\"0.4\" bottom=\"0.4\" header=\"0.2\" footer=\"0.2\"/><pageSetup paperSize=\"9\" orientation=\"portrait\" fitToWidth=\"1\" fitToHeight=\"0\"/>");
+            else
+                w.Write("<pageSetup orientation=\"landscape\" fitToWidth=\"1\" fitToHeight=\"0\"/>");
+
+            if (sheet.PageBreaks.Count > 0)
+            {
+                w.Write(string.Format("<rowBreaks count=\"{0}\" manualBreakCount=\"{0}\">", sheet.PageBreaks.Count));
+                foreach (int row in sheet.PageBreaks) w.Write(string.Format("<brk id=\"{0}\" max=\"16383\" man=\"1\"/>", row));
+                w.Write("</rowBreaks>");
+            }
+
+            if (hasDrawing)
                 w.Write("<drawing r:id=\"rId1\"/>");
 
             w.Write("</worksheet>");
@@ -840,8 +895,9 @@ namespace JavaHeapDumpTool
                 "</Relationships>", drawingId);
         }
 
-        private static string BuildDrawingXml(List<XlsxChartSpec> charts, List<int> chartIds)
+        private static string BuildDrawingXml(XlsxSheet sheet, string font)
         {
+            List<XlsxChartSpec> charts = sheet.Charts;
             StringBuilder sb = new StringBuilder();
             sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
             sb.Append("<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">");
@@ -852,12 +908,16 @@ namespace JavaHeapDumpTool
                 sb.AppendFormat("<xdr:from><xdr:col>{0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:from>", ch.FromCol, ch.FromRow);
                 sb.AppendFormat("<xdr:to><xdr:col>{0}</xdr:col><xdr:colOff>0</xdr:colOff><xdr:row>{1}</xdr:row><xdr:rowOff>0</xdr:rowOff></xdr:to>", ch.ToCol, ch.ToRow);
                 sb.Append("<xdr:graphicFrame macro=\"\">");
-                sb.AppendFormat("<xdr:nvGraphicFramePr><xdr:cNvPr id=\"{0}\" name=\"Chart {0}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>", i + 2);
+                XlsxFigureChart figureChart = ch as XlsxFigureChart;
+                sb.AppendFormat("<xdr:nvGraphicFramePr><xdr:cNvPr id=\"{0}\" name=\"Chart {0}\"{1}/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>", i + 2,
+                    figureChart == null ? "" : " descr=\"" + EscapeXmlAttr(figureChart.Description) + "\"");
                 sb.Append("<xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm>");
                 sb.Append("<a:graphic><a:graphicData uri=\"http://schemas.openxmlformats.org/drawingml/2006/chart\">");
                 sb.AppendFormat("<c:chart xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId{0}\"/>", i + 1);
                 sb.Append("</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>");
             }
+            int id = charts.Count + 2;
+            foreach (XlsxFigure figure in sheet.Figures) OpenXmlDrawingWriter.AppendFigure(sb, figure, sheet.GridPx, font, ref id);
             sb.Append("</xdr:wsDr>");
             return sb.ToString();
         }
@@ -946,7 +1006,7 @@ namespace JavaHeapDumpTool
             return true;
         }
 
-        private static string EscapeXmlText(string s)
+        internal static string EscapeXmlText(string s)
         {
             if (string.IsNullOrEmpty(s)) return "";
             return EscapeCleanXmlText(CleanXmlString(s, 0));
@@ -962,7 +1022,7 @@ namespace JavaHeapDumpTool
 
         private static readonly char[] XmlSpecialChars = { '&', '<', '>' };
 
-        private static string EscapeXmlAttr(string s)
+        internal static string EscapeXmlAttr(string s)
         {
             return EscapeXmlText(s).Replace("\"", "&quot;").Replace("'", "&apos;");
         }

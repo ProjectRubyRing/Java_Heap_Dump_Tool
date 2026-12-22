@@ -47,12 +47,7 @@ cat > "${WORK_DIR}/harness/VerifyHarness.csproj" <<EOF
     <ImplicitUsings>disable</ImplicitUsings>
   </PropertyGroup>
   <ItemGroup>
-    <Compile Include="${REPO_ROOT}/src/core/HeapDumpEngine.cs" />
-    <Compile Include="${REPO_ROOT}/src/core/HistogramParser.cs" />
-    <Compile Include="${REPO_ROOT}/src/core/OpenXmlWorkbookWriter.cs" />
-    <Compile Include="${REPO_ROOT}/src/core/OpenXmlReportBuilder.cs" />
-    <Compile Include="${REPO_ROOT}/src/core/EclipseMatParser.cs" />
-    <Compile Include="${REPO_ROOT}/src/core/JhatComparison.cs" />
+    <Compile Include="${REPO_ROOT}/src/core/*.cs" />
   </ItemGroup>
 </Project>
 EOF
