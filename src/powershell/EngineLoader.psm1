@@ -61,10 +61,13 @@ function Initialize-HeapDumpEngine {
 
     $sourceFiles = @(
         (Join-Path $CoreSourceDir 'HeapDumpEngine.cs'),
+        (Join-Path $CoreSourceDir 'HprofBatch.cs'),
+        (Join-Path $CoreSourceDir 'LeafArrays.cs'),
         (Join-Path $CoreSourceDir 'HistogramParser.cs'),
         (Join-Path $CoreSourceDir 'EclipseMatParser.cs'),
         (Join-Path $CoreSourceDir 'EclipseMatSuspectDetails.cs'),
         (Join-Path $CoreSourceDir 'JhatComparison.cs'),
+        (Join-Path $CoreSourceDir 'ReportDesign.cs'),
         (Join-Path $CoreSourceDir 'HeapObjectReader.cs'),
         (Join-Path $CoreSourceDir 'HeapContentInspector.cs'),
         (Join-Path $CoreSourceDir 'SuspectDeepDive.cs'),

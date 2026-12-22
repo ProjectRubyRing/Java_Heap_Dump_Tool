@@ -10,22 +10,6 @@ namespace JavaHeapDumpTool
     // and figures and charts between them.
     // =========================================================================
 
-    internal static class FigureColor
-    {
-        public const string Ink = "191919";
-        public const string Muted = "666666";
-        public const string White = "FFFFFF";
-        public const string Soft = "F5F5F5";
-        public const string Line = "C2C2C2";
-        public const string Released = "D4D4D4";
-        // Growth, new data and changed values. Always written out in words as well.
-        public const string Accent = "F47230";
-        public const string AccentSoft = "FDE6DA";
-        // One hue from light to dark for the order of the dumps.
-        public static readonly string[] Phase = { "84B9F3", "1F74D6", "0E3D7E" };
-        public static readonly string[] PhaseText = { Ink, White, White };
-    }
-
     // Meiryo UI has the Latin letters of Verdana. Japanese letters are at most as wide as assumed here.
     internal static class FigureText
     {
@@ -77,10 +61,29 @@ namespace JavaHeapDumpTool
                 : (value / 1e4).ToString("#,##0.0", CultureInfo.InvariantCulture) + "万";
         }
 
+        // The number of lines in a wrapped cell. A line ends after a space or hyphen or beside a Japanese
+        // letter; a word that is longer than a line is cut anywhere.
         public static int Lines(string text, double width, double size, bool bold)
         {
+            double limit = width * 750 / size / (bold ? 1.12 : 1.0);
             int lines = 0;
-            foreach (string line in (text ?? "").Split('\n')) lines += Math.Max(1, (int)Math.Ceiling(Width(line, size, bold) / width));
+            foreach (string line in (text ?? "").Split('\n'))
+            {
+                double used = 0, word = 0; // word: what moves to the next line together with the next letter
+                lines++;
+                foreach (char c in line)
+                {
+                    bool wide = c >= '\u2E80';
+                    int letter = Letter(c);
+                    if (used > 0 && c != ' ' && used + letter > limit)
+                    {
+                        lines++;
+                        used = wide || word >= used ? 0 : word;
+                    }
+                    used += letter;
+                    word = wide || c == ' ' || c == '-' ? 0 : Math.Min(used, word + letter);
+                }
+            }
             return lines;
         }
     }
@@ -108,16 +111,16 @@ namespace JavaHeapDumpTool
         public readonly XlsxSheet Sheet;
         public int Row;                                // the next free row
 
-        public FigureSheet(OpenXmlWorkbookWriter wb, string name, string title, string subtitle)
+        public FigureSheet(OpenXmlWorkbookWriter wb, ReportSheet kind, string title, string subtitle)
         {
-            Sheet = wb.AddSheet(name, FigureColor.Phase[1]);
+            Sheet = wb.AddSheet(kind);
             Sheet.GridPx = Grid;
             // Counted in digits of the standard font: 21 px with Meiryo UI or Yu Gothic, 19 px with Calibri.
             for (int c = 1; c <= Columns; c++) Sheet.SetColumnWidth(c, 2.65);
             Cell(1, 1, Columns, title, XlsxCellStyle.Title);
             Sheet.SetRowHeight(1, 28);
             Cell(2, 1, Columns, subtitle, XlsxCellStyle.Subtitle);
-            Sheet.SetRowHeight(2, 19);
+            Sheet.FitRow(2, 19);
             Row = 4;
         }
 
@@ -137,12 +140,14 @@ namespace JavaHeapDumpTool
         public void Section(string text)
         {
             Cell(Row, 1, Columns, text, XlsxCellStyle.SectionHeader);
+            Sheet.KeepTogether(Row, Row + 1);
             Sheet.SetRowHeight(Row++, 22);
         }
 
         public void Title(int col, int span, string text)
         {
             Cell(Row, col, span, text, XlsxCellStyle.FigureTitle);
+            Sheet.KeepTogether(Row, Row + 1);
             Sheet.SetRowHeight(Row, 20);
         }
 
@@ -150,52 +155,48 @@ namespace JavaHeapDumpTool
         public void Paragraph(string text, XlsxCellStyle style)
         {
             if (string.IsNullOrEmpty(text)) return;
-            double size = style == XlsxCellStyle.Headline ? 12 : 9.5;
             Cell(Row, 2, Columns - 1, text, style);
-            Sheet.SetRowHeight(Row++, FigureText.Lines(text, Width - 20, size, size > 10) * (size + 5) + 4);
+            Sheet.FitRow(Row++, 18);
         }
 
         public void TableHeader(int col, FigureColumn[] columns)
         {
-            int lines = 1;
             foreach (FigureColumn c in columns)
             {
                 Cell(Row, col, c.Span, c.Header, XlsxCellStyle.TableHeader);
-                lines = Math.Max(lines, FigureText.Lines(c.Header, c.Span * Grid - 6, 9.5, true));
                 col += c.Span;
             }
-            Sheet.SetRowHeight(Row, lines == 1 ? 20 : lines * 13.5 + 5);
+            Sheet.KeepTogether(Row, Row + 1);
+            Sheet.FitRow(Row, 20);
         }
 
         // Writes the row at Row. A style of null stands for the style of the column.
         // With grow the row becomes as high as its text; otherwise long text is cut.
         public void TableRow(int col, FigureColumn[] columns, object[] values, XlsxCellStyle?[] styles, bool grow)
         {
-            int lines = 1;
             for (int i = 0; i < columns.Length; i++)
             {
-                object value = values[i];
-                string text = value as string;
-                double width = columns[i].Span * Grid - 12;
                 XlsxCellStyle style = styles != null && styles[i].HasValue ? styles[i].Value : columns[i].Style;
-                if (text != null && grow) lines = Math.Max(lines, FigureText.Lines(text, width, 9.5, false));
-                else if (text != null) value = FigureText.Fit(text, width, 9.5, false);
-                Cell(Row, col, columns[i].Span, value, style);
+                if (style == XlsxCellStyle.DataSize && values[i] is double) style = XlsxStyle.ForMb((double)values[i], false);
+                string text = grow ? null : values[i] as string;
+                Cell(Row, col, columns[i].Span, text == null ? values[i] : FigureText.Fit(text, columns[i].Span * Grid - 12, 9.5, XlsxStyle.All[(int)style].Bold), style);
                 col += columns[i].Span;
             }
-            if (grow) Sheet.SetRowHeight(Row, lines * 13.5 + 5);
+            if (grow) Sheet.FitRow(Row, 18);
         }
+
+        private static int PhaseSpan(List<int> phases) { return phases.Count == 3 ? 4 : phases.Count == 2 ? 5 : 7; }
 
         // Rows of names with one value for each dump; null = not known. Returns the first of these rows.
         public int PhaseTable(int col, int width, string title, string header, string[] names, List<int> phases, long?[][] values, double divisor)
         {
             Title(col, width, title);
             Row++;
-            int span = phases.Count == 3 ? 4 : phases.Count == 2 ? 5 : 7;
+            int span = PhaseSpan(phases);
             FigureColumn[] columns = new FigureColumn[1 + phases.Count];
             columns[0] = new FigureColumn(header, width - span * phases.Count, XlsxCellStyle.DataText);
             for (int k = 0; k < phases.Count; k++)
-                columns[1 + k] = new FigureColumn(SuspectDeepDiveResult.PhaseNames[phases[k]], span, divisor == 1 ? XlsxCellStyle.DataInt : XlsxCellStyle.DataMb);
+                columns[1 + k] = new FigureColumn(SuspectDeepDiveResult.PhaseNames[phases[k]], span, divisor == 1 ? XlsxCellStyle.DataInt : XlsxCellStyle.DataSize);
             TableHeader(col, columns);
             int first = ++Row;
             for (int i = 0; i < names.Length; i++)
@@ -212,33 +213,29 @@ namespace JavaHeapDumpTool
                 TableRow(col, columns, cells, styles, false);
                 Row++;
             }
+            Sheet.KeepTogether(first, Row - 1);
             return first;
         }
 
-        // The rows of a phase table as bars, one colour for each dump.
-        public XlsxFigureChart PhaseChart(int col, int width, int firstRow, string[] names, List<int> phases, long?[][] values, double divisor, bool labeled)
+        // Sizes in MB or KB. A small value must not be labeled with 0.0.
+        public const string SizeLabelFormat = "[>=1]#,##0.0;[>0]0.0###;0.0";
+        public const string SizeAxisFormat = "[>=1000]#,##0;General";
+
+        // The sizes of a phase table as bars, one shade for each dump.
+        public XlsxChartSpec PhaseChart(int col, int width, int firstRow, int rows, List<int> phases, bool labeled)
         {
-            int span = phases.Count == 3 ? 4 : phases.Count == 2 ? 5 : 7;
-            XlsxFigureChart chart = new XlsxFigureChart {
-                Categories = names, CategoryRangeFormula = Range(col, firstRow, firstRow + names.Length - 1),
-                NumberFormat = divisor == 1 ? "#,##0" : "#,##0.0", AxisFormat = divisor == 1 ? "#,##0" : "General"
-            };
+            int span = PhaseSpan(phases);
+            XlsxChartSpec chart = new XlsxChartSpec { CategoryRangeFormula = Range(col, firstRow, firstRow + rows - 1), NumberFormat = SizeLabelFormat, AxisFormat = SizeAxisFormat };
             for (int k = 0; k < phases.Count; k++)
-            {
-                double?[] numbers = new double?[names.Length];
-                for (int i = 0; i < names.Length; i++) if (values[i][phases[k]].HasValue) numbers[i] = values[i][phases[k]].Value / divisor;
-                AddSeries(chart, SuspectDeepDiveResult.PhaseNames[phases[k]], FigureColor.Phase[phases[k]],
-                    col + width - span * (phases.Count - k), firstRow, numbers, labeled);
-            }
+                AddSeries(chart, SuspectDeepDiveResult.PhaseNames[phases[k]], ReportColor.Phase[phases[k]], col + width - span * (phases.Count - k), firstRow, rows, labeled);
             return chart;
         }
 
-        public void AddSeries(XlsxFigureChart chart, string name, string color, int col, int firstRow, double?[] values, bool labeled)
+        public void AddSeries(XlsxChartSpec chart, string name, string color, int col, int firstRow, int rows, bool labeled)
         {
             chart.SeriesNames.Add(name);
             chart.SeriesColorsHex.Add(color);
-            chart.SeriesValueFormulas.Add(Range(col, firstRow, firstRow + values.Length - 1));
-            chart.Values.Add(values);
+            chart.SeriesValueFormulas.Add(Range(col, firstRow, firstRow + rows - 1));
             chart.Labeled.Add(labeled);
         }
 
@@ -264,16 +261,18 @@ namespace JavaHeapDumpTool
             figure.Height = rows * Grid;
             figure.Description = description;
             Sheet.Figures.Add(figure);
+            Sheet.KeepTogether(Row, Row + rows - 1);
             Row += rows;
         }
 
-        public void Chart(XlsxFigureChart chart, int col, int span, int rows)
+        public void Chart(XlsxChartSpec chart, int col, int span, int rows)
         {
             chart.FromCol = col - 1;
             chart.ToCol = col - 1 + span;
             chart.FromRow = Row - 1;
             chart.ToRow = Row - 1 + rows;
             Sheet.Charts.Add(chart);
+            Sheet.KeepTogether(Row, Row + rows - 1);
         }
     }
 
@@ -309,16 +308,16 @@ namespace JavaHeapDumpTool
         {
             string left = FigureText.Fit(name, width * 0.5, size, false);
             string right = FigureText.Fit(value, width - FigureText.Width(left, size, false), size, bold);
-            Text(f, x, y, width, height, "l", Run(left, size, false, FigureColor.Muted), Run(right, size, bold, FigureColor.Ink));
+            Text(f, x, y, width, height, "l", Run(left, size, false, ReportColor.Muted), Run(right, size, bold, ReportColor.Ink));
         }
 
         // Label, large value and the way it changed.
         public static void Tile(XlsxFigure f, double x, double y, double width, string label, string value, string note)
         {
-            Box(f, x, y, width, 84, FigureColor.White, FigureColor.Line);
-            Text(f, x + 14, y + 8, width - 28, 18, "l", Run(FigureText.Fit(label, width - 28, 9, false), 9, false, FigureColor.Muted));
-            Text(f, x + 14, y + 26, width - 28, 30, "l", Run(FigureText.Fit(value, width - 28, 18, true), 18, true, FigureColor.Ink));
-            Text(f, x + 14, y + 58, width - 28, 18, "l", Run(FigureText.Fit(note, width - 28, 9, false), 9, false, FigureColor.Muted));
+            Box(f, x, y, width, 84, ReportColor.White, ReportColor.Line);
+            Text(f, x + 14, y + 8, width - 28, 18, "l", Run(FigureText.Fit(label, width - 28, 9, false), 9, false, ReportColor.Muted));
+            Text(f, x + 14, y + 26, width - 28, 30, "l", Run(FigureText.Fit(value, width - 28, 18, true), 18, true, ReportColor.Ink));
+            Text(f, x + 14, y + 58, width - 28, 18, "l", Run(FigureText.Fit(note, width - 28, 9, false), 9, false, ReportColor.Muted));
         }
     }
 }

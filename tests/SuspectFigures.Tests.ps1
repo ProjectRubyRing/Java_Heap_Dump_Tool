@@ -1,6 +1,8 @@
 ﻿#Requires -Version 5.1
 # Figures for MAT and jhat, and the comparison of what a suspect holds in each dump.
+# Also the design that all sheets share, and saving the report with Excel.
 # Needs neither Java, Eclipse MAT nor Excel: the dumps are small HPROF files written here.
+# Where Excel is installed, its workbook is compared with the one of the C# engine.
 # With a JDK (8 or later) the collections of a real JVM are compared as well.
 param([string]$JavaHome = '')
 Set-StrictMode -Version Latest
@@ -10,7 +12,6 @@ $mod = Join-Path $repo 'src/powershell'
 Import-Module (Join-Path $mod 'EngineLoader.psm1') -Force
 $dive = Import-Module (Join-Path $mod 'SuspectDeepDive.psm1') -Force -PassThru
 Initialize-HeapDumpEngine -CoreSourceDir (Join-Path $repo 'src/core')
-$com = Import-Module (Join-Path $mod 'ExcelComReport.psm1') -Force -PassThru
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
 
@@ -115,7 +116,7 @@ public sealed class ShopHeap
         return Object("java.util.HashMap", "LI", Array("java.util.HashMap$Node[]", table), entries.Count);
     }
 
-    // orders: "id|status|bytes"; tokens: "user|token"
+    // orders: "id|status|bytes"; tokens: "user|token". Without orders the class that holds them is not loaded.
     public static void Write(string path, string[] orders, string[] tokens, int limit, long epochMs)
     {
         ShopHeap h = new ShopHeap();
@@ -127,14 +128,24 @@ public sealed class ShopHeap
         h.Class("java.util.HashMap$Node[]", root, "", "");
         h.Class("com.example.shop.Order", root, "id:L status:L paid:Z payload:L", "");
         List<long[]> orderEntries = new List<long[]>(), tokenEntries = new List<long[]>();
-        foreach (string order in orders)
+        foreach (string order in orders ?? new string[0])
         {
             string[] p = order.Split('|');
             long key = h.Text(p[0]);
             orderEntries.Add(new long[] { key, h.Object("com.example.shop.Order", "LLZL", key, h.Text(p[1]), p[1] == "NEW" ? 0 : 1, h.Bytes(new byte[int.Parse(p[2])])) });
         }
         foreach (string token in tokens) tokenEntries.Add(new long[] { h.Text(token.Split('|')[0]), h.Text(token.Split('|')[1]) });
-        h.Class("com.example.shop.OrderCache", root, "", "ORDERS:L TOKENS:L LIMIT:I", h.Map(orderEntries), h.Map(tokenEntries), limit);
+        if (orders != null) h.Class("com.example.shop.OrderCache", root, "", "ORDERS:L TOKENS:L LIMIT:I", h.Map(orderEntries), h.Map(tokenEntries), limit);
+        h.Save(path, epochMs);
+    }
+
+    // A class that holds one array. With a size of 0 it is not loaded.
+    public static void WriteImage(string path, int size, long epochMs)
+    {
+        ShopHeap h = new ShopHeap();
+        long root = h.Class("java.lang.Object", 0, "", "");
+        h.Class("byte[]", root, "", "");
+        if (size > 0) h.Class("com.example.shop.Banner", root, "", "IMAGE:L", h.Bytes(new byte[size]));
         h.Save(path, epochMs);
     }
 
@@ -186,7 +197,15 @@ function Read-Cells($Parts, [string]$Sheet) {
     $cells = @{}
     $number = [Array]::IndexOf([string[]](Get-SheetNames $Parts), $Sheet) + 1
     $xml = [xml]$Parts["xl/worksheets/sheet$number.xml"]
-    foreach ($cell in $xml.SelectNodes("//*[local-name()='c']")) { if ($cell.InnerText -ne '') { $cells[$cell.r] = $cell.InnerText } }
+    # Excel keeps the texts of all sheets in one list.
+    $shared = @(if ($Parts.ContainsKey('xl/sharedStrings.xml')) { ([xml]$Parts['xl/sharedStrings.xml']).SelectNodes("//*[local-name()='si']") | ForEach-Object { $_.InnerText } })
+    foreach ($cell in $xml.SelectNodes("//*[local-name()='c']")) {
+        $formula = $cell.SelectSingleNode("*[local-name()='f']")
+        if ($null -ne $formula) { $cells["$($cell.r) formula"] = $formula.InnerText }
+        $text = ($cell.SelectNodes("*[local-name()='v' or local-name()='is']") | ForEach-Object { $_.InnerText }) -join ''
+        if ($text -ne '' -and $cell.GetAttribute('t') -eq 's') { $text = $shared[[int]$text] }
+        if ($text -ne '') { $cells[$cell.r] = $text }
+    }
     return $cells
 }
 
@@ -309,26 +328,124 @@ try {
     Check ($packed.Targets[0].Headline -eq $target.Headline -and $packed.Files[2] -eq 'After.hprof.gz' -and (& $files) -eq $kept) 'compressed dumps give the same result and leave no temporary files'
 
     # ----- The report -----
-    $jhat = @{}
-    foreach ($phase in 'Before', 'After') {
+    $readJhat = {
+        param([string]$Phase, [string[]]$Rows)
         $snapshot = New-Object JavaHeapDumpTool.SnapshotData
-        $snapshot.Phase = $phase; $snapshot.FileName = "$phase.hprof"
-        $rows = if ($phase -eq 'Before') { 'com.example.shop.Order|3|75|25', 'byte[]|9|400|100' } else { 'com.example.shop.Order|5|125|25', 'byte[]|17|120500|40000' }
-        $sum = @(0, 0); foreach ($row in $rows) { $sum[0] += [long]$row.Split('|')[1]; $sum[1] += [long]$row.Split('|')[2] }
-        $snapshot.TotalInstances = $sum[0]
-        $tsv = Join-Path $dir "$phase.tsv"
-        [IO.File]::WriteAllText($tsv, ((@("JHAT1|2|7|$($rows.Count)") + $rows) -join "`n").Replace('|', "`t") + "`n")
-        $jhat[$phase] = [JavaHeapDumpTool.JhatSnapshot]::Read($tsv, $snapshot)
+        $snapshot.Phase = $Phase; $snapshot.FileName = "$Phase.hprof"
+        foreach ($row in $Rows) { $snapshot.TotalInstances += [long]$row.Split('|')[1] }
+        $tsv = Join-Path $dir "$Phase.tsv"
+        [IO.File]::WriteAllText($tsv, ((@("JHAT1|2|7|$($Rows.Count)") + $Rows) -join "`n").Replace('|', "`t") + "`n")
+        return [JavaHeapDumpTool.JhatSnapshot]::Read($tsv, $snapshot)
     }
-    $report.JhatResult = [JavaHeapDumpTool.JhatComparison]::Build($jhat.Before, $jhat.After, 'test', 10)
+    $report.JhatResult = [JavaHeapDumpTool.JhatComparison]::Build((& $readJhat 'Before' 'com.example.shop.Order|3|75|25', '[B|9|400|100'),
+        (& $readJhat 'After' 'com.example.shop.Order|5|125|25', '[B|17|120500|40000'), 'test', 10)
+    # The name of a lambda class ends with an address, which is another one in every run.
+    $runs = [JavaHeapDumpTool.JhatComparison]::Build((& $readJhat 'Before' 'com.example.shop.Shop$$Lambda$14/0x0000000800c03000|20|320|16', 'com.example.shop.Shop$$Lambda$14/0x0000000800c04000|10|240|24'),
+        (& $readJhat 'After' 'com.example.shop.Shop$$Lambda$14/0x0000000800d99000|50|800|16'), 'test', 10)
+    Check ($runs.ClassRows.GetLength(0) -eq 1 -and $runs.ClassRows[0, 0] -eq 'com.example.shop.Shop$$Lambda$14' -and
+        $runs.ClassRows[0, 2] -eq 30 -and $runs.ClassRows[0, 3] -eq 50 -and $runs.ClassRows[0, 7] -eq 240) 'jhat compares a lambda class with itself, whatever address its name carries'
     $report.SuspectDeepDive = $deep
     $xlsx = Join-Path $dir 'report.xlsx'
     [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($report, $xlsx, 'Meiryo UI', $true)
     $parts = Read-Parts $xlsx
     $names = Get-SheetNames $parts
-    Check (($names[9..13] -join ',') -eq '10_Eclipse_MAT分析結果,java8_jhat分析結果,MAT図解,jhat図解,容疑対象_前後比較図' -and $names.Count -eq 14) 'the figure sheets follow the numbered sheets'
+    Check (($names[9..13] -join ',') -eq '10_Eclipse_MAT分析結果,11_Java8_jhat分析結果,12_Eclipse_MAT図解,13_Java8_jhat図解,14_容疑対象_前後比較図' -and $names.Count -eq 14) 'the figure sheets follow the numbered sheets'
     foreach ($name in $parts.Keys) { if ($name -match '\.(xml|rels)$') { [void][xml]$parts[$name] } }
-    Check ([JavaHeapDumpTool.FigureReportBuilder]::Note($report) -match '容疑対象_前後比較図.*前後で比較') 'the summary can point to the figures'
+    Check ([JavaHeapDumpTool.FigureReportBuilder]::Note($report) -match '14_容疑対象_前後比較図.*前後で比較') 'the summary can point to the figures'
+
+    # ----- One design for all sheets -----
+    Check (@($names | Where-Object { $_ -notmatch '^\d\d_[^_]' }).Count -eq 0 -and (@(1..14 | ForEach-Object { $_.ToString('00') }) -join ',') -eq (@($names | ForEach-Object { $_.Substring(0, 2) }) -join ',')) 'every sheet has its number'
+    $colored = @(foreach ($name in $parts.Keys) {
+        foreach ($color in [regex]::Matches($parts[$name], '(?i)(?:srgbClr val|rgb)="(?:[0-9a-f]{2})?([0-9a-f]{2})([0-9a-f]{2})([0-9a-f]{2})"')) {
+            if ($color.Groups[1].Value -ne $color.Groups[2].Value -or $color.Groups[2].Value -ne $color.Groups[3].Value) { "$name $($color.Value)" }
+        }
+    })
+    Check ($colored.Count -eq 0) "sheets, charts and figures use shades of gray only $(@($colored | Select-Object -First 3) -join ', ')"
+    $literals = @(foreach ($file in 'Java8JhatRunner.psm1', 'LauncherDialog.psm1', '../../Analyze-HeapDumps.ps1') {
+        [regex]::Matches([IO.File]::ReadAllText((Join-Path $mod $file)), '「(\d\d_[^」{]+)」') | ForEach-Object { $_.Groups[1].Value }
+    })
+    Check ($literals.Count -ge 8 -and @($literals | Where-Object { $_ -notin $names }).Count -eq 0) "the dialog and the help name the sheets as they are called $(@($literals | Where-Object { $_ -notin $names }) -join ', ')"
+
+    $blank = @(foreach ($name in $parts.Keys) {
+        if ($name -match '^xl/worksheets/sheet\d+\.xml$') { ([xml]$parts[$name]).SelectNodes("//*[local-name()='c'][@t='inlineStr' and .='']") | ForEach-Object { "$name $($_.r)" } }
+    })
+    Check ($blank.Count -eq 0) "what is not known is N/A or -, never an empty cell $(@($blank | Select-Object -First 5) -join ', ')"
+
+    # Excel refuses a workbook whose data bars do not name their extension by a valid number.
+    $bars = 0
+    foreach ($name in $parts.Keys) {
+        if ($name -notmatch '^xl/worksheets/sheet\d+\.xml$') { continue }
+        $sheetXml = [xml]$parts[$name]
+        $ids = @($sheetXml.SelectNodes("//*[local-name()='ext']/*[local-name()='id']") | ForEach-Object { $_.InnerText })
+        $rules = @($sheetXml.SelectNodes("//*[local-name()='ext']//*[local-name()='cfRule']") | ForEach-Object { $_.id })
+        $number = [Guid]::Empty
+        if (($ids -join ',') -cne ($rules -join ',') -or @($ids | Sort-Object -Unique).Count -ne $ids.Count -or
+            @($ids | Where-Object { -not [Guid]::TryParseExact($_, 'B', [ref]$number) }).Count -gt 0) { throw "FAIL: ${name}: data bars '$($ids -join ',')' with '$($rules -join ',')'" }
+        $bars += $ids.Count
+    }
+    Check ($bars -gt 0) "all $bars data bars have an extension with a number of its own"
+
+    # What is printed: all cells and figures, and nothing else.
+    $areas = @(([xml]$parts['xl/workbook.xml']).workbook.definedNames.definedName | Where-Object { $_.name -eq '_xlnm.Print_Area' })
+    $wrong = @(for ($i = 1; $i -le $names.Count; $i++) {
+        $area = $areas | Where-Object { $_.localSheetId -eq [string]($i - 1) }
+        if ($null -eq $area -or $area.InnerText -notmatch "^'$([regex]::Escape($names[$i - 1]))'!\`$A\`$1:\`$([A-Z]+)\`$(\d+)$") { $names[$i - 1]; continue }
+        $right = 0; foreach ($letter in $Matches[1].ToCharArray()) { $right = 26 * $right + [int]$letter - 64 }
+        $bottom = [int]$Matches[2]
+        $sheetXml = [xml]$parts["xl/worksheets/sheet$i.xml"]
+        $lastRow = ($sheetXml.SelectNodes("//*[local-name()='row']") | ForEach-Object { [int]$_.r } | Measure-Object -Maximum).Maximum
+        $rels = "xl/worksheets/_rels/sheet$i.xml.rels"
+        $ends = @(if ($parts.ContainsKey($rels)) {
+            $target = @(([xml]$parts[$rels]).Relationships.Relationship | Where-Object { $_.Type -like '*/drawing' })[0].Target
+            ([xml]$parts['xl/' + $target.Replace('../', '')]).SelectNodes("//*[local-name()='to']")
+        })
+        # An anchor ends in the column and row with this index, counted from 0, or on the line before it.
+        $outside = @($ends | Where-Object {
+            [int]$_.col + $(if ([long]$_.colOff -gt 0) { 1 } else { 0 }) -gt $right -or [int]$_.row + $(if ([long]$_.rowOff -gt 0) { 1 } else { 0 }) -gt $bottom
+        })
+        if ($lastRow -gt $bottom -or $outside.Count -gt 0) { $names[$i - 1] }
+    })
+    Check ($wrong.Count -eq 0) "every sheet prints all of its cells and figures $($wrong -join ', ')"
+
+    # Excel cuts a chart or a figure where a page is full. The pages must end before that.
+    $wrong = @(foreach ($i in 1, 12, 13, 14) {
+        $ws = ([xml]$parts["xl/worksheets/sheet$i.xml"]).DocumentElement
+        $rel = ([xml]$parts["xl/worksheets/_rels/sheet$i.xml.rels"]).Relationships.Relationship.Target
+        $anchors = @(([xml]$parts['xl/' + $rel.Replace('../', '')]).SelectNodes("//*[local-name()='twoCellAnchor']"))
+        $ends = @($ws.SelectNodes("*[local-name()='rowBreaks']/*") | ForEach-Object { [int]$_.id })
+        foreach ($anchor in $anchors) {
+            if (@($ends | Where-Object { $_ -gt [int]$anchor.from.row -and $_ -lt [int]$anchor.to.row }).Count -gt 0) { "$($names[$i - 1]): a page ends in a figure" }
+        }
+        # Directly after the end of a page, the upper line of a chart would be printed on both pages.
+        if (@($anchors | Where-Object { [int]$_.from.row -in $ends }).Count -gt 0) { "$($names[$i - 1]): a page starts with the edge of a chart" }
+        if ($i -eq 1 -and [int]$anchors[0].from.row - 1 -notin $ends) { 'the charts of the summary do not start on a new page' }
+        $heights = @{}
+        foreach ($row in $ws.sheetData.row) { if ($row.GetAttribute('ht')) { $heights[[int]$row.r] = [double]$row.GetAttribute('ht') } }
+        $upright = $ws.pageSetup.orientation -eq 'portrait'
+        $width = ($ws.cols.col | ForEach-Object { 6 * [double]$_.width } | Measure-Object -Sum).Sum
+        # Measured in Excel: 94 % of what the widths of the columns on the screen suggest.
+        $room = 0.945 * 72 * $(if ($upright) { 10.69 } else { 7.27 }) * [Math]::Max(1, $width / 72 / $(if ($upright) { 7.47 } else { 10.89 }))
+        $last = (@($anchors | ForEach-Object { [int]$_.to.row }) + @($ws.sheetData.row | ForEach-Object { [int]$_.r }) | Measure-Object -Maximum).Maximum
+        $first = 1
+        foreach ($end in $ends + $last) {
+            $sum = 0.0
+            for ($r = $first; $r -le $end; $r++) { $sum += $(if ($heights.ContainsKey($r)) { $heights[$r] } else { [double]$ws.sheetFormatPr.defaultRowHeight }) }
+            if ($sum -gt $room) { "$($names[$i - 1]): rows $first to $end need $sum of $room points" }
+            $first = $end + 1
+        }
+    })
+    Check ($wrong.Count -eq 0) "no chart or figure is cut by the end of a printed page $($wrong -join ', ')"
+
+    $formats = @(([xml]$parts['xl/styles.xml']).styleSheet.cellXfs.xf)
+    $ranks = @(foreach ($name in $parts.Keys) {
+        if ($name -notmatch '^xl/worksheets/sheet\d+\.xml$') { continue }
+        $sheetXml = [xml]$parts[$name]
+        foreach ($cell in $sheetXml.SelectNodes("//*[local-name()='c'][.='順位' or .='優先度']")) {
+            $below = $sheetXml.SelectSingleNode("//*[local-name()='c'][@r='$($cell.r -replace '\d+$')$(1 + [int]($cell.r -replace '^\D+'))']")
+            if ($null -ne $below -and -not $below.GetAttribute('t')) { "$name $($formats[[int]$below.s].alignment.GetAttribute('horizontal'))" }
+        }
+    })
+    Check ($ranks.Count -ge 5 -and @($ranks | Where-Object { $_ -notlike '* center' }).Count -eq 0) "ranks are centered in all $($ranks.Count) tables $(@($ranks | Where-Object { $_ -notlike '* center' }) -join ', ')"
 
     $drawing = @{}
     foreach ($i in 12..14) {
@@ -336,10 +453,10 @@ try {
         $drawing[$names[$i - 1]] = [xml]$parts['xl/' + $rel.Replace('../', '')]
     }
     $shapes = { param($Sheet) @($drawing[$Sheet].SelectNodes("//*[local-name()='sp']") | ForEach-Object { @($_.SelectNodes(".//*[local-name()='t']") | ForEach-Object { $_.InnerText }) -join '' }) }
-    $figure = (& $shapes '容疑対象_前後比較図') -join '|'
+    $figure = (& $shapes '14_容疑対象_前後比較図') -join '|'
     Check ($figure -match '3 件' -and $figure -match '5 件' -and $figure -match 'まだ入っていません' -and $figure -match 'status = "NEW"' -and $figure -match 'status = "SHIPPED"' -and
         $figure -match '値が変わったもの 1 件' -and $figure -match 'B-1') 'the picture shows the contents of both dumps side by side, with an item that changed'
-    $route = (& $shapes 'MAT図解') -join '|'
+    $route = (& $shapes '12_Eclipse_MAT図解') -join '|'
     Check ($route -match 'OrderCache' -and $route -match 'ORDERS' -and $route -match 'GC Root' -and $route -match '蓄積点') 'the picture of MAT shows the way from the GC root to the data'
     foreach ($xml in $drawing.Values) {
         $ids = @($xml.SelectNodes("//*[local-name()='cNvPr']") | ForEach-Object { $_.id })
@@ -359,7 +476,7 @@ try {
         if ($name -notmatch '^xl/charts/chart\d+\.xml$') { continue }
         foreach ($cache in ([xml]$parts[$name]).SelectNodes("//*[local-name()='numRef' or local-name()='strRef']")) {
             $formula = $cache.SelectSingleNode("*[local-name()='f']").InnerText
-            if ($formula -notmatch "^'(MAT図解|jhat図解|容疑対象_前後比較図)'!\`$([A-Z]+)\`$(\d+):\`$[A-Z]+\`$(\d+)$") { continue }
+            if ($formula -notmatch "^'(12_Eclipse_MAT図解|13_Java8_jhat図解|14_容疑対象_前後比較図)'!\`$([A-Z]+)\`$(\d+):\`$[A-Z]+\`$(\d+)$") { continue }
             $sheet = $Matches[1]; $column = $Matches[2]; $first = [int]$Matches[3]; $last = [int]$Matches[4]
             $cells = Read-Cells $parts $sheet
             $points = @{}
@@ -378,9 +495,9 @@ try {
     }
     Check ($compared -ge 20) 'the charts show the numbers of their tables'
 
-    $targets = Read-Cells $parts '容疑対象_前後比較図'
+    $targets = Read-Cells $parts '14_容疑対象_前後比較図'
     $links = @(foreach ($i in 12, 14) { ([xml]$parts["xl/worksheets/sheet$i.xml"]).SelectNodes("//*[local-name()='hyperlink']") | ForEach-Object { $_.location } })
-    $wrong = @($links | Where-Object { $_ -notmatch "^'容疑対象_前後比較図'!(A\d+)$" -or $targets[$Matches[1]] -notlike '容疑*' })
+    $wrong = @($links | Where-Object { $_ -notmatch "^'14_容疑対象_前後比較図'!(A\d+)$" -or $targets[$Matches[1]] -notlike '容疑*' })
     Check ($links.Count -eq $deep.Targets.Count + 1 -and $wrong.Count -eq 0) 'the links lead to the start of a suspect'
 
     $plain = Join-Path $dir 'plain.xlsx'
@@ -393,7 +510,7 @@ try {
     Check ($tokens.Status -eq '変化' -and $tokens.Values[2] -eq 'HashMap(1件)') 'a field that is named like a secret shows only the number of its entries'
     $report.SuspectDeepDive = Invoke-SuspectDeepDive -Report $report -HideValues
     $hidden = Join-Path $dir 'hidden.xlsx'
-    [JavaHeapDumpTool.FigureReportBuilder]::Save($report, $hidden, 'Meiryo UI')
+    [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($report, $hidden, 'Meiryo UI', $true)
     $all = @((Read-Parts $hidden).Values) -join ''
     Check ($report.SuspectDeepDive.Targets[0].States[2].Count -eq 5 -and $all -notmatch 'SHIPPED|A-1|B-1' -and $all -match '文字') 'hidden values leave the counts and types only'
 
@@ -403,26 +520,67 @@ try {
     $guarded = New-Report ([ordered]@{ Before = $dumps.Before; After = $vault }) $mat
     $guarded.SuspectDeepDive = Invoke-SuspectDeepDive -Report $guarded
     $target = @($guarded.SuspectDeepDive.Targets | Where-Object { $_.Member -eq 'TOKENS' })[0]
-    [JavaHeapDumpTool.FigureReportBuilder]::Save($guarded, $hidden, 'Meiryo UI')
+    [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($guarded, $hidden, 'Meiryo UI', $true)
     $all = @((Read-Parts $hidden).Values) -join ''
     Check ($target.States[2].Added -eq 150 -and $target.Samples.Count -gt 0 -and ($target.Notes -join '') -match '機密' -and $all -notmatch 'user1|pw-1') 'a map of tokens is counted without showing its keys and values'
 
-    # A mistyped setting must not show values that were meant to be hidden.
+    # A mistyped setting must not show values that were meant to be hidden, nor select another analysis or engine.
     $settings = Join-Path $dir 'settings.json'
-    [IO.File]::WriteAllText($settings, '{ "report": { "suspectValueDisplay": "hide" } }')
-    $message = ''
-    try { & (Join-Path $repo 'Analyze-HeapDumps.ps1') -NoDialog -ExcelEngine OpenXml -ConfigPath $settings -AfterFiles $dumps.After -OutputPath (Join-Path $dir 'typo.xlsx') *> $null }
-    catch { $message = $_.Exception.Message }
-    Check ($message -match 'suspectValueDisplay.*hide' -and -not [IO.File]::Exists((Join-Path $dir 'typo.xlsx'))) 'a mistyped display setting is refused'
+    foreach ($case in @(@('report', 'suspectValueDisplay', 'hide'), @('analysis', 'mode', 'Fast'), @('report', 'excelEngine', 'Excel'))) {
+        [IO.File]::WriteAllText($settings, ('{{ "{0}": {{ "{1}": "{2}" }} }}' -f $case))
+        $message = ''
+        try { & (Join-Path $repo 'Analyze-HeapDumps.ps1') -NoDialog -ExcelEngine OpenXml -ConfigPath $settings -AfterFiles $dumps.After -OutputPath (Join-Path $dir 'typo.xlsx') *> $null }
+        catch { $message = $_.Exception.Message }
+        Check ($message -match "$($case[0])\.$($case[1]) .*: $($case[2])$" -and -not [IO.File]::Exists((Join-Path $dir 'typo.xlsx'))) "a mistyped $($case[1]) is refused"
+    }
 
     # ----- One dump, and a dump that cannot be read -----
     $single = New-Report ([ordered]@{ After = $dumps.After }) $mat
     $single.SuspectDeepDive = Invoke-SuspectDeepDive -Report $single
     $one = Join-Path $dir 'single.xlsx'
-    [JavaHeapDumpTool.FigureReportBuilder]::Save($single, $one, 'Meiryo UI')
-    $cells = (Read-Cells (Read-Parts $one) '容疑対象_前後比較図').Values -join '|'
+    [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($single, $one, 'Meiryo UI', $true)
+    $written = Read-Parts $one
+    $cells = (Read-Cells $written '14_容疑対象_前後比較図').Values -join '|'
     Check ($single.SuspectDeepDive.Targets[0].Outcome -eq '単一時点' -and $single.SuspectDeepDive.Targets[0].Samples.Count -eq 4 -and
         $cells -notmatch 'Before|During|前後比較|新規|残存|増え') 'a single dump is described without a comparison'
+    Check (@($written.Values | Where-Object { $_ -match '>static フィールド。[^<]*解放されません。<' }).Count -eq 1) 'its figure has room for the whole sentence about the holder'
+
+    # ----- A holder that does not exist in every dump -----
+    $gone = Join-Path $dir 'gone.hprof'
+    $early = Join-Path $dir 'early.hprof'
+    [ShopHeap]::Write($gone, $null, @(), 0, $start + 2400000)
+    [ShopHeap]::Write($early, $null, @(), 0, $start - 600000)
+    foreach ($case in @(
+        @{ Dumps = [ordered]@{ Before = $dumps.Before; After = $gone }; Headline = 'Before の 3 件は、After ではすべてなくなっています。'; Figure = '残っていません'; Other = 'まだ' },
+        @{ Dumps = [ordered]@{ Before = $early; After = $dumps.Before }; Headline = 'Before では未ロードでしたが、After では Order が 3 件・* 入ったままです。'; Figure = 'クラスがまだロードされていません'; Other = '残っていません' })) {
+        $changed = New-Report $case.Dumps $mat
+        $changed.SuspectDeepDive = Invoke-SuspectDeepDive -Report $changed
+        $target = $changed.SuspectDeepDive.Targets[0]
+        [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($changed, $one, 'Meiryo UI', $true)
+        $written = Read-Parts $one
+        $figure = @($written.Keys | Where-Object { $_ -like 'xl/drawings/drawing*.xml' } | ForEach-Object { $written[$_] } | Where-Object { $_ -match 'OrderCache.ORDERS の中身' }) -join ''
+        Check ($target.Title -eq 'OrderCache.ORDERS' -and $target.Headline -like $case.Headline -and $figure.Contains($case.Figure) -and -not $figure.Contains($case.Other)) "described as: $($case.Headline)"
+    }
+    $image = @{}
+    foreach ($phase in 'Before', 'During', 'After') {
+        foreach ($size in 0, 70000) {
+            $image["$phase $size"] = Join-Path $dir "image $phase $size.hprof"
+            [ShopHeap]::WriteImage($image["$phase $size"], $size, $start + 600000 * @('Before', 'During', 'After').IndexOf($phase))
+        }
+    }
+    foreach ($case in @(
+        @(70000, 0, 0, 'Before の byte[[]70,000]（68.4 KB）は、After には残っていません。', '減少'),
+        @(0, 70000, 0, 'During の byte[[]70,000]（68.4 KB）は、After には残っていません。一時的な使用と考えられます。', '一時的に増加'),
+        @(0, 0, 70000, 'Before では未ロードでしたが、After では byte[[]70,000]（68.4 KB）を保持しています。', '増えたまま残存'),
+        @(70000, 70000, 70000, '前後とも同じ大きさの byte[[]70,000] を保持しています（68.4 KB）。', '増減なし'))) {
+        $changed = New-Report ([ordered]@{ Before = $image["Before $($case[0])"]; During = $image["During $($case[1])"]; After = $image["After $($case[2])"] }) $null
+        $suspect = New-Object JavaHeapDumpTool.EclipseMatSuspectDetail
+        $suspect.Phase = 'After'; $suspect.HolderKind = 'static'; $suspect.HolderClass = 'com.example.shop.Banner'; $suspect.HolderMember = 'IMAGE'
+        $changed.EclipseMatResult = New-Object JavaHeapDumpTool.EclipseMatComparisonResult
+        $changed.EclipseMatResult.SuspectDetails.Add($suspect)
+        $target = (Invoke-SuspectDeepDive -Report $changed).Targets[0]
+        Check ($target.Title -eq 'Banner.IMAGE' -and $target.Headline -like $case[3] -and $target.Outcome -eq $case[4]) "described as: $($target.Headline)"
+    }
 
     $broken = New-Report $pair $mat
     $bytes = [IO.File]::ReadAllBytes($dumps.After)
@@ -431,7 +589,7 @@ try {
     $nothing = Invoke-SuspectDeepDive -Report $broken -WarningAction SilentlyContinue
     Check ($null -eq $nothing -and $broken.AnalysisNotes.Count -eq $notes + 1 -and $broken.AnalysisNotes[$notes] -match '比較できませんでした') 'a damaged dump is reported and does not stop the report'
     [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($broken, $one, 'Meiryo UI', $true)
-    Check ((Get-SheetNames (Read-Parts $one))[-1] -eq 'MAT図解') 'the other figures are still there'
+    Check ((Get-SheetNames (Read-Parts $one))[-1] -eq '12_Eclipse_MAT図解') 'the other figures are still there'
 
     # ----- Every kind of collection, as a real JVM stores it -----
     if ($JavaHome) {
@@ -448,9 +606,18 @@ try {
         } | ForEach-Object { $_.Title })
         if ($wrong.Count -gt 0) { throw "FAIL: compared incorrectly: $($wrong -join ', ')" }
         Check ($held.Count -eq 32) 'every collection of a real JVM is compared item by item'
+        # A linked queue or a skip list does not store its size. Above the limit of the comparison it is still counted in full.
+        $few = New-Object JavaHeapDumpTool.SuspectDeepDiveOptions
+        $few.MaxTargets = 100
+        $few.MaxEntries = 100
+        $held = @([JavaHeapDumpTool.SuspectDeepDiveAnalyzer]::Analyze((New-Report $jvm $null), $jvm.Before, '', $jvm.After, $few).Targets | Where-Object { $_.HolderClass -like 'HeldCollections*' })
+        $wrong = @($held | Where-Object { $_.States[0].Count -ne 10 -or $_.States[2].Count -ne 200 -or $_.ItemsMatched -or $_.Outcome -ne '増えたまま残存' } | ForEach-Object { "$($_.Title) $($_.States[2].Count)" })
+        if ($wrong.Count -gt 0) { throw "FAIL: counted incorrectly: $($wrong -join ', ')" }
+        Check ($held.Count -eq 32) 'collections with more items than the comparison allows are counted in full'
     }
 
-    # ----- Excel COM: the same sheets are copied into its workbook -----
+    # ----- Excel COM: Excel opens the workbook of the C# engine and saves it -----
+    $com = Import-Module (Join-Path $mod 'ExcelComReport.psm1') -Force -PassThru
     $report.SuspectDeepDive = $deep
     $log = New-Object 'System.Collections.Generic.List[string]'
     function New-Fake($Properties, $Methods) {
@@ -458,31 +625,61 @@ try {
         foreach ($name in $Methods.Keys) { $object | Add-Member -MemberType ScriptMethod -Name $name -Value $Methods[$name] }
         return $object
     }
-    $sheet = New-Fake @{ Name = '01'; Log = $log } @{ Select = { $this.Log.Add('select ' + $this.Name) } }
-    $final = New-Fake @{ Name = '10' } @{}
-    $target = New-Fake @{ Worksheets = (New-Fake @{ Count = 2; First = $sheet; Last = $final } @{ Item = { param($i) if ($i -eq 1) { $this.First } else { $this.Last } } }) } @{}
-    $source = New-Fake @{ Log = $log; Worksheets = (New-Fake @{ Log = $log; Fail = $false } @{ Copy = {
-        param($Before, $After)
-        if ($this.Fail) { throw 'no room' }
-        $this.Log.Add('copy after ' + $After.Name)
-    } }) } @{ Close = { param($Save) $this.Log.Add("close $Save") } }
-    $excel = New-Fake @{ Workbooks = (New-Fake @{ Log = $log; Source = $source; Path = ''; Sheets = '' } @{ Open = {
+    $book = New-Fake @{ Log = $log; Fail = $false } @{
+        SaveAs = {
+            param($Path, $Format)
+            if ($this.Fail) { throw 'no room' }
+            $this.Log.Add("save $Format")
+            [IO.File]::WriteAllText($Path, 'saved by Excel')
+        }
+        Close = { param($Save) $this.Log.Add("close $Save") }
+    }
+    $books = New-Fake @{ Log = $log; Book = $book; Sheets = '' } @{ Open = {
         param($Path, $Links, $ReadOnly)
-        $this.Path = $Path
         $this.Sheets = (Get-SheetNames (Read-Parts $Path)) -join ','
         $this.Log.Add("open $Links $ReadOnly")
-        return $this.Source
-    } }) } @{}
+        return $this.Book
+    } }
+    $excel = New-Fake @{ Log = $log; Workbooks = $books; Visible = $true; DisplayAlerts = $true; ScreenUpdating = $true; EnableEvents = $true } @{ Quit = { $this.Log.Add('quit') } }
+    $folder = Join-Path $dir 'com'
+    $published = Join-Path $folder 'report.xlsx'
     $kept = & $files
-    $copy = { param($e, $w, $r) Add-ExcelFigureSheets -Excel $e -Workbook $w -Report $r }
-    & $com $copy $excel $target $report
-    Check ($excel.Workbooks.Sheets -eq 'MAT図解,jhat図解,容疑対象_前後比較図' -and ($log -join ',') -eq 'open 0 True,copy after 10,select 01,close False') 'Excel copies all figure sheets behind the last sheet'
-    Check ($excel.Workbooks.Path.StartsWith($temp) -and (& $files) -eq $kept) 'the copied file is deleted'
-    $source.Worksheets.Fail = $true
-    $log.Clear()
-    $message = ''
-    try { & $com $copy $excel $target $report } catch { $message = $_.Exception.Message }
-    Check ($message -match 'no room' -and ($log -join ',') -eq 'open 0 True,close False' -and (& $files) -eq $kept) 'a failed copy is closed and deleted, and reported to the caller'
+    & $com { param($Fake) $script:FakeExcel = $Fake; function script:New-Object { return $script:FakeExcel } } $excel
+    try {
+        $saved = Export-HeapAnalysisExcelCom -Report $report -OutputPath $published
+        Check ($saved -eq $published -and [IO.File]::ReadAllText($published) -eq 'saved by Excel' -and $books.Sheets -eq ($names -join ',') -and
+            ($log -join ',') -eq 'open 0 True,save 51,close False,quit' -and -not $excel.DisplayAlerts) 'Excel saves the workbook of the C# engine and is closed'
+        $book.Fail = $true
+        $log.Clear()
+        $message = ''
+        try { [void](Export-HeapAnalysisExcelCom -Report $report -OutputPath $published) } catch { $message = $_.Exception.Message }
+        Check ($message -match 'no room' -and ($log -join ',') -eq 'open 0 True,close False,quit' -and [IO.File]::ReadAllText($published) -eq 'saved by Excel' -and
+            [IO.Directory]::GetFiles($folder).Count -eq 1 -and (& $files) -eq $kept) 'a failed save keeps the earlier report and leaves no temporary files'
+    }
+    finally { & $com { Remove-Item function:New-Object } }
+
+    # The two engines must not differ in a single cell.
+    if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and $null -ne [Type]::GetTypeFromProgID('Excel.Application')) {
+        $byExcel = Join-Path $dir 'excel.xlsx'
+        [void](Export-HeapAnalysisExcelCom -Report $report -OutputPath $byExcel)
+        $excelParts = Read-Parts $byExcel
+        $compared = 0
+        foreach ($name in $names) {
+            $ours = Read-Cells $parts $name
+            $theirs = Read-Cells $excelParts $name
+            foreach ($address in $ours.Keys) {
+                $left = $ours[$address]; $right = $theirs[$address]
+                $one = 0.0; $two = 0.0
+                $same = $left -ceq $right -or ([double]::TryParse($left, 'Float', [Globalization.CultureInfo]::InvariantCulture, [ref]$one) -and
+                    [double]::TryParse($right, 'Float', [Globalization.CultureInfo]::InvariantCulture, [ref]$two) -and [Math]::Abs($one - $two) -le 1e-9 * [Math]::Abs($one))
+                if (-not $same) { throw "FAIL: $name $address is '$right' instead of '$left' in the workbook saved by Excel" }
+                $compared++
+            }
+            if ($theirs.Count -ne $ours.Count) { throw "FAIL: $name has $($theirs.Count) instead of $($ours.Count) cells" }
+        }
+        $charts = { param($p) @($p.Keys | Where-Object { $_ -match '^xl/charts/chart\d+\.xml$' }).Count }
+        Check ($compared -gt 500 -and (& $charts $excelParts) -eq (& $charts $parts)) "Excel keeps all $compared cells and every chart"
+    }
 }
 finally {
     foreach ($name in $previous.Keys) { [Environment]::SetEnvironmentVariable($name, $previous[$name]) }

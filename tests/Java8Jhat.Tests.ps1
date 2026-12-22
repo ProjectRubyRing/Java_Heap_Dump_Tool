@@ -122,7 +122,7 @@ try {
             Invoke-Java8JhatAnalysis $path $report -WarningAction SilentlyContinue
         } $exe $testReport $scenario $trace
         $expectedDumps = if ($scenario -eq 'AfterFailed') { 2 } elseif ($scenario -eq 'MissingOutput') { 1 } else { 0 }
-        Check (-not $failedRun.HasData -and $failedRun.WarningMessage -match 'フォールバック' -and
+        Check (-not $failedRun.HasData -and $failedRun.WarningMessage -match '通常の分析だけ' -and
             $trace.Dumps -eq $expectedDumps -and -not [IO.Directory]::Exists($trace.Work)) "$scenario skips incomplete analysis and cleans up"
     }
 
@@ -144,9 +144,9 @@ try {
         Set-TestOutput ([IO.Path]::GetFileName($bad))
         $warnings = @(& $cli @common @pair -Java8Path $bad 3>&1 | Where-Object { $_ -is [System.Management.Automation.WarningRecord] })
         $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
-        Check (($warnings -join ' ') -match 'jhat.*フォールバック' -and -not $result.java8Jhat.hasData -and
+        Check (($warnings -join ' ') -match 'jhat.*通常の分析だけ' -and -not $result.java8Jhat.hasData -and
             $result.overallVerdict -eq $normal.overallVerdict -and (Read-XlsxXml $out 'xl/workbook.xml').workbook.sheets.sheet.Count -eq 9 -and
-            (Read-XlsxXml $out 'xl/worksheets/sheet1.xml').DocumentElement.InnerText -match 'jhat.*フォールバック') 'missing and non-executable tools warn without corrupting the normal workbook'
+            (Read-XlsxXml $out 'xl/worksheets/sheet1.xml').DocumentElement.InnerText -match 'jhat.*通常の分析だけ') 'missing and non-executable tools warn without corrupting the normal workbook'
     }
 
     if ($Java8Path) {
@@ -168,7 +168,7 @@ try {
         $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
         Check ($result.java8Jhat.hasData -and $result.java8Jhat.version -match '1\.8' -and $result.overallVerdict -eq $normal.overallVerdict) 'actual jhat on a ZIP pair with gzip and JSON configuration'
         $sheets = (Read-XlsxXml $out 'xl/workbook.xml').workbook.sheets.sheet
-        Check ($sheets.Count -eq 10 -and $sheets[9].name -ceq 'java8_jhat分析結果') 'exact additional worksheet name'
+        Check ($sheets.Count -eq 10 -and $sheets[9].name -ceq '11_Java8_jhat分析結果') 'exact additional worksheet name'
         $xml = Read-XlsxXml $out 'xl/worksheets/sheet10.xml'
         $war = $xml.SelectSingleNode("//*[local-name()='row'][*[local-name()='c'][1]='com.example.orderapp.WarOrderDto']")
         Check ($null -ne $war -and $war.c[2].InnerText -eq '100' -and $war.c[3].InnerText -eq '1450' -and $war.c[4].InnerText -eq '1350') 'jhat numbers reach XLSX in Before/After order'
@@ -203,14 +203,14 @@ try {
         $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
         $names = @((Read-XlsxXml $out 'xl/workbook.xml').workbook.sheets.sheet | ForEach-Object { $_.name })
         $suspects = (Read-XlsxXml $out 'xl/worksheets/sheet12.xml').DocumentElement.InnerText
-        Check (($names[9..11] -join ',') -ceq 'java8_jhat分析結果,jhat図解,容疑対象_前後比較図' -and $names.Count -eq 12 -and
+        Check (($names[9..11] -join ',') -ceq '11_Java8_jhat分析結果,13_Java8_jhat図解,14_容疑対象_前後比較図' -and $names.Count -eq 12 -and
             $suspects -match 'WarOrderCache\.WAR_STATIC_MAP' -and $suspects -match '1,350 件加わって、After は 1,450 件' -and
-            $result.overallVerdict -eq $normal.overallVerdict -and ($result.analysisNotes -join '') -match '容疑対象_前後比較図') 'figures of jhat and of what the suspects hold, with the same verdict'
+            $result.overallVerdict -eq $normal.overallVerdict -and ($result.analysisNotes -join '') -match '14_容疑対象_前後比較図') 'figures of jhat and of what the suspects hold, with the same verdict'
         @{ analysis=@{ java8Path=$jdk.Java; topSuspectDetails=0 } } | ConvertTo-Json | Set-Content -LiteralPath $config -Encoding UTF8
         Set-TestOutput 'no-details'
         & $cli @common -ConfigPath $config @pair | Out-Null
         $names = @((Read-XlsxXml $out 'xl/workbook.xml').workbook.sheets.sheet | ForEach-Object { $_.name })
-        Check ($names.Count -eq 11 -and $names[10] -ceq 'jhat図解') 'topSuspectDetails 0 leaves out the comparison of the contents'
+        Check ($names.Count -eq 11 -and $names[10] -ceq '13_Java8_jhat図解') 'topSuspectDetails 0 leaves out the comparison of the contents'
     }
 } finally {
     Remove-Item -LiteralPath $root -Recurse -Force

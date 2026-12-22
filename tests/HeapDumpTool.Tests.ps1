@@ -120,7 +120,7 @@ Assert-True (Test-Path -LiteralPath $excelOut) 'Excel レポート (.xlsx) が�
 # report itself must succeed (a Range returned from a helper used to break sheet 09).
 $excelInstalled = $null -ne [Type]::GetTypeFromProgID('Excel.Application')
 if ($ExcelEngine -eq 'Auto' -and $excelInstalled) {
-    $fallback = @($exportWarnings | Where-Object { [string]$_ -like '*OpenXML エンジンへフォールバック*' })
+    $fallback = @($exportWarnings | Where-Object { [string]$_ -like 'Excel で保存できなかったため*' })
     Assert-True ($fallback.Count -eq 0) ('Excel 導入環境では COM エンジンで出力できた (フォールバックなし){0}' -f $(if ($fallback.Count -gt 0) { ': ' + [string]$fallback[0] } else { '' }))
 }
 $jsonSummary = [System.IO.Path]::ChangeExtension($excelOut, '.summary.json')

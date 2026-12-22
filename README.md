@@ -13,13 +13,14 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
 
 1. **PowerShell 5.1 × 内蔵 C# 5.0 高速解析エンジン (500MB〜4GB HPROF 対応)**
    - Windows 11 標準の `.NET Framework 4.x` (`Add-Type`) でコアエンジンを JIT コンパイル＋SHA-256 キャッシュ。PowerShell 7 でも最適化 (`/optimize+`) を有効にしてコンパイルします（指定しないと JIT 最適化が無効になり、解析時間が約 2.5 倍になるため）。ソースの更新で不要になった古いキャッシュ DLL は自動で削除します。
-   - **ページ分割配列 (`PagedIntArray` / `PagedLongArray`)** により .NET Framework の単一配列 2GB 制限を回避。
+   - **ページ分割配列 (`PagedArray`)** により .NET Framework の単一配列 2GB 制限を回避。
+   - 複数の HPROF は、空き物理メモリに収まる件数まで**同時に解析**します。件数はコンソールに表示します。空きメモリが足りないときは、従来と同じく 1 件ずつ解析します。どちらでも結果は同じです。
    - ヒープ規模に応じた自動最適化モード:
      - `Full-Graph`: 全オブジェクトを対象に **非再帰 Lengauer-Tarjan Dominator Tree** を構築し、強参照グラフに基づいて **Retained Size** と **GC Root 最短経路 (Java フィールド名付き)** を算出。弱・ソフト・ファントム参照の `Reference.referent` は強参照経路に含めません。
      - GC Root 最短経路は、すべての GC Root からの幅優先探索を 1 回だけ行って求めます。インスタンスが数十万件あるクラスを経由する経路でも探索が打ち切られず、到達可能なオブジェクトには必ず経路を表示します。Java フレームのローカル変数がルートの場合は、スタック先頭ではなく該当フレームのメソッドと行番号を表示します。`report.maxGcRootPathDepth`（既定 25）を超える経路は、途中を `...(N 段省略)...` として GC Root 側と対象側を残します。
-     - `Pruned-Leaf-Graph` (自動切替): 2GB〜4GB 超の大規模 HPROF で単一の親だけが強く参照する葉のプリミティブ配列を集約。共有配列は特定の親へ配賦せず、警告を表示します。このモードの保持量は下限推計です。
+     - `Pruned-Leaf-Graph` (自動切替): オブジェクト数が上限を超える大規模 HPROF (目安 2GB〜4GB) 向け。`byte[]` などのプリミティブ配列はほかのオブジェクトを参照しないため、グラフには入れず、保持元だけを記録してメモリを節約します。保持量・GC Root 経路などの結果は `Full-Graph` と同じです。
      - `Streaming`: 超大規模ヒープ向けにクラス集計・WAR 帰属・Static 保持・肥大化コレクション（要素数・容量・空きスロット率）・ThreadLocal 診断を省メモリ実行。到達可能性、Retained Size、GC Root 経路は算出しません。シート 04～07 では未計測の項目を説明文または `N/A` で示します。
-   - `.hprof.gz` / `.txt.gz` を一時展開せずに透過デコード。
+   - `.hprof.gz` / `.txt.gz` を一時展開せずに透過デコード（HPROF の展開は解析と並行して別スレッドで進めます）。
 
 2. **試験前・中・後の時系列比較＆リークスコア判定 (0〜100 点)**
    - HPROF 複数時点、ヒストグラム複数時点、または **ヒストグラム多点＋HPROF 数点のハイブリッド入力** に対応。
@@ -37,9 +38,11 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
    - JBoss Undertow ワーカースレッド (`default task-*` 等) 上の **`ThreadLocal.remove()` 漏れ**。
    - **HTTP セッション**（Undertow の `io.undertow.server.session.*SessionImpl*`、WildFly / JBoss EAP の分散セッション `org.wildfly.clustering.*.session.*Session`）、**Weld CDI スコープ**、**Hibernate/JPA `PersistenceContext`**、**JDBC/IronJacamar リソース**、**ECS OOMKill 要因となる `DirectByteBuffer` オフヒープ容量** を自動診断。
 
-4. **9シート構成・グラフ＆条件付き書式付き Excel レポート出力**
-   - 既定は **Microsoft Excel COM (`-ExcelEngine Com`)** により、2次元配列一括書き込みで高速出力（ネイティブ折れ線/棒グラフ、データバー、リスク色分け、ウィンドウ枠固定、オートフィルタ、印刷設定付き、`try/finally` で `EXCEL.EXE` 残留ゼロ）。
-   - Excel 未導入サーバ・CI 検証向けに純粋 .NET OpenXML エンジン (`-ExcelEngine OpenXml` / `-ExcelEngine Auto`) も同梱。
+4. **9シート構成・グラフ付き Excel レポート出力（モノトーン）**
+   - シート名はすべて `番号_名称` に統一しています。番号はシートの種類ごとに固定で、任意のシート（10〜14）を出力しない場合も詰めません。「シート 08」は、どのレポートでも同じシートです。
+   - 配色はグレーの濃淡だけです。リスクや変化は色だけに頼らず、文字・太字・線種・マーカーでも区別するため、白黒で印刷しても読めます。GUI ダイアログも同じ配色です。
+   - グラフ、データバー、ウィンドウ枠の固定、オートフィルタ、印刷設定（印刷範囲・見出し行の繰り返し・ページ番号・グラフや図の途中で切れない改ページ）が付きます。
+   - レポートの内容は内蔵の C# (OpenXML) エンジンが作ります。既定の **`-ExcelEngine Com`** は、そのブックを Microsoft Excel で開いて保存します。`-ExcelEngine OpenXml` は Excel なしで直接保存します。**どちらを選んでも、値・書式・グラフは同じ**です。
 
 5. **Eclipse MAT・jhat の図解と、容疑対象の前後比較図**
    - MAT または jhat を指定すると、それぞれの結果を図で示すシートと、**容疑対象に何が入っているかを試験前後で並べた図**を追加します（[図の読み方](#mat--jhat-の図解と容疑対象の前後比較)）。
@@ -57,21 +60,24 @@ Java_Heap_Dump_Tool/
 ├── src/
 │   ├── core/
 │   │   ├── HeapDumpEngine.cs            # C# 5.0 HPROF バイナリ解析・Dominator Tree・GC Root BFS・JBoss/WAR 診断
+│   │   ├── LeafArrays.cs                # Pruned モードのプリミティブ配列の表と、保持元の特定
+│   │   ├── HprofBatch.cs                # 空きメモリに合わせた複数 HPROF の同時解析
 │   │   ├── HistogramParser.cs           # C# 5.0 GC.class_histogram 解析・時系列比較・リークスコアリング
-│   │   ├── JhatComparison.cs            # jhat 集計の検証、クラス別差分、両 Excel 出力方式の共通データ
+│   │   ├── JhatComparison.cs            # jhat 集計の検証、クラス別差分
 │   │   ├── EclipseMatParser.cs          # Eclipse MAT のレポート ZIP 解析
-│   │   ├── EclipseMatSuspectDetails.cs  # MAT の容疑ページから GC Root までの経路・溜まっているクラス・保持元を取得
+│   │   ├── EclipseMatSuspectDetails.cs  # MAT の容疑ページから GC Root までの経路・たまっているクラス・保持元を取得
 │   │   ├── HeapObjectReader.cs          # HPROF 内のオブジェクトを ID で読み出す索引
 │   │   ├── HeapContentInspector.cs      # コレクションの中身・フィールド値の読み取りと伏せ字
 │   │   ├── SuspectDeepDive.cs           # 容疑対象の選定と、前後の中身の照合
-│   │   ├── OpenXmlWorkbookWriter.cs     # C# 5.0 純粋 .NET OpenXML (.xlsx) + グラフ生成エンジン
-│   │   ├── OpenXmlDrawing.cs            # 図形 (箱・矢印・文字) の OpenXML 出力
-│   │   ├── OpenXmlReportBuilder.cs      # OpenXML レポート生成
-│   │   ├── FigureReportBuilder.cs       # 図解シートの追加 (Excel COM と OpenXML で共通)
-│   │   ├── FigureSheet.cs               # 図解シート共通のレイアウト・配色・グラフ
-│   │   ├── MatFigureSheet.cs            # MAT図解 シート
-│   │   ├── JhatFigureSheet.cs           # jhat図解 シート
-│   │   └── SuspectFigureSheet.cs        # 容疑対象_前後比較図 シート
+│   │   ├── ReportDesign.cs              # シート名・配色・セル書式の定義 (全シート共通)
+│   │   ├── OpenXmlWorkbookWriter.cs     # C# 5.0 純粋 .NET OpenXML (.xlsx) 出力エンジン
+│   │   ├── OpenXmlDrawing.cs            # グラフと図形 (箱・矢印・文字) の OpenXML 出力
+│   │   ├── OpenXmlReportBuilder.cs      # レポートの作成 (-ExcelEngine によらず共通)
+│   │   ├── FigureReportBuilder.cs       # 図解シートの追加
+│   │   ├── FigureSheet.cs               # 図解シート共通のレイアウト・グラフ
+│   │   ├── MatFigureSheet.cs            # 12_Eclipse_MAT図解 シート
+│   │   ├── JhatFigureSheet.cs           # 13_Java8_jhat図解 シート
+│   │   └── SuspectFigureSheet.cs        # 14_容疑対象_前後比較図 シート
 │   ├── java/
 │   │   └── QueryListener.java           # jhat の解析モデルから HTTP を介さず集計値を出力
 │   └── powershell/
@@ -80,12 +86,13 @@ Java_Heap_Dump_Tool/
 │       ├── InputDiscovery.psm1          # フォルダ自動探索・フェーズ推定・タイムスタンプ整列
 │       ├── ZipInputDiscovery.psm1       # ZIP 内ダンプ自動認識・Windows Forms 選択ダイアログ・一時展開
 │       ├── LauncherDialog.psm1          # 全 CLI 機能を選択・起動できる Windows Forms 実行設定ランチャーダイアログ
+│       ├── DialogStyle.ps1              # 2 つのダイアログに共通の配色と状態表示
 │       ├── HprofComparison.ps1          # 補助解析用の HPROF 選択・gzip 展開
 │       ├── Java8JhatRunner.psm1         # JDK 8 の検出、jhat の実行、一時ファイルの削除
 │       ├── EclipseMatRunner.psm1        # Eclipse MAT の実行とレポート収集
 │       ├── SuspectDeepDive.psm1         # 容疑対象の前後比較の実行、gzip 展開、一時ファイルの削除
-│       ├── ExcelComReport.psm1          # Microsoft Excel COM レポート出力 (既定)
-│       └── OpenXmlReport.psm1           # OpenXML フォールバック出力モジュール
+│       ├── ExcelComReport.psm1          # レポートを Microsoft Excel (COM) で開いて保存 (既定)
+│       └── OpenXmlReport.psm1           # レポートを Excel なしで保存
 ├── scripts/
 │   ├── ecs/
 │   │   ├── Capture-EcsHeapDump.ps1      # Windows 11 から ECS Exec でダンプ取得＆S3 回収する補助スクリプト
@@ -97,20 +104,20 @@ Java_Heap_Dump_Tool/
 │       └── Run-Verification.sh          # Linux/CI 向け OpenJDK 21 + C# 5.0 + XLSX 整合性検証スクリプト
 └── tests/
     ├── HeapDumpTool.Tests.ps1           # Windows PowerShell 5.1 向け統合テストスイート (Excel COM 含む)
-    ├── HprofFixture.ps1                 # テスト用合成 HPROF / ヒストグラム生成ヘルパー
     ├── Chronology.Tests.ps1             # 同一フェーズの日時順と採取時刻の整合性・3時点比較テスト
-    ├── RootPathAndNames.Tests.ps1       # GC Root 最短経路・フレーム表示・WAR 名の解決・エンジンのコンパイル設定 (JDK・Excel 不要)
+    ├── RootPathAndNames.Tests.ps1       # GC Root 最短経路・保持元・WAR 名の解決・並び順・エンジンのコンパイル設定 (JDK・Excel 不要)
+    ├── ObjectGraphScale.Tests.ps1       # 乱数で作った参照グラフの保持量を総当たりの計算と照合、Full / Pruned モードの一致、複数ダンプの同時解析 (JDK・Excel 不要)
     ├── TwoFileComparison.Tests.ps1      # 2ファイル (Before / After) 比較モードの回帰テスト (JDK・Excel 不要)
     ├── CollectionDiagnostics.Tests.ps1  # 肥大化コレクションの要素数・容量・N/A 表示・候補上限の回帰テスト (JDK・Excel 不要)
-    ├── GraphRetention.Tests.ps1         # 強参照グラフ・弱参照除外・Pruned モード共有配列保持量の検証
+    ├── GraphRetention.Tests.ps1         # 強参照グラフ・弱参照除外・共有配列の保持量 (Full / Pruned モードの一致) の検証
     ├── LeakEvidence.Tests.ps1           # フェーズ不一致 HPROF・不完全ヒストグラム・採点根拠の検証
     ├── HprofIntegrity.Tests.ps1         # HPROF 破損検出・gzip CRC/サイズ検証・レコード境界チェック
     ├── MixedShallowSource.Tests.ps1     # HPROF とヒストグラム混在時の比較可否・REFERENCE_ONLY 判定
-    ├── ReportBoundaries.Tests.ps1       # OpenXML / Excel 境界値・シート名・数値フォーマット整合性
+    ├── ReportBoundaries.Tests.ps1       # レポートの境界値・数値の書式・保存中のファイル保護
     ├── ZipInputDiscovery.Tests.ps1      # ZIP 自動認識・選択ダイアログ・E2E 検証テスト (JDK・Excel 不要)
     ├── EclipseMat.Tests.ps1             # Eclipse MAT の2時点・3時点比較およびパース検証
     ├── Java8Jhat.Tests.ps1              # jhat の集計・警告・実行・Excel 出力の確認
-    ├── SuspectFigures.Tests.ps1         # MAT・jhat の図解、容疑対象の前後比較、伏せ字の検証 (JDK・MAT・Excel 不要)
+    ├── SuspectFigures.Tests.ps1         # 図解、前後比較、伏せ字、全シートの名前・配色・印刷範囲、Excel で保存した結果との一致 (JDK・MAT・Excel 不要)
     ├── java/HeldCollections.java        # 実 JVM の各種コレクションを照合するためのダンプ生成 (-JavaHome 指定時)
     ├── CaptureCommand.Tests.ps1         # ECS 取得コマンドの構築・失敗処理の検証
     └── LauncherDialog.Tests.ps1         # .bat 起動・GUI 実行設定ランチャーダイアログ検証テスト (JDK・Excel 不要)
@@ -131,7 +138,7 @@ powershell -ExecutionPolicy Bypass -File .\scripts\test\Generate-SampleData.ps1 
 ```
 
 - `.\sample-data\` に Before / During / After の HPROF およびヒストグラムが生成され、
-- `.\output\Sample_HeapLeakReport.xlsx` が Excel COM で出力されて開きます。
+- `.\output\Sample_HeapLeakReport.xlsx` が出力され、Excel で開きます。
 - 自動テストを実行する場合:
 
 ```powershell
@@ -142,7 +149,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\LauncherDialog.Tests.ps1      #
 powershell -ExecutionPolicy Bypass -File .\tests\LeakEvidence.Tests.ps1        # フェーズが異なるHPROF・不完全な入力を誤判定しない
 powershell -ExecutionPolicy Bypass -File .\tests\GraphRetention.Tests.ps1      # 強参照と共有配列の保持量を確認
 powershell -ExecutionPolicy Bypass -File .\tests\CollectionDiagnostics.Tests.ps1 # 肥大化コレクションの要素数・容量・N/A 表示を確認
-powershell -ExecutionPolicy Bypass -File .\tests\RootPathAndNames.Tests.ps1    # GC Root 最短経路・フレーム表示・WAR 名の解決を確認
+powershell -ExecutionPolicy Bypass -File .\tests\RootPathAndNames.Tests.ps1    # GC Root 最短経路・保持元・WAR 名の解決を確認
+powershell -ExecutionPolicy Bypass -File .\tests\ObjectGraphScale.Tests.ps1    # 保持量の計算と複数ダンプの同時解析を確認
 powershell -ExecutionPolicy Bypass -File .\tests\CaptureCommand.Tests.ps1      # ECS取得コマンドの構築と失敗処理をAWS接続なしで確認
 powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      # MAT・jhat の図解と容疑対象の前後比較を確認
 ```
@@ -159,7 +167,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 - **解析オプション**: `-AppPackagePrefixes`、`-ConfigPath`、`-AnalysisMode`、`-MaxGraphObjects`、`-Java8Path`、`-EclipseMatPath`、`-ForceRecompile`
 - **レポート出力オプション**: `-OutputPath`、`-ExcelEngine`、`-OpenReport`、`-ExportJsonSummary`、`-NoCharts`
 - **実行コマンドプレビュー**: 選択内容に対応する PowerShell コマンドラインをリアルタイム表示＆クリップボードへコピー可能
-- **「解析実行」ボタン (処理開始)**: ダイアログ下部に常時表示される紺色のボタンです。クリックすると入力内容を検証し、問題がなければそのまま解析を開始します。入力が不足している場合は、ステータス欄に不足内容を表示してダイアログを開いたままにします (従来は検証が通るまでボタンが無効化され、開始手段が見えませんでした)。ZIP 内対象選択ダイアログの「解析開始」ボタンも同じ動作で、未選択のままクリックしても閉じずに注意を表示します。
+- **「解析実行」ボタン (処理開始)**: ダイアログ下部に常時表示される黒いボタンです。クリックすると入力内容を検証し、問題がなければそのまま解析を開始します。入力が不足している場合は、ステータス欄に `⚠` と不足内容を表示し、ダイアログは開いたままにします。ZIP 内対象選択ダイアログの「解析開始」ボタンも同じ動作で、未選択のままクリックしても閉じずに注意を表示します。
 - **ドラッグ＆ドロップ対応**: ZIP ファイル・フォルダ・マニフェスト JSON・ダンプファイルを `Analyze-HeapDumps.bat` へドラッグ＆ドロップすると、該当タブにパスが入力された状態でダイアログが開きます。
 - **CLI 引数パススルー**: `Analyze-HeapDumps.bat -InputDir .\dumps -ExcelEngine Auto` のようにオプション付きで呼び出した場合は、ダイアログを開かずそのまま `Analyze-HeapDumps.ps1` をバッチ実行します。
 
@@ -198,7 +206,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 メタ情報がなくても、Before / After を指定すれば同種ファイル同士を比較できます。ヒストグラムに別ファイルの HPROF の構造診断を追加するときだけ、同じタスク・JVM・試験で採取したことを確認し、両エントリーに同じ任意の `captureGroup`（文字列）と採取UTCを指定してください。同じフェーズで採取時刻が5分以内のものに限ります。未照合の HPROF はヒストグラムの Retained Size・GC Root の根拠に使用しません。
 
 
-`config\analysis-config.sample.json` をコピーしてプロジェクト固有パッケージ等を編集し、`-ConfigPath` で指定できます。
+`config\analysis-config.sample.json` をコピーしてプロジェクト固有パッケージ等を編集し、`-ConfigPath` で指定できます。`analysis.mode`・`report.excelEngine`・`report.suspectValueDisplay` に選択肢以外の値を書いた場合は、解析を始める前にエラーで停止します。
 
 ```powershell
 .\Analyze-HeapDumps.ps1 -InputDir ".\dumps" -ConfigPath ".\config\my-project.json"
@@ -307,7 +315,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 - GUI では同じ欄に 2 件追加できます。フォルダ自動認識では対象の 2 件だけを入れたフォルダを指定します。日時付きの同じラベルがファイル名にある場合は、Before 欄と After 欄に分けても、マニフェストの並び順が逆でも、ファイル名の日時を優先します。
 - `20261214_103045`、`2026-12-14_10-30-45`、`2026-12-14 10-30-45`、`20261214T103045` や秒を省いた `20261214_1030` などを読み取ります。両ファイルの時刻基準をそろえてください。同時刻なら比較を中止します。
 - ファイル名から決めた順序と HPROF ヘッダーまたはマニフェストの採取順が食い違う場合は警告します。比較の根拠とファイル名は Excel のシート 01 と JSON の `analysisNotes` に記録します。HPROF ヘッダーとマニフェスト自体の矛盾や、異なる `captureGroup` の検査も引き続き行います。
-- このとき両方の行の「時刻(UTC)」は順序を決めたファイル名の日時になり、「時刻の出典」は `ファイル名` です。確認できた HPROF ヘッダーまたはマニフェストの時刻は捨てずに、出典の欄に `ファイル名 / HPROFヘッダー: 2026-12-15 12:00:00` のように併記します（片方だけヘッダー時刻が有効な場合も同じです）。JSON では `beforeSnapshot` / `afterSnapshot` の `timestampUtc`（順序に使った時刻）・`timestampSource`・`acquisitionTimestampUtc`（ヘッダーまたはマニフェストの時刻。ない場合は `null`）に残ります。
+- このとき両方の行の「時刻 (UTC)」は順序を決めたファイル名の日時になり、「時刻の出典」は `ファイル名` です。確認できた HPROF ヘッダーまたはマニフェストの時刻は捨てずに、出典の欄に `ファイル名 / HPROF ヘッダー: 2026-12-15 12:00:00` のように併記します（片方だけヘッダー時刻が有効な場合も同じです）。JSON では `beforeSnapshot` / `afterSnapshot` の `timestampUtc`（順序に使った時刻）・`timestampSource`・`acquisitionTimestampUtc`（ヘッダーまたはマニフェストの時刻。ない場合は `null`）に残ります。
 - ファイル名の日時がそろわない場合は、HPROF では両方のヘッダー、ヒストグラムでは両方の `timestampUtc` を使います。ヒストグラムでどちらにも日時情報がなく、ZIP の別フォルダ間の比較でもない場合に限り、更新日時を参考にします。不正な日時を含むヒストグラムは更新日時で代用しません。共通の時刻基準がない場合や同時刻の場合は中止します。
 - 別フォルダの ZIP エントリを比較するには、選択画面の「すべてのフォルダ」から 2 件を選ぶか、PowerShell で `-ZipPath .\captures.zip -NoDialog -ZipEntryPaths 'run1/perf/heap_before_20261214_103000.hprof','run2/perf/heap_before_20261215_103000.hprof'` のように指定します。採取元が異なる場合は参考差分（`INDEPENDENT_PAIR`）を出力し、リーク判定と MAT・jhat の追加分析は行いません。JSON の `beforeSnapshot.zipEntry` と `afterSnapshot.zipEntry` に元のパスが残ります。
 
@@ -328,7 +336,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 | クラス別 Before / After のサイズ・インスタンス数、純増 (MB・件数)、増加率、新規出現 (NEW) / 消滅クラス | 算出 |
 | リークスコア・リスク・調査候補の順位・総合判定 | 試験前後の純増・増加率、新たに出現したクラス、WAR/APP への帰属などを基に判定。試験後の HPROF で保持量を計測できた場合は、その値も考慮します |
 | HPROF の Retained Size・GC Root 経路・WAR/ClassLoader/Static/ThreadLocal/JBoss 診断 | HPROF を指定した場合に算出（After が HPROF なら試験後時点の値） |
-| 試験後残存率・During Peak・Before→During / During→After 差分・単調増加率 | **N/A**（試験中を含む 3 時点以上が必要なため。0 除算や擬似的な 100% は出しません） |
+| 試験後残存率・クラス別 During 最大・Before → During / During → After の増減・単調増加率 | **N/A**（試験中を含む 3 時点以上が必要なため。0 除算や擬似的な 100% は出しません） |
 
 - Excel の `01_エグゼクティブサマリー` 6 行目に「分析モード注記」を表示し、`02` / `03` シートの該当列は `N/A` になります。
 - JSON サマリー (`-ExportJsonSummary`) には `comparisonMode` (`BEFORE_AFTER` / `TIME_SERIES` / `SINGLE` / `REFERENCE_ONLY` / `INDEPENDENT_PAIR` / `INDEPENDENT_SERIES`)、`hasDuringPhase`、`hasTrendMetrics`、`beforeSnapshot` / `afterSnapshot`（ファイル名・フェーズ・種別・時刻と時刻の出典）、`analysisNotes` を追加しています。2時点比較では `unreclaimedRatio` と `topSuspects[].UnreclaimedRatio` は `null` です。
@@ -352,7 +360,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 | During を含まない 3 件以上の入力（例: Before×2 / After×2 の 4 ファイル。上記の日時付き3件を除く） | 中間の Before / After を During と推定し、残存率・単調増加率を算出 | 2時点比較 (`BEFORE_AFTER`) として扱い、残存率・単調増加率は N/A。単調増加のスコア加点がなくなるため、スコア・所見が変わります（例: LeakSimulator が出力した実サンプルのダンプ（HPROF・ヒストグラム）を Before×2 / After×2 として入力した場合、所見 11 件 → 6 件、WarOrderDto のスコア 76 → 64） |
 | 3 件以上の入力で、Before / After のスナップショットのクラス行が 0 件 | そのまま解析 | エラーで停止 |
 | `-InputDir` / `-ManifestPath` で候補ファイルが 2 件以上あるのに有効な入力が 1 件 | 単一スナップショット解析（終了コード 0） | エラーで停止（`-BeforeFiles` / `-AfterFiles` 指定時と同じ）。ダンプ以外の `.txt`（メモ等）を同じフォルダに置いている場合も候補に数えるため、移動するか `-BeforeFiles` / `-AfterFiles` で指定してください |
-| 入力 1 件（単一スナップショット解析） | 残存率・During Peak 等も数値で出力 | Excel は N/A、JSON の `unreclaimedRatio` / `topSuspects[].UnreclaimedRatio` は `null` |
+| 入力 1 件（単一スナップショット解析） | 残存率・During Peak 等も数値で出力 | Excel は N/A、JSON の `unreclaimedRatio` / `topSuspects[].UnreclaimedRatio` は `null`。シート 01・02 の使用量は、入力したファイルのフェーズの列だけに表示し、反対側（After だけなら Before）は N/A |
 | `09_分析ガイド・凡例` シート | — | 「2時点比較モード」の行を 1 行追加したため、それ以降の行が 1 行ずつ下にずれます（行番号で参照している場合は注意） |
 | ZIP 内 `perf/` 配下の非標準名（例: `run01/perf/heap_20261214_100000.hprof` が 3 件） | フォルダ名の `perf` で全件 During。比較の端点も During と表示 | フェーズ不明として採取日時の順に Before / During / After を推定 |
 | JSON の全体 `unreclaimedRatio` | パーセント（例: `33.8`）。`topSuspects[].UnreclaimedRatio` は比率で単位が不一致 | 比率（例: `0.337782`）に統一。パーセントは `unreclaimedPercent` / `topSuspects[].UnreclaimedPercent` |
@@ -360,11 +368,21 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 | 肥大化コレクションの要素数 | 要素数が不明な ConcurrentHashMap / ArrayDeque を配列長で埋めて「満杯 (空き 0%)」と表示。ConcurrentHashMap は `baseCount` だけ | 要素数が不明なものは一覧に出さない（CopyOnWriteArrayList は配列長 = 要素数）。ConcurrentHashMap は `baseCount` + CounterCell の合計 |
 | 肥大化コレクションの候補が 50,000 件を超える場合 | ダンプ内で先に現れた 50,000 件だけを残す | 要素数の多い順に 50,000 件を残し、除外件数を警告に表示 |
 | シート 06 の配列容量・空きスロット率・Retained | 未計測でも `0` / `0.0%` / `0.00` | 未計測は `N/A`（LinkedList の容量、Streaming の Retained など） |
-| シート 01 のスナップショット表・シート 08 の時刻 | 列名「取得日時(UTC)」。ファイル更新日時やファイル名の日時も区別なく表示し、HPROF ヘッダーが範囲外なら `1970-01-01` | 列名「時刻(UTC)」の隣に「時刻の出典」列を追加。範囲外は `不明`。シート 08 は「時刻の出典」の挿入で H 列以降が 1 列ずつ右にずれます |
+| シート 01 のスナップショット表・シート 08 の時刻 | 列名「取得日時(UTC)」。ファイル更新日時やファイル名の日時も区別なく表示し、HPROF ヘッダーが範囲外なら `1970-01-01` | 列名「時刻 (UTC)」の隣に「時刻の出典」列を追加。範囲外は `不明`。シート 08 は「時刻の出典」の挿入で H 列以降が 1 列ずつ右にずれます |
 | シート 01・02 の「During Peak (MB)」、シート 02 最終列 | 「During Peak (MB)」「GC Root 最短経路 / 診断コメント」 | 「クラス別 During 最大 (MB)」「診断と GC Root 最短経路」。シート 09 の末尾に残存率の分母の説明行を追加 |
-| シート 01 のクラス別所見の「次に確認すること」 | 診断文（残存率・純増）を表示 | 「対策は特定できていません。シート 02 の保持元と GC Root 経路を確認してください。」。診断の数値は「判定の根拠」に表示 |
+| シート 01 のクラス別所見の「次に確認すること」 | 診断文（残存率・純増）を表示 | 「対策は特定できていません。」に続けて、次の手順を案内（試験後の HPROF があれば「シート 02 の保持元と GC Root 経路を確認」、なければ「試験後（After）の HPROF を加えて再分析」）。診断の数値は「判定の根拠」に表示 |
 | シート 01 の容疑クラス TOP10 グラフ | Retained を持つ行が 1 件でもあれば Retained 系列を表示（N/A の行は長さ 0 の棒） | TOP10 のすべての行が Retained を持つときだけ Retained 系列を表示 |
 | コンソールの「試験後 残存率」が N/A のとき | 常に「During なし、または During ピークが Before 以下」 | シート 01 の KPI と同じ理由（単一スナップショット・前後の入力種別が異なる・During なし・During ピーク ≦ Before） |
+| 任意のシートの名前 | `java8_jhat分析結果`・`MAT図解`・`jhat図解`・`容疑対象_前後比較図`（番号なし） | `11_Java8_jhat分析結果`・`12_Eclipse_MAT図解`・`13_Java8_jhat図解`・`14_容疑対象_前後比較図`。シート名で参照しているマクロや数式は変更してください |
+| `-ExcelEngine Com` のレポート | Excel COM で 1 シートずつ組み立てるため、OpenXml と列幅・配色・一部の文言が異なる | OpenXml と同じブックを Excel で保存する。内容の違いはなく、保存も速い |
+| Excel がない環境での `-ExcelEngine Com` | 解析が終わってから保存に失敗 | 解析を始める前にエラーで停止 |
+| シート 01 の「優先して調べる項目」 | 同じ static フィールドを、フィールドとその保持元クラスの両方の行に表示することがある。「次に確認すること」は I 列 | 1 つの static フィールドは 1 行にまとめる。「次に確認すること」は J 列 |
+| クラスの推定保持元（クラス自体が最も多く保持する場合） | クラスを参照しているもの（ClassLoader など） | そのクラスの static フィールドのうち、最も多く保持するもの |
+| HTTP セッションの保持量の合計 | 先に見つかった 10 万件まで | 全件 |
+| JDBC / JCA リソース | クラス名に `ResultSet`・`PreparedStatement` を含むものすべて（`ResultSetMapper` など無関係のクラスを含む） | JDBC ドライバの Statement・ResultSet とそのラッパーだけ |
+| Static フィールド保持の一覧 | JVM 内部の項目（`<resolved_references>` など）も表示 | プログラムが宣言した static フィールドだけを表示 |
+| 大規模 HPROF（Pruned モード）の結果 | 保持量は下限推計。static フィールド・ThreadLocal・ローカル変数が直接保持する `byte[]` などは表示しない | Full モードと同じ |
+| 保持量の大きいオブジェクトの「支配下の主なクラス」 | 先頭の 5,000 個だけを数える（最大で `x5000`） | 全件を数える |
 
 ---
 
@@ -376,7 +394,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 
 | # | 観点 | 配点 |
 |---|---|---|
-| 1 | 純増の大きさ (Before→After) | 最大 32 点: 純増 ≥100MB または最終ヒープの 15% 以上で 32 点、≥30MB/8% で 26 点、≥10MB/3% で 20 点、≥2MB/1% で 14 点、≥0.5MB または純増インスタンス ≥1,000 で 8 点、WAR/APP クラスで純増インスタンス ≥50 の場合 5 点 |
+| 1 | 純増の大きさ (Before → After) | 最大 32 点: 純増 ≥100MB または最終ヒープの 15% 以上で 32 点、≥30MB/8% で 26 点、≥10MB/3% で 20 点、≥2MB/1% で 14 点、≥0.5MB または純増インスタンス ≥1,000 で 8 点、WAR/APP クラスで純増インスタンス ≥50 の場合 5 点 |
 | 2 | 試験後残存パターン | 最大 26 点: During がある場合は残存率 ≥0.90 で 26 点、≥0.70（`highUnreclaimedRatioThreshold`）で 20 点、≥0.45 で 11 点、<0.20 は一過性負荷とみなして **−22 点**。During がない場合は増加率で代替し、増加率 ≥200% で 22 点、≥50% で 15 点、≥15% で 8 点。新規クラスは増加率の対象にせず絶対量のみで判定し、≥1MB または After ≥500 インスタンスで 20 点（それ未満の新規クラスはこの項目では加点なし） |
 | 3 | 単調増加 | 最大 14 点: 3 時点以上では単調増加率 ≥0.99 で 14 点、≥0.66 で 9 点、≥0.50 で 4 点。スナップショットが 2 件の場合のみ、増加していれば +6 点（During を含まない 3 件以上では加点なし） |
 | 4 | HPROF Retained Size と保持パターン | Retained 占有率 ≥25% で 18 点、≥10% で 13 点、≥4% で 8 点、≥1% で 4 点。Shallow サイズの純増が 0 以下なのに Retained Delta が 1MB（`minGrowthBytesForAlert`）を超える場合は +12 点（コンテナ肥大化。Before/After 両方の HPROF がある場合のみ）。Static 保持元 +8 点（static フィールドを持つクラス。純増あり又は Retained 占有 ≥3% 時）、ThreadLocal 値 +10 点（ThreadLocal に格納された値のクラス。純増あり又は WAR/APP 時）、肥大化コレクション保持元 +6 点（Retained 占有 ≥3% 時）。static フィールドの参照先クラスと ThreadLocal のキーのクラスには加点しません |
@@ -436,22 +454,24 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 
 ## 出力 Excel レポートの構成（基本 9 シートと任意の追加シート）
 
+番号はシートの種類ごとに固定です。10〜14 は、Eclipse MAT や jhat の結果があるときだけ追加します（たとえば jhat だけを指定した場合、10 と 12 は欠番になります）。
+
 | # | シート名 | 内容・リーク特定での見方 |
 |---|---|---|
 | 1 | `01_エグゼクティブサマリー` | 総合判定・総ヒープ純増・試験後残存率・WAR 領域純増の KPI カード、優先して調べる項目と確認方法、ヒープ推移と調査候補の上位 10 クラスのグラフ |
 | 2 | `02_リーク容疑ランキング` | リークスコア (0-100) 順にランク付け。WAR/APP クラス、Before / クラス別 During 最大 / After、純増、残存率、Retained Size、推定保持元 (Holder)、診断と GC Root 最短経路を一望。「クラス別 During 最大」はそのクラス自身の During 各点の最大で、全体の残存率の分母（試験中の総ヒープの最大値 − 試験前の総ヒープ）に使う最大値とは、取得時点が異なることがあります |
-| 3 | `03_ヒストグラム時系列推移` | 全スナップショット横並び比較表。Before→During、During→After、Before→After 差分と残存率・単調増加率をデータバー付きで表示 |
+| 3 | `03_ヒストグラム時系列推移` | 全スナップショット横並び比較表。Before → During、During → After、Before → After の増減と残存率・単調増加率をデータバー付きで表示 |
 | 4 | `04_HPROF_Dominator分析` | Dominator Tree に基づく Retained Size 上位オブジェクト、**蓄積点 (Accumulation Point)**、支配子クラス構成、Java フィールド名付き GC Root 最短経路（表記の読み方はシート 09 の「GC Root 最短経路」行を参照） |
 | 5 | `05_WAR_ClassLoader分析` | JBoss EAP 8.1.9 `ModuleClassLoader` 一覧（同一 WAR 重複リーク検出）、レイヤー別内訳、パッケージ別占有 TOP |
 | 6 | `06_Static保持_コレクション分析` | WAR/APP の Static フィールド保持 TOP、および肥大化した `HashMap` / `ConcurrentHashMap` / `ArrayList` 等の要素数・配列容量・空きスロット率・格納型・保持元経路。配列容量・空きスロット率・Retained が未計測のセル（LinkedList の容量、Streaming モードの Retained など）は `N/A`。要素数が分からないコレクションは載せません |
 | 7 | `07_JBoss_WAR特化診断` | Undertow ワーカースレッド (`default task-*`) 上の ThreadLocal 残存、HTTP Session、Weld CDI、Hibernate JPA、JDBC/JCA、ECS OOMKill 要因の `DirectByteBuffer` オフヒープ診断 |
-| 8 | `08_スナップショット比較一覧` | 入力ファイル一覧・サイズ・時刻(UTC) と時刻の出典（HPROFヘッダー / マニフェスト / ファイル名 / ファイル更新日時 / 不明）・総オブジェクト数・解析モード・所要時間（性能試験エビデンス監査ログ） |
+| 8 | `08_スナップショット比較一覧` | 入力ファイル一覧・サイズ・時刻 (UTC) と時刻の出典（HPROF ヘッダー / マニフェスト / ファイル名 / ファイル更新日時 / 不明）・インスタンス数・解析モード・所要時間（性能試験エビデンス監査ログ） |
 | 9 | `09_分析ガイド・凡例` | Shallow / Retained Size・残存率・GC Root 最短経路の読み方と、JBoss / ECS 環境での確認手順 |
-| 任意 | `10_Eclipse_MAT分析結果` | Eclipse MAT の概要・リーク容疑・上位コンポーネント比較 |
-| 任意 | `java8_jhat分析結果` | Java 8 jhat のオブジェクト数、サイズ、GC Root 数、クラスごとの前後差分 |
-| 任意 | `MAT図解` | MAT の結果の図。容疑がヒープに占める割合、GC Root から蓄積点までの経路、溜まっているオブジェクト、保持元ごとの前後の保持量 |
-| 任意 | `jhat図解` | jhat の結果の図。クラス別の合計サイズと件数の前後比較、試験後に残った件数と解放された件数 |
-| 任意 | `容疑対象_前後比較図` | 疑いのある対象ごとに、何が入っているかを試験前後で並べた図と表 |
+| 10（任意） | `10_Eclipse_MAT分析結果` | Eclipse MAT の概要・リーク容疑・上位コンポーネント比較 |
+| 11（任意） | `11_Java8_jhat分析結果` | Java 8 jhat のオブジェクト数、サイズ、GC Root 数、クラスごとの前後の増減 |
+| 12（任意） | `12_Eclipse_MAT図解` | MAT の結果の図。容疑がヒープに占める割合、GC Root から蓄積点までの経路、たまっているオブジェクト、保持元ごとの前後の保持量 |
+| 13（任意） | `13_Java8_jhat図解` | jhat の結果の図。クラス別の合計サイズと件数の前後比較、試験後に残った件数と解放された件数 |
+| 14（任意） | `14_容疑対象_前後比較図` | 疑いのある対象ごとに、何が入っているかを試験前後で並べた図と表 |
 
 ---
 
@@ -470,7 +490,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 | `-MaxGraphObjects` | `22000000` | Dominator Tree フル構築の上限オブジェクト数 (RAM 32GB 機なら `35000000` 等へ拡張可) |
 | `-Java8Path` | 空欄 | ローカルの JDK 8 の `bin\java.exe`。設定 JSON では `analysis.java8Path` |
 | `-EclipseMatPath` | 空欄 | Eclipse MAT の展開先。設定 JSON では `analysis.eclipseMatPath` |
-| `-ExcelEngine` | `Com` | `Com` (Microsoft Excel COM) / `Auto` (COM→OpenXml 自動切替) / `OpenXml` (Excel 不要) |
+| `-ExcelEngine` | `Com` | 保存方法。`Com` (Microsoft Excel で保存) / `Auto` (Excel で保存できなければ OpenXml に切り替え) / `OpenXml` (Excel 不要)。レポートの内容は同じ |
 | `-OutputPath` | `.\output\HeapLeakReport_<日時>.xlsx` | 出力 Excel パス |
 | `-ExportJsonSummary` | `false` | CI/自動連携向けに `.summary.json` も出力 |
 | `-OpenReport` | `false` | 生成後に Excel を自動起動 |
@@ -481,9 +501,11 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 
 - **メモリ不足 (OutOfMemoryException) が出る場合:**
   - 64bit PowerShell で実行しているか確認 (`[Environment]::Is64BitProcess` が `True`)。
-  - `-AnalysisMode Pruned`（葉配列を親へ集約）または `-MaxGraphObjects 15000000` を指定してください。4GB 超または RAM 8GB 端末では `-AnalysisMode Streaming` を使用できます。
+  - `-AnalysisMode Pruned`（結果は Full と同じで、使用メモリが少ない）を指定してください。それでも足りないときや、4GB 超の HPROF・RAM 8GB の端末では、`-AnalysisMode Streaming`（保持量は算出しない）を使用できます。
+- **解析に時間がかかる場合:**
+  - HPROF が複数あるときは、空きメモリが多いほど同時に解析できる件数が増えます。ブラウザなど、メモリを多く使うアプリを閉じてから実行してください。
 - **Excel COM 起動エラー / Office 未導入端末で実行したい場合:**
-  - `-ExcelEngine OpenXml` または `-ExcelEngine Auto` を指定してください。Excel なしで同一構成の 9 シート `.xlsx`（グラフ付き）が生成されます。
+  - `-ExcelEngine OpenXml` または `-ExcelEngine Auto` を指定してください。Excel がなくても、同じ内容の `.xlsx` を出力します。
 - **日本語文字化けやスクリプト構文エラーを防ぐために:**
   - 本リポジトリ内の全 `.ps1` / `.psm1` ファイルは Windows PowerShell 5.1 向けに **UTF-8 (BOM 付き) + CRLF** で保存されています。編集時も UTF-8 BOM を維持してください。
 - **ECS コンテナ内で `GC.heap_dump` 実行時の注意点:**
@@ -493,18 +515,18 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 
 ## MAT / jhat の図解と、容疑対象の前後比較
 
-Eclipse MAT（`-EclipseMatPath`）または Java 8 jhat（`-Java8Path`）の結果があると、既存シートの後ろに図解シートを追加します。Excel COM と OpenXML のどちらでも同じ図になります。`-NoCharts` または `report.includeCharts: false` では追加しません。
+Eclipse MAT（`-EclipseMatPath`）または Java 8 jhat（`-Java8Path`）の結果があると、既存シートの後ろに図解シートを追加します。`-NoCharts` または `report.includeCharts: false` では追加しません。
 
 | シート | 分かること |
 |---|---|
-| `MAT図解` | 容疑がヒープの何 % を占めるか、どの GC Root からどのフィールドを通って保持されているか、そこに何が溜まっているか、保持元ごとの保持量が前後でどう変わったか |
-| `jhat図解` | どのクラスが何件・何 MB 増えたか、試験後にどれだけ残り、どれだけ解放されたか |
-| `容疑対象_前後比較図` | 容疑対象（例: `OrderCache.ORDERS`）に **何が入っているか** を Before / During / After で左右に並べたもの |
+| `12_Eclipse_MAT図解` | 容疑がヒープの何 % を占めるか、どの GC Root からどのフィールドを通って保持されているか、そこに何がたまっているか、保持元ごとの保持量が前後でどう変わったか |
+| `13_Java8_jhat図解` | どのクラスが何件・何 MB 増えたか、試験後にどれだけ残り、どれだけ解放されたか |
+| `14_容疑対象_前後比較図` | 容疑対象（例: `OrderCache.ORDERS`）に **何が入っているか** を Before / During / After で左右に並べたもの |
 
-**`容疑対象_前後比較図` の読み方**
+**`14_容疑対象_前後比較図` の読み方**
 
 - 左から右へ時点が進みます。データは「どの時点で最初に現れたか」で段に分け、残存・消失・新規の件数を矢印に書きます。3 点比較では、試験中に入ったデータが試験後も残っているかを確認できます。
-- 段ごとに、キーの形（`ORD-#`）、値の型、実際に入っている 1 件の例を示します。例は同じキーの項目を各時点で並べ、値が変わった項目があればそれを優先します。変わった値はオレンジです。
+- 段ごとに、キーの形（`ORD-#`）、値の型、実際に入っている 1 件の例を示します。例は同じキーの項目を各時点で並べ、値が変わった項目があればそれを優先します。変わった値には網かけと「変化」の印を付けます。
 - 図の下に、クラス別の容量と件数、キーの形ごとの件数、項目の例、保持元のほかのフィールド（上限設定など）の前後比較を表で示します。
 - 対象は、MAT の容疑、jhat と本ツールの分析で増えたクラスの保持元、前後で中身が増えた static フィールド・ThreadLocal から選びます。リークの確定ではなく、既存のリークスコアと総合判定は変わりません。
 - 件数・値・容量は同じ HPROF から直接読み取ります。容量は保持元からたどれるオブジェクトの合計で、ほかと共有する分も含むため、MAT の Retained Heap とは一致しません。
@@ -516,16 +538,16 @@ Eclipse MAT（`-EclipseMatPath`）または Java 8 jhat（`-Java8Path`）の結�
 
 | 設定 JSON のキー | 既定値 | 説明 |
 |---|---|---|
-| `analysis.topSuspectDetails` | `5` | 前後比較する容疑対象の数。`0` で `容疑対象_前後比較図` を作りません |
+| `analysis.topSuspectDetails` | `5` | 前後比較する容疑対象の数。`0` で `14_容疑対象_前後比較図` を作りません |
 | `report.suspectValueDisplay` | `masked` | `masked`: 機密情報らしい値を伏せて表示 / `hidden`: 値を表示せず、型・長さ・件数だけを表示 |
 
-検証には `.\tests\SuspectFigures.Tests.ps1` を使用します。`-JavaHome` に JDK 8 以降を指定すると、実際の JVM が作る 32 種類のコレクションも照合します。
+検証には `.\tests\SuspectFigures.Tests.ps1` を使用します。`-JavaHome` に JDK 8 以降を指定すると、実際の JVM が作る 32 種類のコレクションも照合します。Excel がある環境では、Excel で保存したブックと直接保存したブックを全セルで比べます。
 
 ## Java 8 jhat による試験前後比較
 
 1. `Analyze-HeapDumps.bat` を開き、同じ試験の Before と After の HPROF を選択します。フォルダ、ZIP、マニフェストからも読み込めます。
 2. 「解析オプション」の「Java 8 パス (任意)」で「参照...」を押し、Eclipse に同梱された **JDK 8** の `java.exe` を指定します。配置例は `C:\pleiades\java\8\bin\java.exe` です。
-3. 「解析実行」を押します。成功すると Excel COM と OpenXML のどちらでも、通常シートの後に **`java8_jhat分析結果`** が追加されます。Eclipse MAT も指定した場合は両方の結果を別シートに出力します。
+3. 「解析実行」を押します。成功すると、通常シートの後に **`11_Java8_jhat分析結果`** が追加されます。Eclipse MAT も指定した場合は両方の結果を別シートに出力します。
 
 ```powershell
 .\Analyze-HeapDumps.ps1 -BeforeFiles .\before.hprof -AfterFiles .\after.hprof.gz `
@@ -539,7 +561,7 @@ JDK のルート、`bin`、`bin\javaw.exe`、`bin\jhat.exe`、JDK 内の `jre\bi
 
 **結果の読み方**
 - 全体のオブジェクト数、合計サイズ、インスタンスのあるクラス名数、クラス定義数、GC Root 数を比較します。同名クラスは ClassLoader をまたいで合算します。サイズは jhat の `getSize()` による推定値で、通常分析や `GC.class_histogram` とは算出方法が異なります。
-- クラスごとに件数、合計サイズ、最大オブジェクトサイズ、件数差、サイズ差、サイズ増減率を表示します。2点では After − Before、3点では During − Before と After − During を計算します。サイズ差の絶対値（3点では両区間の大きい方）の大きい順に `analysis.topHistogramClasses` 件（既定 500 件）まで表示します。集計は順位で絞る前に行います。
+- クラスごとに件数、合計サイズ、最大の 1 件のサイズ、件数とサイズの増減、サイズの増減率を表示します。2点では After − Before、3点では During − Before と After − During を計算します。サイズの増減の絶対値（3点では両区間の大きい方）が大きい順に `analysis.topHistogramClasses` 件（既定 500 件）まで表示します。集計は順位で絞る前に行います。ラムダ式のクラス名に付く、実行ごとに変わるアドレスは除いて照合します。
 - 全時点の解析が完了した場合に限り、その時点で観測されなかったクラスの件数と合計サイズを 0 とします。新規出現時の増減率や、単一 HPROF 入力時の差分は `N/A` です。個体の追跡やリークの確定には使わず、通常のリークスコアも変更しません。
 
 **動作条件と失敗時の扱い**
@@ -560,4 +582,4 @@ Windows 11 環境に展開した **Eclipse MAT (Memory Analyzer Tool 1.17.0)** �
 - **差分の扱い**: MAT の一覧に片側しか出ていない項目は、ゼロ・新規・解消とはせず、差分を N/A と表示します。MAT の前後差分と標準分析は別の根拠であり、同じ JVM・同じ採取条件だったことを確認してください。
 - **入力の確認**: 明示指定したファイルが解析できない場合、別フェーズのファイルで代用しません。マニフェストは省略できますが、記載した採取時刻が不正、または HPROF ヘッダーと矛盾する場合は確認を求めます。
 - **作業領域**: MAT のインデックスなどは一時領域に出力します。元の HPROF と一時領域が別ドライブの場合はコピーを作るため、一時領域の空き容量を確認してください。
-- **フォールバック動作**: 指定パスに Eclipse MAT が配置されていない場合や実行に失敗した場合は、GUI ステータス・コンソール警告・Excel シート 01 の分析モード注記に利用不可である旨を明示したうえで、通常分析を続行します。Java 8 jhat の指定は独立して処理します。
+- **利用できない場合**: 指定パスに Eclipse MAT が配置されていない場合や実行に失敗した場合は、GUI ステータス・コンソール警告・Excel シート 01 の分析モード注記に利用不可である旨を明示したうえで、通常分析を続行します。Java 8 jhat の指定は独立して処理します。

@@ -6,7 +6,7 @@ namespace JavaHeapDumpTool
 {
     // =========================================================================
     // Figure sheets of the report: Eclipse MAT, jhat and the suspects in depth.
-    // They follow the numbered sheets, whose order and content stay the same.
+    // They follow the sheets with the tables.
     // =========================================================================
 
     public static class FigureReportBuilder
@@ -24,10 +24,10 @@ namespace JavaHeapDumpTool
         public static string Note(CombinedAnalysisReport report)
         {
             List<string> sheets = new List<string>();
-            if (HasMat(report)) sheets.Add(MatFigureSheet.SheetName);
-            if (HasJhat(report)) sheets.Add(JhatFigureSheet.SheetName);
+            if (HasMat(report)) sheets.Add(ReportSheet.MatFigures.Name);
+            if (HasJhat(report)) sheets.Add(ReportSheet.JhatFigures.Name);
             if (HasSuspects(report))
-                sheets.Add(SuspectFigureSheet.SheetName + "（疑いのある対象に何が入っているか" + (report.SuspectDeepDive.MeasuredPhases().Count > 1 ? "を前後で比較）" : "）"));
+                sheets.Add(ReportSheet.SuspectFigures.Name + "（疑いのある対象に何が入っているか" + (report.SuspectDeepDive.MeasuredPhases().Count > 1 ? "を前後で比較）" : "）"));
             return "分析結果を図で示すシートを追加しました: " + string.Join("、", sheets.ToArray());
         }
 
@@ -39,7 +39,7 @@ namespace JavaHeapDumpTool
                 mat = new MatFigureSheet(report.EclipseMatResult);
                 mat.Build(wb);
             }
-            if (HasJhat(report)) JhatFigureSheet.Build(wb, report.JhatResult);
+            if (HasJhat(report)) JhatFigureSheet.Build(wb, report.JhatResult, HasSuspects(report));
             if (!HasSuspects(report)) return;
             string[] locations = SuspectFigureSheet.Build(wb, report.SuspectDeepDive);
             if (mat != null) LinkSuspects(mat, report.SuspectDeepDive, locations);
@@ -56,15 +56,6 @@ namespace JavaHeapDumpTool
                     mat.Link(cell, (suspects.MeasuredPhases().Count > 1 ? "→ 中身の前後比較（容疑" : "→ 中身（容疑") + t.Rank.ToString(CultureInfo.InvariantCulture) + "）", locations[i]);
                     break;
                 }
-        }
-
-        // Only the figure sheets. The COM engine copies them from this file into its workbook,
-        // so that both engines show the same figures.
-        public static void Save(CombinedAnalysisReport report, string path, string fontName)
-        {
-            OpenXmlWorkbookWriter wb = new OpenXmlWorkbookWriter(fontName);
-            AddSheets(wb, report);
-            wb.Save(path);
         }
     }
 }

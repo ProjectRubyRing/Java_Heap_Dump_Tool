@@ -1,6 +1,7 @@
 using System;
 using System.Collections.Generic;
 using System.IO;
+using System.IO.MemoryMappedFiles;
 using System.Text;
 
 namespace JavaHeapDumpTool
@@ -32,6 +33,12 @@ namespace JavaHeapDumpTool
         public HeapField[] Fields; // own fields first, then the superclasses (resolved on demand)
         public HeapStatic[] Statics;
         public int ContainerKind = -1; // cached by HeapContentInspector; -1 = not examined
+        public HeapField[] KeyFields;  // cached by HeapContentInspector; null = not examined
+        // For walks over many objects (resolved on demand)
+        public int[] StrongOffsets;    // the fields that keep an object alive
+        public bool IsLoaderOrThread;
+        public long[] Tally;           // { objects, bytes } of the walk TallyOf
+        public object TallyOf;
     }
 
     internal enum HeapObjectKind { Class, Instance, ObjectArray, PrimitiveArray }
@@ -56,19 +63,33 @@ namespace JavaHeapDumpTool
         }
     }
 
+    // One object during a walk, without a HeapObject for each of them.
+    internal struct HeapVisit
+    {
+        public HeapClass Class;     // null for a primitive array and for an unknown class
+        public byte ElementType;    // of a primitive array, otherwise 0
+        public long Bytes;
+        public long[] References;   // the next ReferenceCount references; more after MoreReferences
+        public int ReferenceCount;
+        public long RemainingOffset;
+        public int Remaining;
+    }
+
     // Random access to the objects of one uncompressed HPROF.
-    // One sequential pass records the file offset of every 64th object. Objects are written in
+    // One sequential pass records the file offset of every 16th object. Objects are written in
     // ascending address order within each heap area, so any other object is found by scanning
-    // at most 63 record headers. This needs about 0.3 bytes per object instead of 16.
+    // at most 15 record headers. This needs about one byte per object instead of 16.
     internal sealed class HeapObjectReader : IDisposable
     {
         public const byte TypeObject = 2, TypeBoolean = 4, TypeChar = 5, TypeFloat = 6, TypeDouble = 7,
             TypeByte = 8, TypeShort = 9, TypeInt = 10, TypeLong = 11;
 
-        private const int SampleInterval = 64;
-        private const int PageBits = 16;
+        private const int SampleInterval = 16;
+        private const int PageBits = 12;
         private const int PageSize = 1 << PageBits;
-        private const int MaxPages = 512;
+        private const int PageSlots = 2048;
+        private const int MaxHeader = 25;
+        private const int ReferenceBatch = 8192;
         private const int MaxCachedObjects = 16384;
         private const int MaxTrackedInstances = 5000;
 
@@ -77,10 +98,24 @@ namespace JavaHeapDumpTool
         {
             public long Min;
             public long Max;
-            public readonly List<long> Ids = new List<long>();
-            public readonly List<long> Offsets = new List<long>();
+            public int Samples;
+            public long[] Ids = new long[16];
+            public long[] Offsets = new long[16];
             // Records that can be scanned from the sample without crossing into other record types.
-            public readonly List<byte> Counts = new List<byte>();
+            public byte[] Counts = new byte[16];
+
+            public void AddSample(long id, long offset)
+            {
+                if (Samples == Ids.Length)
+                {
+                    Array.Resize(ref Ids, 2 * Samples);
+                    Array.Resize(ref Offsets, 2 * Samples);
+                    Array.Resize(ref Counts, 2 * Samples);
+                }
+                Ids[Samples] = id;
+                Offsets[Samples] = offset;
+                Counts[Samples++] = 1;
+            }
         }
 
         private struct Record
@@ -94,7 +129,7 @@ namespace JavaHeapDumpTool
             public long BodyLength;
         }
 
-        private readonly FileStream _file;
+        private readonly Stream _file;
         private readonly long _fileLength;
         private int _idSize;
         private readonly Dictionary<long, HeapClass> _classes = new Dictionary<long, HeapClass>();
@@ -102,11 +137,11 @@ namespace JavaHeapDumpTool
         private readonly List<Run> _runs = new List<Run>();
         private long[] _maxSoFar;
 
-        private readonly Dictionary<long, byte[]> _pages = new Dictionary<long, byte[]>();
-        private readonly Queue<long> _pageOrder = new Queue<long>();
-        private long _lastPageIndex = -1;
-        private byte[] _lastPage;
-        private readonly byte[] _header = new byte[25];
+        // Recently used pages of the file; each page has one possible slot.
+        private readonly long[] _pageOfSlot = new long[PageSlots];
+        private readonly byte[][] _pages = new byte[PageSlots][];
+        private readonly byte[] _header = new byte[MaxHeader];
+        private byte[] _references;
         private readonly Dictionary<long, HeapObject> _objects = new Dictionary<long, HeapObject>();
 
         // Position after the previous lookup. Batches are read in ascending ID order, so the next
@@ -132,8 +167,29 @@ namespace JavaHeapDumpTool
                 foreach (string name in trackedClasses)
                     if (!string.IsNullOrEmpty(name) && !TrackedInstances.ContainsKey(name)) TrackedInstances.Add(name, new List<long>());
             BuildIndex(path);
-            _file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.RandomAccess);
-            _fileLength = _file.Length;
+            for (int i = 0; i < PageSlots; i++) _pageOfSlot[i] = -1;
+            _fileLength = new FileInfo(path).Length;
+            _file = OpenView(path, _fileLength);
+        }
+
+        // Small pieces of a mapped file are read without a system call for each of them.
+        private static Stream OpenView(string path, long length)
+        {
+            FileStream file = new FileStream(path, FileMode.Open, FileAccess.Read, FileShare.Read, 4096, FileOptions.RandomAccess);
+            try
+            {
+                using (MemoryMappedFile map = MemoryMappedFile.CreateFromFile(file, null, 0, MemoryMappedFileAccess.Read, HandleInheritability.None, true))
+                {
+                    Stream view = map.CreateViewStream(0, length, MemoryMappedFileAccess.Read);
+                    file.Dispose();
+                    return view;
+                }
+            }
+            catch (Exception)
+            {
+                // For example too large for the address space of a 32-bit process.
+                return file;
+            }
         }
 
         public void Dispose()
@@ -254,15 +310,12 @@ namespace JavaHeapDumpTool
                     contiguous = false;
                 }
                 run.Max = id;
-                int last = run.Ids.Count - 1;
-                if (contiguous && run.Counts[last] < SampleInterval)
+                if (contiguous && run.Counts[run.Samples - 1] < SampleInterval)
                 {
-                    run.Counts[last]++;
+                    run.Counts[run.Samples - 1]++;
                     continue;
                 }
-                run.Ids.Add(id);
-                run.Offsets.Add(offset);
-                run.Counts.Add(1);
+                run.AddSample(id, offset);
                 contiguous = true;
             }
         }
@@ -353,31 +406,32 @@ namespace JavaHeapDumpTool
 
         private byte[] Page(long index)
         {
-            if (index == _lastPageIndex) return _lastPage;
-            byte[] page;
-            if (!_pages.TryGetValue(index, out page))
-            {
-                if (_pages.Count >= MaxPages) { long old = _pageOrder.Dequeue(); page = _pages[old]; _pages.Remove(old); }
-                else page = new byte[PageSize];
-                _file.Seek(index << PageBits, SeekOrigin.Begin);
-                int filled = 0;
-                while (filled < PageSize)
-                {
-                    int read = _file.Read(page, filled, PageSize - filled);
-                    if (read <= 0) break;
-                    filled += read;
-                }
-                _pages.Add(index, page);
-                _pageOrder.Enqueue(index);
-            }
-            _lastPageIndex = index;
-            _lastPage = page;
+            int slot = (int)index & (PageSlots - 1);
+            if (_pageOfSlot[slot] == index) return _pages[slot];
+            byte[] page = _pages[slot];
+            if (page == null) _pages[slot] = page = new byte[PageSize];
+            _pageOfSlot[slot] = -1;
+            ReadFile(index << PageBits, page, 0, (int)Math.Min(PageSize, _fileLength - (index << PageBits)));
+            _pageOfSlot[slot] = index;
             return page;
+        }
+
+        private void ReadFile(long offset, byte[] target, int start, int count)
+        {
+            _file.Position = offset;
+            while (count > 0)
+            {
+                int read = _file.Read(target, start, count);
+                if (read <= 0) throw new EndOfStreamException("Unexpected EOF in HPROF.");
+                start += read;
+                count -= read;
+            }
         }
 
         private void ReadAt(long offset, byte[] target, int start, int count)
         {
             if (offset < 0 || offset + count > _fileLength) throw new EndOfStreamException("Unexpected EOF in HPROF.");
+            if (count >= 2 * PageSize) { ReadFile(offset, target, start, count); return; }
             while (count > 0)
             {
                 byte[] page = Page(offset >> PageBits);
@@ -401,38 +455,50 @@ namespace JavaHeapDumpTool
             return (data[offset] << 24) | (data[offset + 1] << 16) | (data[offset + 2] << 8) | data[offset + 3];
         }
 
+        // The data at an offset: in the page itself, or copied when it crosses into the next page.
+        private byte[] Peek(long offset, int count, byte[] scratch, out int start)
+        {
+            start = (int)offset & (PageSize - 1);
+            if (start + count <= PageSize && offset + count <= _fileLength) return Page(offset >> PageBits);
+            start = 0;
+            ReadAt(offset, scratch, 0, (int)Math.Min(count, _fileLength - offset));
+            return scratch;
+        }
+
         private void ReadRecord(long offset, ref Record record)
         {
-            int available = (int)Math.Min(_header.Length, _fileLength - offset);
-            ReadAt(offset, _header, 0, available);
-            record.Tag = _header[0];
-            record.Id = IdAt(_header, 1);
-            int p = 1 + _idSize + 4;
+            int at;
+            byte[] data = Peek(offset, MaxHeader, _header, out at);
+            record.Tag = data[at];
+            record.Id = IdAt(data, at + 1);
+            int p = at + 1 + _idSize + 4;
             if (record.Tag == 0x21)
             {
-                record.ClassId = IdAt(_header, p);
-                record.BodyLength = ReadInt(_header, p + _idSize);
-                record.BodyOffset = offset + p + _idSize + 4;
+                record.ClassId = IdAt(data, p);
+                record.BodyLength = ReadInt(data, p + _idSize);
+                record.BodyOffset = offset + (p - at) + _idSize + 4;
             }
             else if (record.Tag == 0x22)
             {
-                record.Length = ReadInt(_header, p);
-                record.ClassId = IdAt(_header, p + 4);
+                record.Length = ReadInt(data, p);
+                record.ClassId = IdAt(data, p + 4);
                 record.BodyLength = (long)record.Length * _idSize;
-                record.BodyOffset = offset + p + 4 + _idSize;
+                record.BodyOffset = offset + (p - at) + 4 + _idSize;
             }
             else if (record.Tag == 0x23)
             {
-                record.Length = ReadInt(_header, p);
-                record.ElementType = _header[p + 4];
+                record.Length = ReadInt(data, p);
+                record.ElementType = data[p + 4];
                 record.BodyLength = (long)record.Length * SizeOf(record.ElementType);
-                record.BodyOffset = offset + p + 5;
+                record.BodyOffset = offset + (p - at) + 5;
             }
             else throw new InvalidDataException("HPROF index does not point to an object.");
         }
 
         private bool Locate(long id, ref Record record)
         {
+            Run previous = _cursorRun;
+            if (previous != null && previous.Min <= id && previous.Max >= id && LocateInRun(previous, id, ref record)) return true;
             int low = 0, high = _runs.Count;
             while (low < high)
             {
@@ -440,14 +506,26 @@ namespace JavaHeapDumpTool
                 if (_runs[middle].Min <= id) low = middle + 1; else high = middle;
             }
             for (int r = low - 1; r >= 0 && _maxSoFar[r] >= id; r--)
-                if (_runs[r].Max >= id && LocateInRun(_runs[r], id, ref record)) return true;
+                if (_runs[r].Max >= id && _runs[r] != previous && LocateInRun(_runs[r], id, ref record)) return true;
             return false;
         }
 
         private bool LocateInRun(Run run, long id, ref Record record)
         {
-            int sample = run.Ids.BinarySearch(id);
-            if (sample < 0) sample = ~sample - 1;
+            // The last sample that is not above the ID, searched from the cursor in growing steps.
+            int sample = 0, above = run.Samples;
+            if (_cursorRun == run && run.Ids[_cursorSample] <= id)
+            {
+                sample = _cursorSample;
+                int step = 1;
+                while (step < above - sample && run.Ids[sample + step] <= id) { sample += step; step <<= 1; }
+                above = Math.Min(above, sample + step);
+            }
+            while (above - sample > 1)
+            {
+                int middle = (sample + above) >> 1;
+                if (run.Ids[middle] <= id) sample = middle; else above = middle;
+            }
             long offset = run.Offsets[sample];
             int left = run.Counts[sample];
             if (_cursorRun == run && _cursorSample == sample && _cursorId < id)
@@ -506,6 +584,71 @@ namespace JavaHeapDumpTool
             if (_objects.Count >= MaxCachedObjects) _objects.Clear();
             _objects.Add(id, result);
             return result;
+        }
+
+        // The size and the strong references of an object. Classes, loaders and threads lead to the
+        // rest of the application: false for them and for IDs that are not in the dump.
+        public bool Visit(long id, ref HeapVisit visit)
+        {
+            Record record = new Record();
+            if (!Locate(id, ref record)) return false;
+            visit.Class = null;
+            visit.ElementType = 0;
+            visit.ReferenceCount = 0;
+            visit.Remaining = 0;
+            if (record.Tag == 0x23)
+            {
+                visit.ElementType = record.ElementType;
+                visit.Bytes = Align(16L + record.BodyLength);
+                return true;
+            }
+            HeapClass c;
+            _classes.TryGetValue(record.ClassId, out c);
+            if (c != null && c.StrongOffsets == null) FindStrongOffsets(c);
+            if (c != null && c.IsLoaderOrThread) return false;
+            visit.Class = c;
+            int fields = c == null ? 0 : c.StrongOffsets.Length;
+            if (visit.References == null || visit.References.Length < fields) visit.References = new long[Math.Max(ReferenceBatch, fields)];
+            if (record.Tag == 0x22)
+            {
+                visit.Bytes = Align(16L + record.Length * 4L);
+                visit.RemainingOffset = record.BodyOffset;
+                visit.Remaining = record.Length;
+                return true;
+            }
+            visit.Bytes = Align(12L + record.BodyLength);
+            if (fields == 0) return true;
+            if (_references == null) _references = new byte[ReferenceBatch * _idSize];
+            int body = (int)record.BodyLength, start;
+            if (_references.Length < body) _references = new byte[body];
+            byte[] data = Peek(record.BodyOffset, body, _references, out start);
+            foreach (int offset in c.StrongOffsets)
+                if (offset + _idSize <= body) visit.References[visit.ReferenceCount++] = IdAt(data, start + offset);
+            return true;
+        }
+
+        // The next elements of an object array. False after the last one.
+        public bool MoreReferences(ref HeapVisit visit)
+        {
+            if (visit.Remaining == 0) return false;
+            if (_references == null) _references = new byte[ReferenceBatch * _idSize];
+            int take = Math.Min(visit.Remaining, ReferenceBatch), start;
+            byte[] data = Peek(visit.RemainingOffset, take * _idSize, _references, out start);
+            for (int i = 0; i < take; i++) visit.References[i] = IdAt(data, start + i * _idSize);
+            visit.ReferenceCount = take;
+            visit.Remaining -= take;
+            visit.RemainingOffset += (long)take * _idSize;
+            return true;
+        }
+
+        private void FindStrongOffsets(HeapClass c)
+        {
+            bool weak = IsA(c, "java.lang.ref.WeakReference") || IsA(c, "java.lang.ref.SoftReference") || IsA(c, "java.lang.ref.PhantomReference");
+            List<int> offsets = new List<int>();
+            foreach (HeapField f in FieldsOf(c))
+                if (f.Type == TypeObject && !(weak && f.Name == "referent")) offsets.Add(f.Offset);
+            c.IsLoaderOrThread = IsA(c, "java.lang.ClassLoader") || IsA(c, "java.lang.Thread");
+            c.StrongOffsets = offsets.ToArray();
         }
 
         // =====================================================================
@@ -642,6 +785,11 @@ namespace JavaHeapDumpTool
             else if (o.Kind == HeapObjectKind.ObjectArray) size = 16L + o.Length * 4L;
             else if (o.Kind == HeapObjectKind.PrimitiveArray) size = 16L + (long)o.Length * SizeOf(o.ElementType);
             else return 0;
+            return Align(size);
+        }
+
+        private static long Align(long size)
+        {
             return size <= 16 ? 16 : (size + 7L) & ~7L;
         }
 
@@ -653,10 +801,10 @@ namespace JavaHeapDumpTool
         {
             count = Math.Max(0, Math.Min(count, array.Length - from));
             long[] ids = new long[count];
-            byte[] buffer = new byte[Math.Min(count, 8192) * _idSize];
+            byte[] buffer = new byte[Math.Min(count, ReferenceBatch) * _idSize];
             for (int done = 0; done < count; )
             {
-                int take = Math.Min(count - done, 8192);
+                int take = Math.Min(count - done, ReferenceBatch);
                 ReadAt(array.BodyOffset + (long)(from + done) * _idSize, buffer, 0, take * _idSize);
                 for (int i = 0; i < take; i++) ids[done + i] = IdAt(buffer, i * _idSize);
                 done += take;

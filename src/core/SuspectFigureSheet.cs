@@ -10,7 +10,6 @@ namespace JavaHeapDumpTool
 
     internal static class SuspectFigureSheet
     {
-        public const string SheetName = "容疑対象_前後比較図";
         private const double Line = 18;
 
         private static string Phase(int p) { return SuspectDeepDiveResult.PhaseNames[p]; }
@@ -29,11 +28,11 @@ namespace JavaHeapDumpTool
             List<string> files = new List<string>();
             foreach (int p in phases) files.Add(Phase(p) + "  " + result.Files[p]);
             bool compared = phases.Count > 1;
-            FigureSheet page = new FigureSheet(wb, SheetName, compared ? "容疑対象の前後比較図  |  何が入っていて、何が増えたか" : "容疑対象の中身  |  何が入っているか",
+            FigureSheet page = new FigureSheet(wb, ReportSheet.SuspectFigures, compared ? "容疑対象の前後比較図  |  何が入っていて、何が増えたか" : "容疑対象の中身  |  何が入っているか",
                 string.Join("   →   ", files.ToArray()));
 
             Legend(page, phases);
-            page.Paragraph("対象は Eclipse MAT・jhat・本体の分析が挙げた保持元と、" + (compared ? "前後で増えた" : "多くのデータを持つ") +
+            page.Paragraph("対象は、Eclipse MAT・jhat・本ツールの分析が挙げた保持元と、" + (compared ? "前後で増えた" : "多くのデータを持つ") +
                 "保持元から選んでいます。件数・容量・値は同じ HPROF から直接読み取ったもので、" +
                 "容量は保持元からたどれるオブジェクトの合計です（ほかと共有する分も含むため、MAT の Retained Heap とは一致しません）。" +
                 (compared ? "「同じ」は、大きなコレクションでは件数、大きな配列では先頭と末尾を照合した結果です。" : ""), XlsxCellStyle.NoteText);
@@ -57,22 +56,29 @@ namespace JavaHeapDumpTool
             double x = 0;
             foreach (int p in phases)
             {
-                Draw.Box(f, x, 13, 14, 14, FigureColor.Phase[p], null);
-                Draw.Text(f, x + 20, 10, 70, 20, "l", Draw.Run(Phase(p), 9, false, FigureColor.Ink));
+                Draw.Box(f, x, 13, 14, 14, ReportColor.Phase[p], null);
+                Draw.Text(f, x + 20, 10, 70, 20, "l", Draw.Run(Phase(p), 9, false, ReportColor.Ink));
                 x += 84;
             }
             x += 12;
+            Draw.Box(f, x, 13, 22, 14, ReportColor.White, ReportColor.Ink).LineWidth = 2;
+            Draw.Text(f, x + 30, 10, 60, 20, "l", Draw.Run("保持元", 9, false, ReportColor.Ink));
             bool compared = phases.Count > 1;
-            Draw.Box(f, x, 13, 14, 14, FigureColor.Accent, null);
-            Draw.Text(f, x + 20, 10, 190, 20, "l", Draw.Run(compared ? "増加・新規・値の変化・保持元" : "保持元", 9, false, FigureColor.Ink));
             if (compared)
             {
-                x += 224;
-                Draw.Box(f, x, 13, 14, 14, FigureColor.White, FigureColor.Muted).Dashed = true;
-                Draw.Text(f, x + 20, 10, 260, 20, "l", Draw.Run("その時点には存在しないデータ", 9, false, FigureColor.Ink));
+                x += 104;
+                Draw.Line(f, x, 20, x + 30, 20, ReportColor.Ink, 2.5, true);
+                Draw.Text(f, x + 38, 10, 80, 20, "l", Draw.Run("増加・新規", 9, false, ReportColor.Ink));
+                x += 134;
+                Draw.Box(f, x, 13, 22, 14, ReportColor.Changed, null);
+                Draw.Box(f, x, 13, 3, 14, ReportColor.Ink, null);
+                Draw.Text(f, x + 30, 10, 70, 20, "l", Draw.Run("値の変化", 9, false, ReportColor.Ink));
+                x += 116;
+                Draw.Box(f, x, 13, 22, 14, ReportColor.White, ReportColor.Muted).Dashed = true;
+                Draw.Text(f, x + 30, 10, 200, 20, "l", Draw.Run("その時点には存在しないデータ", 9, false, ReportColor.Ink));
             }
-            page.Place(f, 36, compared ? "色の凡例。" + string.Join("、", phases.ConvertAll<string>(Phase).ToArray()) + " は青の濃淡、増加や変化はオレンジ、存在しないデータは破線で示す。"
-                : "色の凡例。データは青、保持元はオレンジで示す。");
+            page.Place(f, 36, compared ? "記号の凡例。" + string.Join("、", phases.ConvertAll<string>(Phase).ToArray()) + " の順に濃くなる。保持元は太枠、増加と新規は太い矢印、値の変化は網かけ、存在しないデータは破線で示す。"
+                : "記号の凡例。保持元は太枠で示す。");
         }
 
         // =====================================================================
@@ -91,24 +97,23 @@ namespace JavaHeapDumpTool
             columns.Add(new FigureColumn("順位", 2, XlsxCellStyle.DataCenter));
             columns.Add(new FigureColumn("保持元", name, XlsxCellStyle.LinkText));
             foreach (int p in phases) columns.Add(new FigureColumn(Phase(p) + " 件数", span, XlsxCellStyle.DataInt));
-            foreach (int p in phases) columns.Add(new FigureColumn(Phase(p) + " (" + unit + ")", span, XlsxCellStyle.DataMb));
+            foreach (int p in phases) columns.Add(new FigureColumn(Phase(p) + " (" + unit + ")", span, XlsxCellStyle.DataSize));
             if (outcome > 0) columns.Add(new FigureColumn("変化", outcome, XlsxCellStyle.DataCenter));
             FigureColumn[] table = columns.ToArray();
             page.TableHeader(2, table);
             int header = page.Row++;
             int[] rows = new int[result.Targets.Count];
-            string[] names = new string[result.Targets.Count];
             for (int i = 0; i < rows.Length; i++)
             {
                 SuspectTarget t = result.Targets[i];
                 object[] values = new object[table.Length];
                 XlsxCellStyle?[] styles = new XlsxCellStyle?[table.Length];
                 values[0] = t.Rank;
-                values[1] = names[i] = t.Rank.ToString(CultureInfo.InvariantCulture) + "  " + t.Title;
+                values[1] = t.Rank.ToString(CultureInfo.InvariantCulture) + "  " + t.Title;
                 for (int k = 0; k < phases.Count; k++)
                 {
                     SuspectSnapshot s = t.States[phases[k]];
-                    values[2 + k] = s.IsCollection || s.Count > 0 ? (object)s.Count : "－";
+                    values[2 + k] = s.IsCollection || s.Count > 0 ? (object)s.Count : "-";
                     if (values[2 + k] is string) styles[2 + k] = XlsxCellStyle.DataCenter;
                     values[2 + phases.Count + k] = s.Bytes / divisor;
                 }
@@ -122,16 +127,11 @@ namespace JavaHeapDumpTool
             }
             page.Row++;
 
-            page.Title(2, FigureSheet.Columns - 1, "図0  容疑対象ごとの容量 (" + unit + ")");
+            page.Title(2, FigureSheet.Columns - 1, "図 0  容疑対象ごとの容量 (" + unit + ")");
             page.Row++;
-            XlsxFigureChart chart = new XlsxFigureChart { Categories = names, NumberFormat = "#,##0.0", AxisFormat = "General", AxisTitle = unit, CategoryRangeFormula = page.Range(4, rows[0], rows[rows.Length - 1]) };
+            XlsxChartSpec chart = new XlsxChartSpec { NumberFormat = FigureSheet.SizeLabelFormat, AxisFormat = FigureSheet.SizeAxisFormat, AxisTitle = unit, CategoryRangeFormula = page.Range(4, rows[0], rows[rows.Length - 1]) };
             for (int k = 0; k < phases.Count; k++)
-            {
-                int column = 2 + 2 + name + span * (phases.Count + k);
-                double?[] values = new double?[rows.Length];
-                for (int i = 0; i < rows.Length; i++) values[i] = result.Targets[i].States[phases[k]].Bytes / divisor;
-                page.AddSeries(chart, Phase(phases[k]), FigureColor.Phase[phases[k]], column, rows[0], values, true);
-            }
+                page.AddSeries(chart, Phase(phases[k]), ReportColor.Phase[phases[k]], 2 + 2 + name + span * (phases.Count + k), rows[0], rows.Length, true);
             chart.Description = "容疑対象ごとの容量を時点別に並べた横棒グラフ。数値は直前の表と同じ。";
             int height = 4 + rows.Length * (phases.Count == 1 ? 2 : phases.Count);
             page.Chart(chart, 2, FigureSheet.Columns - 1, height);
@@ -155,7 +155,7 @@ namespace JavaHeapDumpTool
             page.Row++;
 
             string number = t.Rank.ToString(CultureInfo.InvariantCulture);
-            page.Title(2, FigureSheet.Columns - 1, "図" + number + "-1  中に入っているデータ" + (phases.Count > 1 ? "の前後比較" : ""));
+            page.Title(2, FigureSheet.Columns - 1, "図 " + number + "-1  中に入っているデータ" + (phases.Count > 1 ? "の前後比較" : ""));
             page.Row++;
             Matrix(page, t, phases);
             page.Row++;
@@ -197,23 +197,23 @@ namespace JavaHeapDumpTool
         {
             Grid g = new Grid { Figure = page.Figure("図 " + t.Title), Target = t, Phases = phases };
             g.Gap = phases.Count == 2 ? 124 : 88;
-            g.Panel = phases.Count == 1 ? 560 : (FigureSheet.Width - g.Gap * (phases.Count - 1)) / phases.Count;
+            g.Panel = phases.Count == 1 ? 680 : (FigureSheet.Width - g.Gap * (phases.Count - 1)) / phases.Count;
             XlsxFigure f = g.Figure;
 
             // The holder keeps the same data in every dump.
             double total = g.X(phases.Count - 1) + g.Panel;
-            Draw.Box(f, 0, 4, total, 48, FigureColor.White, FigureColor.Accent).LineWidth = 2;
-            Draw.Text(f, 14, 8, total - 28, 22, "l", Draw.Run("保持元   ", 9, false, FigureColor.Muted),
-                Draw.Run(FigureText.Fit(t.Title, total - 100, 12, true), 12, true, FigureColor.Ink));
-            Draw.Text(f, 14, 30, total - 28, 18, "l", Draw.Run(FigureText.Fit(t.KindText + "。" + Lifetime(t), total - 28, 9, false), 9, false, FigureColor.Muted));
-            for (int k = 0; k < phases.Count; k++) Draw.Line(f, g.X(k) + g.Panel / 2, 53, g.X(k) + g.Panel / 2, 73, FigureColor.Muted, 1.5, true);
+            Draw.Box(f, 0, 4, total, 48, ReportColor.White, ReportColor.Ink).LineWidth = 2;
+            Draw.Text(f, 14, 8, total - 28, 22, "l", Draw.Run("保持元   ", 9, false, ReportColor.Muted),
+                Draw.Run(FigureText.Fit(t.Title, total - 100, 12, true), 12, true, ReportColor.Ink));
+            Draw.Text(f, 14, 30, total - 28, 18, "l", Draw.Run(FigureText.Fit(t.KindText + "。" + Lifetime(t), total - 28, 9, false), 9, false, ReportColor.Muted));
+            for (int k = 0; k < phases.Count; k++) Draw.Line(f, g.X(k) + g.Panel / 2, 53, g.X(k) + g.Panel / 2, 73, ReportColor.Muted, 1.5, true);
 
             g.Y = 74;
             for (int k = 0; k < phases.Count; k++)
             {
                 int p = phases[k];
-                Draw.Box(f, g.X(k), g.Y, g.Panel, 28, FigureColor.Phase[p], null);
-                Draw.Text(f, g.X(k) + 12, g.Y, g.Panel - 24, 28, "l", Draw.Run(Phase(p), 12, true, FigureColor.PhaseText[p]));
+                Draw.Box(f, g.X(k), g.Y, g.Panel, 28, ReportColor.Phase[p], null);
+                Draw.Text(f, g.X(k) + 12, g.Y, g.Panel - 24, 28, "l", Draw.Run(Phase(p), 12, true, ReportColor.TextOn(ReportColor.Phase[p])));
             }
             g.Y += 28;
             bool collection = false;
@@ -239,24 +239,31 @@ namespace JavaHeapDumpTool
         {
             if (color != null) Draw.Box(g.Figure, 0, g.Y + 12, 12, 12, color, null);
             double x = color == null ? 0 : 18;
-            Draw.Text(g.Figure, x, g.Y + 7, FigureSheet.Width - x, 22, "l", Draw.Run(title, 10, true, FigureColor.Ink), Draw.Run("   " + note, 9, false, FigureColor.Muted));
+            Draw.Text(g.Figure, x, g.Y + 7, FigureSheet.Width - x, 22, "l", Draw.Run(title, 10, true, ReportColor.Ink), Draw.Run("   " + note, 9, false, ReportColor.Muted));
             g.Y += 31;
-            for (int k = 0; k < g.Phases.Count; k++) Draw.Box(g.Figure, g.X(k), g.Y, g.Panel, height, FigureColor.Soft, null);
+            for (int k = 0; k < g.Phases.Count; k++) Draw.Box(g.Figure, g.X(k), g.Y, g.Panel, height, ReportColor.Soft, null);
         }
 
         // An arrow between two dumps with the change written above and below it.
         private static void Change(Grid g, int k, double y, string above, string below, bool accent)
         {
             double x = g.X(k) - g.Gap;
-            Draw.Line(g.Figure, x + 6, y, x + g.Gap - 6, y, accent ? FigureColor.Accent : FigureColor.Muted, accent ? 2.5 : 1.5, true);
-            Draw.Text(g.Figure, x + 1, y - 21, g.Gap - 2, 18, "ctr", Draw.Run(FigureText.Fit(above, g.Gap - 2, 9, true), 9, true, FigureColor.Ink));
-            if (below != null) Draw.Text(g.Figure, x + 1, y + 4, g.Gap - 2, 18, "ctr", Draw.Run(FigureText.Fit(below, g.Gap - 2, 9, false), 9, false, FigureColor.Muted));
+            Draw.Line(g.Figure, x + 6, y, x + g.Gap - 6, y, accent ? ReportColor.Ink : ReportColor.Muted, accent ? 2.5 : 1.5, true);
+            Draw.Text(g.Figure, x + 1, y - 21, g.Gap - 2, 18, "ctr", Draw.Run(FigureText.Fit(above, g.Gap - 2, 9, true), 9, true, ReportColor.Ink));
+            if (below != null) Draw.Text(g.Figure, x + 1, y + 4, g.Gap - 2, 18, "ctr", Draw.Run(FigureText.Fit(below, g.Gap - 2, 9, false), 9, false, ReportColor.Muted));
         }
 
         private static void Absent(Grid g, int k, double height, string text)
         {
-            Draw.Box(g.Figure, g.X(k) + 10, g.Y + 10, g.Inner, height - 20, null, FigureColor.Line).Dashed = true;
-            Draw.Text(g.Figure, g.X(k) + 14, g.Y + 10, g.Inner - 8, height - 20, "ctr", Draw.Run(FigureText.Fit(text, g.Inner - 8, 9, false), 9, false, FigureColor.Muted));
+            Draw.Box(g.Figure, g.X(k) + 10, g.Y + 10, g.Inner, height - 20, null, ReportColor.Line).Dashed = true;
+            Draw.Text(g.Figure, g.X(k) + 14, g.Y + 10, g.Inner - 8, height - 20, "ctr", Draw.Run(FigureText.Fit(text, g.Inner - 8, 9, false), 9, false, ReportColor.Muted));
+        }
+
+        // Why there is nothing to show: the holder can appear during the test, or be gone after it.
+        private static string Missing(Grid g, int k)
+        {
+            for (int i = 0; i < k; i++) if (g.Target.States[g.Phases[i]].HolderExists) return "残っていません";
+            return g.Target.Kind == "static" ? "クラスがまだロードされていません" : "まだ存在しません";
         }
 
         // Number of items and size of everything that is held. The bars share one scale.
@@ -264,7 +271,7 @@ namespace JavaHeapDumpTool
         {
             SuspectTarget t = g.Target;
             const double height = 104;
-            Row(g, height, null, collection ? "全体" : "保持している値", collection ? "棒の長さは件数。色はデータが最初に現れた時点を表します。" : "棒の長さは容量です。");
+            Row(g, height, null, collection ? "全体" : "保持している値", collection ? "棒の長さは件数、濃さはデータが最初に現れた時点を表します。" : "棒の長さは容量です。");
             long largest = 1;
             foreach (int p in g.Phases) largest = Math.Max(largest, collection ? t.States[p].Count : t.States[p].Bytes);
             for (int k = 0; k < g.Phases.Count; k++)
@@ -281,21 +288,21 @@ namespace JavaHeapDumpTool
                 }
                 if (!s.HolderExists)
                 {
-                    Absent(g, k, height, t.Kind == "static" ? "クラスがまだロードされていません" : "まだ存在しません");
+                    Absent(g, k, height, Missing(g, k));
                     continue;
                 }
-                Draw.Box(g.Figure, x, y, g.Inner, height - 20, FigureColor.White, FigureColor.Line);
+                Draw.Box(g.Figure, x, y, g.Inner, height - 20, ReportColor.White, ReportColor.Line);
                 string value = collection ? N(s.Count) + t.Unit : s.ValueText;
                 double sizeWidth = FigureText.Width(s.SizeText, 12, true) + 6;
-                Draw.Text(g.Figure, x + 10, y + 6, g.Inner - 20 - sizeWidth, 26, "l", Draw.Run(FigureText.Fit(value, g.Inner - 20 - sizeWidth, 15, true), 15, true, FigureColor.Ink));
-                Draw.Text(g.Figure, x + g.Inner - 10 - sizeWidth, y + 6, sizeWidth, 26, "r", Draw.Run(s.SizeText, 12, true, FigureColor.Ink));
+                Draw.Text(g.Figure, x + 10, y + 6, g.Inner - 20 - sizeWidth, 26, "l", Draw.Run(FigureText.Fit(value, g.Inner - 20 - sizeWidth, 15, true), 15, true, ReportColor.Ink));
+                Draw.Text(g.Figure, x + g.Inner - 10 - sizeWidth, y + 6, sizeWidth, 26, "r", Draw.Run(s.SizeText, 12, true, ReportColor.Ink));
                 // A large empty table is worth a remark: it keeps its memory after the items are gone.
                 string type = !collection ? HolderNote(t) : s.ValueText == "null" ? "null（参照が外されています）"
-                    : s.ValueText + (s.Capacity >= 1024 && s.Capacity > 8 * s.Count ? "（枠 " + N(s.Capacity) + "）" : "");
+                    : s.ValueText + (s.Capacity >= 1024 && s.Capacity > 8 * s.Count ? "（配列の容量 " + N(s.Capacity) + "）" : "");
                 string objects = s.Objects > 0 ? N(s.Objects) + " オブジェクト" : "";
                 double room = g.Inner - 28 - FigureText.Width(objects, 9, false);
-                Draw.Text(g.Figure, x + 10, y + 32, room, 18, "l", Draw.Run(FigureText.FitClass(type, room, 9, false), 9, false, FigureColor.Muted));
-                if (objects.Length > 0) Draw.Text(g.Figure, x + 10 + room, y + 32, g.Inner - 20 - room, 18, "r", Draw.Run(objects, 9, false, FigureColor.Muted));
+                Draw.Text(g.Figure, x + 10, y + 32, room, 18, "l", Draw.Run(FigureText.FitClass(type, room, 9, false), 9, false, ReportColor.Muted));
+                if (objects.Length > 0) Draw.Text(g.Figure, x + 10 + room, y + 32, g.Inner - 20 - room, 18, "r", Draw.Run(objects, 9, false, ReportColor.Muted));
 
                 double scale = (g.Inner - 20) / largest, at = x + 10;
                 if (!collection || s.Groups.Count == 0) Bar(g.Figure, at, y + 58, (collection ? s.Count : s.Bytes) * scale, p, null);
@@ -304,7 +311,7 @@ namespace JavaHeapDumpTool
                     Bar(g.Figure, at, y + 58, group.Count * scale, group.Origin, N(group.Count));
                     at += group.Count * scale;
                 }
-                if (collection && s.Count == 0) Draw.Line(g.Figure, x + 10, y + 58, x + 10, y + 74, FigureColor.Line, 1, false);
+                if (collection && s.Count == 0) Draw.Line(g.Figure, x + 10, y + 58, x + 10, y + 74, ReportColor.Line, 1, false);
             }
             g.Y += height;
         }
@@ -319,9 +326,9 @@ namespace JavaHeapDumpTool
         {
             if (width <= 0) return;
             width = Math.Max(3, width - 2);
-            Draw.Box(f, x, y, width, 16, FigureColor.Phase[phase], null);
+            Draw.Box(f, x, y, width, 16, ReportColor.Phase[phase], null);
             if (label != null && FigureText.Width(label, 9, true) + 8 <= width)
-                Draw.Text(f, x, y, width, 16, "ctr", Draw.Run(label, 9, true, FigureColor.PhaseText[phase]));
+                Draw.Text(f, x, y, width, 16, "ctr", Draw.Run(label, 9, true, ReportColor.TextOn(ReportColor.Phase[phase])));
         }
 
         private static SuspectContentGroup GroupOf(SuspectSnapshot s, int origin)
@@ -370,7 +377,7 @@ namespace JavaHeapDumpTool
             }
             if (height == 0) return;
             string title = g.Phases.Count == 1 ? Phase(origin) + " の中身" : origin == g.Phases[0] ? Phase(origin) + " からあるデータ" : Phase(origin) + " で入ったデータ";
-            Row(g, height, FigureColor.Phase[origin], title, counts + g.Target.Unit + values);
+            Row(g, height, ReportColor.Phase[origin], title, counts + g.Target.Unit + values);
             long previous = 0;
             for (int k = 0; k < g.Phases.Count; k++)
             {
@@ -400,11 +407,11 @@ namespace JavaHeapDumpTool
         {
             XlsxFigure f = g.Figure;
             double x = g.X(k) + 10, y = g.Y + 10, width = g.Inner, height = CardHeight(group);
-            Draw.Box(f, x, y, width, height, FigureColor.White, FigureColor.Line);
-            Draw.Box(f, x, y, 5, height, FigureColor.Phase[group.Origin], null);
+            Draw.Box(f, x, y, width, height, ReportColor.White, ReportColor.Line);
+            Draw.Box(f, x, y, 5, height, ReportColor.Phase[group.Origin], null);
             x += 14;
             width -= 24;
-            Draw.Text(f, x, y + 6, width, 22, "l", Draw.Run(N(group.Count) + g.Target.Unit, 12, true, FigureColor.Ink));
+            Draw.Text(f, x, y + 6, width, 22, "l", Draw.Run(N(group.Count) + g.Target.Unit, 12, true, ReportColor.Ink));
             double top = y + 28, inner = width - 16;
             List<string> facts = Facts(group, g.KeyName);
             for (int i = 0; i < facts.Count; i += 2)
@@ -416,15 +423,15 @@ namespace JavaHeapDumpTool
             }
             top += 6;
 
-            Draw.Box(f, x, top, width, y + height - 8 - top, FigureColor.Soft, null);
+            Draw.Box(f, x, top, width, y + height - 8 - top, ReportColor.Soft, null);
             top += 2;
             if (group.ExampleParts.Count == 0 && group.ExampleKey == null)
             {
                 Value(f, x + 8, top, inner, group.ExampleValue, group.ExampleChanged);
                 return;
             }
-            Draw.Text(f, x + 8, top, inner, Line, "l", Draw.Run("例  ", 9, false, FigureColor.Muted), group.ExampleKey == null
-                ? Draw.Run("1 件分の値", 9, false, FigureColor.Muted) : Draw.Run(FigureText.Fit(group.ExampleKey, inner - 26, 9, true), 9, true, FigureColor.Ink));
+            Draw.Text(f, x + 8, top, inner, Line, "l", Draw.Run("例  ", 9, false, ReportColor.Muted), group.ExampleKey == null
+                ? Draw.Run("1 件分の値", 9, false, ReportColor.Muted) : Draw.Run(FigureText.Fit(group.ExampleKey, inner - 26, 9, true), 9, true, ReportColor.Ink));
             top += Line;
             if (group.ExampleParts.Count == 0) Value(f, x + 8, top, inner, "= " + group.ExampleValue, group.ExampleChanged);
             foreach (SuspectPart part in group.ExampleParts)
@@ -433,22 +440,22 @@ namespace JavaHeapDumpTool
                 Draw.Pair(f, x + 8, top, part.Changed ? inner - 30 : inner, Line, part.Name + " = ", part.Value, 9, part.Changed);
                 top += Line;
             }
-            if (group.HiddenParts > 0) Draw.Text(f, x + 8, top, inner, Line, "l", Draw.Run("ほか " + N(group.HiddenParts) + " 項目", 9, false, FigureColor.Muted));
+            if (group.HiddenParts > 0) Draw.Text(f, x + 8, top, inner, Line, "l", Draw.Run("ほか " + N(group.HiddenParts) + " 項目", 9, false, ReportColor.Muted));
         }
 
         private static void Value(XlsxFigure f, double x, double y, double width, string text, bool changed)
         {
             Mark(f, x - 4, y, width + 8, changed);
             double room = changed ? width - 30 : width;
-            Draw.Text(f, x, y, room, Line, "l", Draw.Run(FigureText.Fit(text, room, 9, changed), 9, changed, FigureColor.Ink));
+            Draw.Text(f, x, y, room, Line, "l", Draw.Run(FigureText.Fit(text, room, 9, changed), 9, changed, ReportColor.Ink));
         }
 
         private static void Mark(XlsxFigure f, double x, double y, double width, bool changed)
         {
             if (!changed) return;
-            Draw.Box(f, x, y, width, Line, FigureColor.AccentSoft, null);
-            Draw.Box(f, x, y, 3, Line, FigureColor.Accent, null);
-            Draw.Text(f, x + width - 32, y, 28, Line, "r", Draw.Run("変化", 8, true, FigureColor.Ink));
+            Draw.Box(f, x, y, width, Line, ReportColor.Changed, null);
+            Draw.Box(f, x, y, 3, Line, ReportColor.Ink, null);
+            Draw.Text(f, x + width - 32, y, 28, Line, "r", Draw.Run("変化", 8, true, ReportColor.Ink));
         }
 
         // Too many items to be matched one by one: only the kinds of keys.
@@ -460,13 +467,13 @@ namespace JavaHeapDumpTool
             for (int k = 0; k < g.Phases.Count; k++)
             {
                 double x = g.X(k) + 10, y = g.Y + 10;
-                Draw.Box(g.Figure, x, y, g.Inner, height - 20, FigureColor.White, FigureColor.Line);
+                Draw.Box(g.Figure, x, y, g.Inner, height - 20, ReportColor.White, ReportColor.Line);
                 y += 8;
                 foreach (SuspectPatternRow row in g.Target.Patterns)
                 {
                     long count = row.Counts[g.Phases[k]] ?? 0;
-                    Draw.Text(g.Figure, x + 10, y, g.Inner - 100, Line, "l", Draw.Run(FigureText.Fit(row.Pattern, g.Inner - 100, 9, false), 9, false, FigureColor.Ink));
-                    Draw.Text(g.Figure, x + g.Inner - 90, y, 80, Line, "r", Draw.Run(N(count), 9, true, FigureColor.Ink));
+                    Draw.Text(g.Figure, x + 10, y, g.Inner - 100, Line, "l", Draw.Run(FigureText.Fit(row.Pattern, g.Inner - 100, 9, false), 9, false, ReportColor.Ink));
+                    Draw.Text(g.Figure, x + g.Inner - 90, y, 80, Line, "r", Draw.Run(N(count), 9, true, ReportColor.Ink));
                     y += Line;
                 }
             }
@@ -487,15 +494,15 @@ namespace JavaHeapDumpTool
                 double x = g.X(k) + 10, y = g.Y + 18;
                 if (!g.Target.States[p].HolderExists)
                 {
-                    Absent(g, k, height, "まだ存在しません");
+                    Absent(g, k, height, Missing(g, k));
                     continue;
                 }
-                Draw.Box(g.Figure, x, g.Y + 10, g.Inner, height - 20, FigureColor.White, FigureColor.Line);
+                Draw.Box(g.Figure, x, g.Y + 10, g.Inner, height - 20, ReportColor.White, ReportColor.Line);
                 for (int i = 0; i < shown; i++)
                 {
                     bool changed = fields[i].Changed[p];
                     Mark(g.Figure, x + 4, y, g.Inner - 8, changed);
-                    Draw.Pair(g.Figure, x + 10, y, g.Inner - (changed ? 50 : 20), Line, fields[i].Name + " = ", string.IsNullOrEmpty(fields[i].Values[p]) ? "－" : fields[i].Values[p], 9, changed);
+                    Draw.Pair(g.Figure, x + 10, y, g.Inner - (changed ? 50 : 20), Line, fields[i].Name + " = ", string.IsNullOrEmpty(fields[i].Values[p]) ? "-" : fields[i].Values[p], 9, changed);
                     y += Line;
                 }
             }
@@ -534,9 +541,9 @@ namespace JavaHeapDumpTool
             int first = page.PhaseTable(right, width, "クラス別の容量 (" + unit + ")", "クラス", names, phases, bytes, divisor);
             int end = page.Row;
             page.Row = top;
-            page.Title(left, width, "図" + number + "-2  何が容量を占めているか（クラス別・" + unit + "）");
+            page.Title(left, width, "図 " + number + "-2  何が容量を占めているか（クラス別・" + unit + "）");
             page.Row++;
-            XlsxFigureChart chart = page.PhaseChart(right, width, first, names, phases, bytes, divisor, false);
+            XlsxChartSpec chart = page.PhaseChart(right, width, first, names.Length, phases, false);
             chart.Description = t.Title + " の容量をクラス別・時点別に並べた横棒グラフ。数値は右の表と同じ。";
             page.Chart(chart, left, width, end - page.Row);
             page.Row = end + 1;
@@ -572,7 +579,7 @@ namespace JavaHeapDumpTool
                 int c = fixedColumns + k;
                 if (string.IsNullOrEmpty(value))
                 {
-                    values[c] = changed ? "なくなった" : "－";
+                    values[c] = changed ? "なくなった" : "-";
                     styles[c] = XlsxCellStyle.MissingText;
                 }
                 else if (changed)
@@ -618,7 +625,7 @@ namespace JavaHeapDumpTool
         {
             if (t.Samples.Count == 0) return;
             bool compared = phases.Count > 1;
-            page.Title(2, FigureSheet.Columns - 1, "項目の例" + (compared ? "  同じキーの項目を時点ごとに比較（オレンジは新規または値の変化）" : ""));
+            page.Title(2, FigureSheet.Columns - 1, "項目の例" + (compared ? "  同じキーの項目を時点ごとに比較（太字・網かけは新規または値の変化）" : ""));
             page.Row++;
             int span = phases.Count == 3 ? 13 : phases.Count == 2 ? 19 : 47;
             List<FigureColumn> columns = new List<FigureColumn>();

@@ -51,6 +51,19 @@ function Test-Case {
     }
 }
 
+# Colors of a form and of everything in it that are no shade of gray.
+function Get-ColoredControl {
+    param($Control)
+    $parts = @($Control)
+    if ($Control -is [System.Windows.Forms.ListView]) { $parts += @($Control.Items) }
+    foreach ($part in $parts) {
+        foreach ($color in $part.ForeColor, $part.BackColor) {
+            if ($color.R -ne $color.G -or $color.G -ne $color.B) { '{0}: {1}' -f $part.GetType().Name, $color.Name }
+        }
+    }
+    foreach ($child in $Control.Controls) { Get-ColoredControl $child }
+}
+
 function New-HistogramFile {
     param([string]$Path, [object[]]$Rows)
     $sb = New-Object System.Text.StringBuilder
@@ -333,6 +346,19 @@ try {
         $st.PreviewTextBox.Text -match '-NoDialog'
     }
 
+    # レポートと同じくグレーの濃淡だけを使い、入力の状態は色ではなく記号で示す
+    $colored = @(Get-ColoredControl $form)
+    $okText = $st.StatusLabel.Text
+    $st.ZipPathTextBox.Text = Join-Path $tmpRoot 'missing.zip'
+    [System.Windows.Forms.Application]::DoEvents()
+    $colored += @(Get-ColoredControl $form)
+    $problemText = $st.StatusLabel.Text
+    $st.ZipPathTextBox.Text = ('"{0}"' -f $zipFixture)
+    [System.Windows.Forms.Application]::DoEvents()
+    Test-Case ('配色: 入力の状態によらずグレーの濃淡だけを使い、✓ と ⚠ で区別する ' + ($colored -join ', ')) {
+        $colored.Count -eq 0 -and $okText.StartsWith('✓') -and $problemText.StartsWith('⚠')
+    }
+
     # InputDir タブへ切替 → 前の ZIP パスは抽出結果に混入しないこと
     $st.InputTabControl.SelectedIndex = 1
     [System.Windows.Forms.Application]::DoEvents()
@@ -431,7 +457,7 @@ try {
     $st.Java8PathTextBox.Text = '"' + $missingJava + '"'
     [System.Windows.Forms.Application]::DoEvents()
     Test-Case 'Java 8 未検出でも警告を表示し、通常分析を開始できる' {
-        $st.RunButton.Enabled -and $st.Java8HintLabel.Text -match 'フォールバック' -and
+        $st.RunButton.Enabled -and $st.Java8HintLabel.Text -match '通常の分析だけ' -and
         $st.StatusLabel.Text -match 'jhat' -and $st.PreviewTextBox.Text.Contains('-Java8Path') -and
         (Get-AnalyzerLauncherParameters -Form $form).Java8Path -eq $missingJava
     }

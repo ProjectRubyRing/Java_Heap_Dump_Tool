@@ -38,7 +38,7 @@ function Invoke-SuspectDeepDive {
     }
     catch {
         $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
-        $message = "容疑対象の中身を前後で比較できませんでした。$($cause.Message) 前後比較図のシートは追加しません。"
+        $message = "容疑対象の中身を比較できませんでした。シート「$([JavaHeapDumpTool.ReportSheet]::SuspectFigures.Name)」は追加しません。理由: $($cause.Message)"
         Write-Warning $message
         $Report.AnalysisNotes.Add($message)
         return $null

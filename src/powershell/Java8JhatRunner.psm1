@@ -12,7 +12,7 @@ function Resolve-Java8JhatInstallation {
     if ([string]::IsNullOrWhiteSpace($raw)) {
         return [PSCustomObject]@{ State='Empty'; Message='任意。Eclipse 同梱 JDK 8 の bin\java.exe を指定します。空欄時は設定 JSON に従います。' }
     }
-    $missing = [PSCustomObject]@{ State='Missing'; Message='JDK 8 の java・jhat・javac・lib\tools.jar が必要です。通常分析へフォールバックします。' }
+    $missing = [PSCustomObject]@{ State='Missing'; Message='JDK 8 の java・jhat・javac・lib\tools.jar が必要です。通常の分析だけを行います。' }
     try {
         $windows = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT
         if (-not [IO.Path]::IsPathRooted($raw) -or ($windows -and $raw -notmatch '^[a-z]:[\\/]')) { return $missing }
@@ -43,7 +43,7 @@ function Resolve-Java8JhatInstallation {
         }
         return [PSCustomObject]@{
             State='Available'; Java=$java; Javac=$javac; Jhat=$jhat; ToolsJar=$jar
-            Message='jhat を検出しました。実行時に Java 8 を確認し、java8_jhat分析結果 シートを追加します。'
+            Message='jhat を検出しました。実行時に Java 8 であることを確かめ、「11_Java8_jhat分析結果」シートを追加します。'
         }
     }
     catch { return $missing }
@@ -144,7 +144,7 @@ function Invoke-Java8JhatAnalysis {
     $status = 'FallbackUnavailable'
     try {
         $jdk = Resolve-Java8JhatInstallation -Path $Java8Path
-        if ($jdk.State -ne 'Available') { throw '指定先に JDK 8 の java・jhat・javac・lib\tools.jar が揃っていません。' }
+        if ($jdk.State -ne 'Available') { throw '指定先に JDK 8 の java・jhat・javac・lib\tools.jar がそろっていません。' }
         if ($Report.ComparisonMode -in @('INDEPENDENT_PAIR','INDEPENDENT_SERIES')) { throw '異なる ZIP 採取元の参考比較は対象外です。' }
         $selected = Select-ComparisonHprofs -Report $Report
         if ($selected.Warning) { throw $selected.Warning }
@@ -176,7 +176,7 @@ function Invoke-Java8JhatAnalysis {
     catch {
         $result = New-Object JavaHeapDumpTool.JhatComparison
         $result.Status = $status
-        $result.WarningMessage = "Java 8 jhat を利用できません。$($_.Exception.Message) 通常分析へフォールバックし、jhat シートは追加しません。"
+        $result.WarningMessage = "Java 8 の jhat を利用できません。$($_.Exception.Message) 通常の分析だけを行い、jhat のシートは追加しません。"
         Write-Warning $result.WarningMessage
         return $result
     }

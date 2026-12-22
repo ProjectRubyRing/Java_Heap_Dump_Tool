@@ -203,7 +203,40 @@ foreach ($snap in $smallBefore, $smallAfter) {
 }
 $small = Invoke-TestCompare @($smallBefore, $smallAfter)
 Assert-Case ($small.Findings[0].Category -match '推定' -and $small.Findings[0].Category -notmatch 'WAR') 'An inferred application class is not a confirmed WAR'
-Assert-Case ($small.Findings[0].EvidenceSummary.Contains('+16 バイト') -and $small.LeakSuspects[0].Diagnosis.Contains('16 バイト')) 'Small nonzero growth is not displayed as 0.00 MB'
+Assert-Case ($small.Findings[0].EvidenceSummary.Contains('+16 バイト') -and $small.LeakSuspects[0].Diagnosis.Contains(' 16 バイト増えました')) 'Small nonzero growth is not displayed as 0.00 MB'
+
+# The next step must be possible with the input: no holder and no path without a graph.
+$nextSteps = @{}
+foreach ($kind in 'Full-Graph', 'Streaming', 'HISTOGRAM') {
+    $one = New-ScoreSnapshot After 1 @{ 'app.Cache' = 60MB } @{ 'app.Cache' = 60MB } 100MB
+    if ($kind -eq 'HISTOGRAM') { $one.SourceType = $kind; $one.HprofDetail = $null } else { $one.HprofDetail.AnalysisModeUsed = $kind }
+    $nextSteps[$kind] = (Invoke-TestCompare @($one)).Findings[0].RecommendedAction
+}
+Assert-Case ($nextSteps['Full-Graph'] -like '対策は特定できていません。シート 02 の*' -and $nextSteps['Streaming'] -like '対策は特定できていません。Full または Pruned モードで*' -and
+    $nextSteps['HISTOGRAM'] -like '対策は特定できていません。試験後（After）の HPROF を加えて*') 'The next step for a suspect class fits the input'
+
+# One file is one end of the test. Its value must not appear as a measurement of the other end.
+foreach ($case in @(@{ Phase = 'After'; Own = 'I'; Other = 'G' }, @{ Phase = 'Before'; Own = 'G'; Other = 'I' })) {
+    $oneFile = Join-Path ([IO.Path]::GetTempPath()) ('heap-one-' + [Guid]::NewGuid().ToString('N') + '.xlsx')
+    try {
+        $oneReport = Invoke-TestCompare @(New-ScoreSnapshot $case.Phase 1 @{ 'app.Cache' = 60MB } @{ 'app.Cache' = 60MB } 100MB)
+        Assert-Case ([JavaHeapDumpTool.ReportText]::TimeSeriesSubtitle($oneReport) -like '入力が単一時点のため*') "A single $($case.Phase) file is not called a pair of different inputs"
+        [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($oneReport, $oneFile, 'Meiryo UI', $true)
+        $archive = [IO.Compression.ZipFile]::OpenRead($oneFile)
+        try {
+            $values = @{}
+            foreach ($part in 'worksheets/sheet1', 'worksheets/sheet2', 'charts/chart1') {
+                $reader = New-Object IO.StreamReader($archive.GetEntry("xl/$part.xml").Open())
+                try { [xml]$values[$part] = $reader.ReadToEnd() } finally { $reader.Dispose() }
+            }
+        } finally { $archive.Dispose() }
+        $top = $values['worksheets/sheet1'].SelectSingleNode("//*[local-name()='c' and starts-with(@r, 'A') and .='Cache']").GetAttribute('r').Substring(1)
+        $read = { param($Sheet, $Cell) $values["worksheets/$Sheet"].SelectSingleNode("//*[local-name()='c' and @r='$Cell']").InnerText }
+        Assert-Case ((& $read sheet1 ($case.Own + $top)) -eq '60' -and (& $read sheet1 ($case.Other + $top)) -eq 'N/A' -and
+            (& $read sheet2 ($case.Own + '5')) -eq '60' -and (& $read sheet2 ($case.Other + '5')) -eq 'N/A' -and
+            $values['charts/chart1'].DocumentElement.InnerText.Contains('!$' + $case.Own + '$' + $top)) "A single $($case.Phase) file fills the $($case.Phase) column only, and the chart uses it"
+    } finally { [IO.File]::Delete($oneFile) }
+}
 
 $sb = New-ScoreSnapshot Before 1 @{ 'app.Owner' = 32; 'byte[]' = 10MB; 'app.TlKey' = 16; 'app.TlValue' = 16; 'app.Holder' = 32 } @{ 'app.Holder' = 10MB } 100MB
 $sa = New-ScoreSnapshot After 2 @{ 'app.Owner' = 64; 'byte[]' = 20MB; 'app.TlKey' = 32; 'app.TlValue' = 48; 'app.Holder' = 32; 'app.HistogramOnly' = 5MB } @{ 'app.Holder' = 10MB } 100MB @('app.HistogramOnly')

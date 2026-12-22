@@ -142,8 +142,8 @@ try {
         }
         Assert-Case (($trace -join ',') -eq 'Before,During,Before-During,After,During-After') 'MAT processes each dump once and uses two consecutive baselines'
         Assert-Case ($merged.IsSeries -and $merged.Components[0].DeltaBeforeToDuringBytes -eq 3MB -and
-            $merged.Components[0].DeltaDuringToAfterBytes -eq -2MB -and $merged.SeriesComponentRow(1)[6] -eq 'N/A' -and
-            $merged.SeriesComponentRow(1)[7] -eq 'N/A') 'MAT merges signed component changes without inventing a missing measurement'
+            $merged.Components[0].DeltaDuringToAfterBytes -eq -2MB -and $null -eq $merged.Components[1].DuringBytes -and
+            $null -eq $merged.Components[1].DeltaBeforeToDuringBytes -and $null -eq $merged.Components[1].DeltaDuringToAfterBytes) 'MAT merges signed component changes without inventing a missing measurement'
         if ($scenario -eq 'MissingSecond') {
             Assert-Case ($merged.Status -eq 'PartialSuccess' -and $merged.HasFirstSuspects2 -and -not $merged.HasSecondSuspects2 -and
                 -not $merged.HasSuspects2Comparison -and $merged.WarningMessage) 'missing second suspects2 is disclosed without discarding the first interval'
@@ -151,6 +151,8 @@ try {
         }
         Assert-Case ($merged.Suspects.Count -eq 5 -and $merged.HasSuspects2Comparison -and
             ($merged.SeriesOverviewRow(0)[1..5] -join ',') -eq '1,4,2,+3,-2') 'one middle suspect and both overview changes'
+        Assert-Case ((@($merged.Suspects | ForEach-Object { $_.SourceReport }) -join '|') -eq
+            '前半の差分 (suspects2)|後半の差分 (suspects2)|試験後 (After)|中間 (During)|試験前 (Before)') 'the comparisons come first, then the dumps from the last to the first'
         $analysis.EclipseMatResult = $merged
         $xlsx = Join-Path $dir 'series.xlsx'
         [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($analysis, $xlsx, 'Meiryo UI', $false)
@@ -162,7 +164,47 @@ try {
         $row = $sheet.SelectSingleNode("//*[local-name()='row'][*[local-name()='c'][3]='example.Common']")
         Assert-Case ($row.c[3].InnerText -eq '1' -and $row.c[4].InnerText -eq '4' -and $row.c[5].InnerText -eq '2' -and
             $row.c[6].InnerText -eq '3' -and $row.c[7].InnerText -eq '-2') 'MAT workbook shows all three measurements and both differences'
+        $row = $sheet.SelectSingleNode("//*[local-name()='row'][*[local-name()='c'][3]='example.MissingMiddle']")
+        Assert-Case ($row.c[4].InnerText -eq 'N/A' -and $row.c[6].InnerText -eq 'N/A' -and $row.c[7].InnerText -eq 'N/A') 'MAT workbook does not show a missing measurement as a number'
     }
+
+    # One dump: no comparison was asked for, so the sheet neither announces nor misses one.
+    foreach ($case in @(@{ Phase = 'Before'; Column = 3 }, @{ Phase = 'After'; Column = 4 })) {
+        $top = Join-Path $dir "$($case.Phase)-only.zip"
+        Write-Report $top '<table><tr><th>Class</th><th>Shallow Heap</th></tr><tr><td>example.A</td><td>100</td></tr><tr><td>example.B</td><td>900</td></tr></table>'
+        $side = @{ Before = @('', ''); After = @('', '') }
+        $side[$case.Phase] = @("$($case.Phase).hprof", $top)
+        $alone = [JavaHeapDumpTool.EclipseMatReportParser]::BuildComparison('', '', $side.Before[0], $side.After[0], '', '', $side.Before[1], '', '', $side.After[1], '', '', 0)
+        $analysis.EclipseMatResult = $alone
+        $xlsx = Join-Path $dir "$($case.Phase)-only.xlsx"
+        [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($analysis, $xlsx, 'Meiryo UI', $false)
+        $z = [IO.Compression.ZipFile]::OpenRead($xlsx)
+        try {
+            $r = New-Object IO.StreamReader($z.GetEntry('xl/worksheets/sheet10.xml').Open())
+            try { $sheet = [xml]$r.ReadToEnd() } finally { $r.Dispose() }
+        } finally { $z.Dispose() }
+        $text = $sheet.DocumentElement.InnerText
+        $row = $sheet.SelectSingleNode("//*[local-name()='row'][*[local-name()='c'][3]='example.B']")
+        Assert-Case ($alone.Status -eq 'Success' -and ($alone.Components.ComponentName -join ',') -eq 'example.B,example.A' -and
+            $text -match '単一時点の集計' -and $text -notmatch '試験前後の|取得できませんでした。  \|' -and $row.c[7].InnerText -like '比較対象なし*' -and
+            $row.c[$case.Column].InnerText -ne 'N/A' -and $row.c[7 - $case.Column].InnerText -eq 'N/A') "a single $($case.Phase) dump is shown without a comparison, the largest component first"
+    }
+
+    # A component that only one dump lists has no change. Such components are ranked by size, not by name.
+    $rank = @(foreach ($interval in 1, 2) {
+        $part = New-Object JavaHeapDumpTool.EclipseMatComparisonResult
+        $part.HasData = $true; $part.BeforeHprofFile = "$interval.hprof"; $part.AfterHprofFile = "$($interval + 1).hprof"
+        if ($interval -eq 2) {
+            foreach ($entry in @(@('example.Aa', 10), @('example.Zz', 5000))) {
+                $new = New-Object JavaHeapDumpTool.EclipseMatComponentItem
+                $new.Category = 'Top Component'; $new.ComponentName = $entry[0]; $new.HasAfter = $true; $new.AfterBytes = $entry[1]
+                $part.Components.Add($new)
+            }
+        }
+        $part
+    })
+    $ranked = [JavaHeapDumpTool.EclipseMatReportParser]::MergeSeries($rank[0], $rank[1])
+    Assert-Case (($ranked.Components.ComponentName -join ',') -eq 'example.Zz,example.Aa') 'components without a measured change are ranked by size'
 
     # Regression: MergeSeries keeps sub-0.01MB non-zero precision and preserves valid DuringDisplay when interval 2 has N/A.
     $m1 = New-Object JavaHeapDumpTool.EclipseMatComparisonResult
@@ -183,8 +225,26 @@ try {
 
     $ms = [JavaHeapDumpTool.EclipseMatReportParser]::MergeSeries($m1, $m2)
     Assert-Case ($ms.SeriesOverviewRow(0)[2] -eq '150' -and $ms.ExecutionSeconds -eq 4.0) 'MergeSeries preserves valid DuringDisplay when interval 2 has N/A and sums ExecutionSeconds'
-    $smallRow = $ms.SeriesComponentRow(0)
-    Assert-Case ([double]$smallRow[3] -gt 0 -and [double]$smallRow[6] -gt 0 -and [Math]::Abs([double]$smallRow[6] - (1024.0 / 1048576.0)) -lt 1e-9) 'SeriesComponentRow preserves sub-0.01MB non-zero changes without rounding to zero'
+    $small = $ms.Components[0]
+    Assert-Case ($small.BeforeBytes -eq 1024 -and $small.DuringBytes -eq 2048 -and $small.DeltaBeforeToDuringBytes -eq 1024 -and $null -eq $small.DeltaDuringToAfterBytes) 'MergeSeries preserves sub-0.01MB non-zero changes without rounding to zero'
+
+    # A page as MAT 1.17 writes it: the title inside other tags, an address that looks like a size, several keywords.
+    $page = Join-Path $dir 'real_Leak_Suspects.zip'
+    Write-Report $page (@'
+<html><body><ul><li><a href="#s1">Problem Suspect 1</a></li><li><a href="#s2">Problem Suspect 2</a></li></ul>
+<h2><a href="#"><img src="x.gif" alt=""></a> <a name="s1"><strong>Problem Suspect 1</strong></a></h2>
+<div><p>The class <strong>"com.example.shop.OrderCache"</strong>, loaded by <strong>"app &amp; test"</strong>, occupies <strong>120,628 (99.69%)</strong> bytes.
+The memory is accumulated in one instance of <strong>"java.util.HashMap$Node[]"</strong> at 0x7600000b, loaded by <strong>"&lt;system class loader&gt;"</strong>.</p>
+<p><strong>Keywords</strong></p><ul><li>com.example.shop.OrderCache</li><li>java.util.HashMap$Node[]</li></ul><p><a href="pages/d.html">Details &raquo;</a></p></div>
+<h2><a name="s2">Problem Suspect 2</a></h2>
+<div><p>300 instances of <strong>"byte[]"</strong> occupy <strong>2.5 MB (12.5%)</strong> bytes.</p></div></body></html>
+'@)
+    $read = [JavaHeapDumpTool.EclipseMatReportParser]::BuildComparison('', '', '', 'a', '', '', '', '', $page, '', '', '', 0)
+    $first = $read.Suspects[0]
+    Assert-Case ($read.Suspects.Count -eq 2 -and $first.OccupiedBytes -eq 120628 -and $first.OccupiedPercent -eq 99.69 -and
+        ($first.Keywords -split "\n") -contains 'java.util.HashMap$Node[]' -and ($first.Keywords -split "\n") -contains 'com.example.shop.OrderCache') 'size, share and all keywords of a suspect are read, and an address is not taken for a size'
+    Assert-Case ($first.Description -match 'app & test' -and $first.Description -match '<system class loader>' -and $first.Description -notmatch 'Keywords|Details|&\w+;') 'the description is plain text without the parts that follow it'
+    Assert-Case ($read.Suspects[1].OccupiedBytes -eq 2.5MB -and $read.Suspects[1].OccupiedPercent -eq 12.5) 'a size with a unit is read'
 
     # A timed-out ParseHeapDump.bat must not leave MemoryAnalyzer.exe (a child of cmd.exe) running.
     if ([Environment]::OSVersion.Platform -ne [PlatformID]::Win32NT) {

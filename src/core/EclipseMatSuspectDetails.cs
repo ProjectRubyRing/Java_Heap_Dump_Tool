@@ -32,7 +32,7 @@ namespace JavaHeapDumpTool
 
     public class EclipseMatSuspectDetail
     {
-        public string Phase { get; set; }        // "After", or "Before→During" for suspects2
+        public string Phase { get; set; }        // "After", or "Before → During" for suspects2
         public bool IsDelta { get { return Phase != null && Phase.IndexOf('→') >= 0; } }
         public int SuspectIndex { get; set; }
         public string Subject { get; set; }      // short name of the suspect

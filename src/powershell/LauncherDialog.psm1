@@ -1,7 +1,9 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'SnapshotFileName.ps1')
+. (Join-Path $PSScriptRoot 'DialogStyle.ps1')
 Import-Module (Join-Path $PSScriptRoot 'Java8JhatRunner.psm1') -Scope Local
+Import-Module (Join-Path $PSScriptRoot 'EclipseMatRunner.psm1') -Scope Local
 
 function Get-LauncherSafeCount {
     param($Value)
@@ -476,35 +478,18 @@ function New-LauncherFlow {
     $f.Margin = New-Object System.Windows.Forms.Padding(0)
     return ,$f
 }
+
 function Test-LauncherEclipseMatPath {
+    # The same check as at run time, with a message that fits below the input field.
     param([string]$PathValue)
-    $p = ConvertTo-TrimmedPath $PathValue
-    if ([string]::IsNullOrWhiteSpace($p)) {
-        return [PSCustomObject]@{ State = 'Empty'; Message = '※ 任意: Eclipse MAT 1.17.0 展開先フルパス (例: C:\tools\mat)。未指定時は通常分析のみ実行 (DL: MemoryAnalyzer-1.17.0.20260601-win32.win32.x86_64.zip)' }
+    $mat = Resolve-EclipseMatInstallation -Path (ConvertTo-TrimmedPath $PathValue)
+    if (-not $mat.IsConfigured) {
+        return [PSCustomObject]@{ State = 'Empty'; Message = '任意。Eclipse MAT 1.17.0 を展開したフォルダを指定します (例: C:\tools\mat)。空欄時は設定 JSON に従います。' }
     }
-    if (-not (Test-Path -LiteralPath $p)) {
-        return [PSCustomObject]@{ State = 'Missing'; Message = '⚠ 警告: 指定パスに Eclipse MAT が見つかりません。利用できないため通常分析のみへフォールバックして実行します。' }
+    if (-not $mat.IsAvailable) {
+        return [PSCustomObject]@{ State = 'Missing'; Message = '指定先に Eclipse MAT (ParseHeapDump.bat / MemoryAnalyzer.exe) がありません。通常の分析だけを行います。' }
     }
-    $it = Get-Item -LiteralPath $p -ErrorAction SilentlyContinue
-    if ($null -eq $it) {
-        return [PSCustomObject]@{ State = 'Missing'; Message = '⚠ 警告: 指定パスにアクセスできません。通常分析のみへフォールバックして実行します。' }
-    }
-    if (-not $it.PSIsContainer) {
-        if ($it.Name -ieq 'ParseHeapDump.bat' -or $it.Name -ieq 'MemoryAnalyzer.exe') {
-            return [PSCustomObject]@{ State = 'Available'; Message = ('✓ Eclipse MAT を検出しました ({0}) — 10_Eclipse_MAT分析結果 シートを追加出力します。' -f $it.Name) }
-        }
-        return [PSCustomObject]@{ State = 'Missing'; Message = '⚠ 警告: 指定ファイルは ParseHeapDump.bat / MemoryAnalyzer.exe ではありません。通常分析へフォールバックします。' }
-    }
-    foreach ($dir in @($it.FullName, (Join-Path $it.FullName 'mat'))) {
-        if (-not (Test-Path -LiteralPath $dir)) { continue }
-        if (Test-Path -LiteralPath (Join-Path $dir 'ParseHeapDump.bat')) {
-            return [PSCustomObject]@{ State = 'Available'; Message = '✓ Eclipse MAT を検出しました (ParseHeapDump.bat) — 10_Eclipse_MAT分析結果 シートを追加出力します。' }
-        }
-        if (Test-Path -LiteralPath (Join-Path $dir 'MemoryAnalyzer.exe')) {
-            return [PSCustomObject]@{ State = 'Available'; Message = '✓ Eclipse MAT を検出しました (MemoryAnalyzer.exe) — 10_Eclipse_MAT分析結果 シートを追加出力します。' }
-        }
-    }
-    return [PSCustomObject]@{ State = 'Missing'; Message = '⚠ 警告: 指定フォルダに Eclipse MAT (ParseHeapDump.bat / MemoryAnalyzer.exe) が配置されていません。通常分析へフォールバックします。' }
+    return [PSCustomObject]@{ State = 'Available'; Message = ('Eclipse MAT を検出しました ({0})。「10_Eclipse_MAT分析結果」シートを追加します。' -f (Split-Path -Leaf $mat.LauncherPath)) }
 }
 
 function New-AnalyzerLauncherForm {
@@ -579,20 +564,20 @@ function New-AnalyzerLauncherForm {
     $pnlHeader = New-Object System.Windows.Forms.Panel
     $pnlHeader.Dock = [System.Windows.Forms.DockStyle]::Top
     $pnlHeader.Height = 54
-    $pnlHeader.BackColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
+    $pnlHeader.BackColor = Get-DialogColor 'Ink'
 
     $lblTitle = New-Object System.Windows.Forms.Label
     $lblTitle.Text = 'Java Heap Dump & Leak Analyzer'
     $lblTitle.UseMnemonic = $false
     $lblTitle.Font = New-Object System.Drawing.Font('Meiryo UI', 11, [System.Drawing.FontStyle]::Bold)
-    $lblTitle.ForeColor = [System.Drawing.Color]::White
+    $lblTitle.ForeColor = Get-DialogColor 'White'
     $lblTitle.AutoSize = $true
     $lblTitle.Location = New-Object System.Drawing.Point(14, 6)
 
     $lblSubtitle = New-Object System.Windows.Forms.Label
-    $lblSubtitle.Text = '入力方式・解析オプション・レポート出力を設定して「解析実行」を押します (OpenJDK 21 / JBoss EAP 8.1.9)'
+    $lblSubtitle.Text = '入力・解析・出力の方法を設定し、「解析実行」を押してください (OpenJDK 21 / JBoss EAP 8.1.9)'
     $lblSubtitle.UseMnemonic = $false
-    $lblSubtitle.ForeColor = [System.Drawing.Color]::FromArgb(217, 232, 245)
+    $lblSubtitle.ForeColor = Get-DialogColor 'Light'
     $lblSubtitle.AutoSize = $true
     $lblSubtitle.Location = New-Object System.Drawing.Point(15, 31)
 
@@ -614,7 +599,7 @@ function New-AnalyzerLauncherForm {
     # Section 1: 入力ソース選択 (TabControl: Zip / InputDir / PhaseFiles / Manifest)
     # =========================================================================
     $grpInput = New-Object System.Windows.Forms.GroupBox
-    $grpInput.Text = '1. 入力ソース選択 (選択中のタブの入力方式で実行されます)'
+    $grpInput.Text = '1. 入力 (選択中のタブの方法で読み込みます)'
     $grpInput.Height = 272
     $grpInput.Anchor = $anchorLR
     $grpInput.Margin = New-Object System.Windows.Forms.Padding(0, 0, 0, 8)
@@ -650,8 +635,8 @@ function New-AnalyzerLauncherForm {
     $toolTip.SetToolTip($chkNoDialog, 'チェックを入れると -NoDialog が有効になり、ZIP 内の解析対象選択ダイアログを表示せず自動選択して実行します。')
 
     $lblZipHint = New-Object System.Windows.Forms.Label
-    $lblZipHint.Text = "※ 未チェックの場合、実行後に ZIP 内の Before / After (HPROF / Histogram) をチェックボックスで選択するダイアログが表示されます。`r`n※ perf ディレクトリ配下 (深いサブフォルダや入れ子 ZIP を含む) の .hprof / histogram .txt を自動認識します。"
-    $lblZipHint.ForeColor = [System.Drawing.Color]::DimGray
+    $lblZipHint.Text = "※ チェックしない場合は、実行後に ZIP 内の解析対象を選ぶダイアログを表示します。`r`n※ perf フォルダ以下 (深いサブフォルダや入れ子の ZIP を含む) の .hprof とヒストグラム (.txt) を自動認識します。"
+    $lblZipHint.ForeColor = Get-DialogColor 'Muted'
     $lblZipHint.AutoSize = $false
     $lblZipHint.Dock = [System.Windows.Forms.DockStyle]::Fill
 
@@ -694,7 +679,7 @@ function New-AnalyzerLauncherForm {
 
     $lblInputDirHint = New-Object System.Windows.Forms.Label
     $lblInputDirHint.Text = "※ フォルダ内の .hprof / .hprof.gz / .txt / .txt.gz / .histo を自動探索し、ファイル名の before / during / after 等からフェーズを判別します。`r`n※ 同じ形式の Before 同士・After 同士の 2 件、または Before / After を含む 3 件はファイル名の日時順に比較します。"
-    $lblInputDirHint.ForeColor = [System.Drawing.Color]::DimGray
+    $lblInputDirHint.ForeColor = Get-DialogColor 'Muted'
     $lblInputDirHint.AutoSize = $false
     $lblInputDirHint.Dock = [System.Windows.Forms.DockStyle]::Fill
 
@@ -752,7 +737,7 @@ function New-AnalyzerLauncherForm {
 
     $lblPhaseHint = New-Object System.Windows.Forms.Label
     $lblPhaseHint.Text = '※ 同じ欄に 2～3 件追加できます。日時付きの Before / After が同じ形式で 3 件あれば、古い順に比較します。'
-    $lblPhaseHint.ForeColor = [System.Drawing.Color]::DimGray
+    $lblPhaseHint.ForeColor = Get-DialogColor 'Muted'
     $lblPhaseHint.AutoSize = $true
     $lblPhaseHint.Anchor = $anchorLeft
 
@@ -789,8 +774,8 @@ function New-AnalyzerLauncherForm {
     $btnBrowseManifest.Anchor = $anchorLeft
 
     $lblManifestHint = New-Object System.Windows.Forms.Label
-    $lblManifestHint.Text = '※ snapshots 配列 (path, phase, timestampUtc, snapshotId) を含む JSON ファイルを指定します。相対パスはマニフェスト配置フォルダ基準で解決されます。'
-    $lblManifestHint.ForeColor = [System.Drawing.Color]::DimGray
+    $lblManifestHint.Text = '※ snapshots 配列 (path, phase, timestampUtc, snapshotId) を含む JSON ファイルを指定します。相対パスは、マニフェストがあるフォルダを基準にします。'
+    $lblManifestHint.ForeColor = Get-DialogColor 'Muted'
     $lblManifestHint.AutoSize = $false
     $lblManifestHint.Dock = [System.Windows.Forms.DockStyle]::Fill
 
@@ -827,11 +812,11 @@ function New-AnalyzerLauncherForm {
 
     $txtAppPackages = New-Object System.Windows.Forms.TextBox
     $txtAppPackages.Anchor = $anchorLR
-    $toolTip.SetToolTip($txtAppPackages, '対象 WAR アプリの Java パッケージプレフィックス (-AppPackagePrefixes)。カンマ/セミコロン区切りで複数指定可 (例: com.mycompany., jp.co.myapp.)。空欄時は設定ファイル準拠。')
+    $toolTip.SetToolTip($txtAppPackages, '対象 WAR アプリの Java パッケージプレフィックス (-AppPackagePrefixes)。カンマかセミコロンで区切って複数指定できます (例: com.mycompany., jp.co.myapp.)。空欄時は設定 JSON に従います。')
 
     $lblPkgHint = New-Object System.Windows.Forms.Label
-    $lblPkgHint.Text = '※ カンマ / セミコロン区切り (例: com.mycompany., jp.co.myapp.)。空欄時は設定ファイル準拠 (HPROF は WAR 自動判別あり)'
-    $lblPkgHint.ForeColor = [System.Drawing.Color]::DimGray
+    $lblPkgHint.Text = '※ カンマ / セミコロン区切り (例: com.mycompany., jp.co.myapp.)。空欄時は設定 JSON に従います (HPROF は WAR を自動判別)。'
+    $lblPkgHint.ForeColor = Get-DialogColor 'Muted'
     $lblPkgHint.AutoSize = $true
     $lblPkgHint.Anchor = $anchorLeft
 
@@ -859,11 +844,11 @@ function New-AnalyzerLauncherForm {
     $cmbAnalysisMode.Width = 270
     $analysisModeKeys = @('', 'Auto', 'Full', 'Pruned', 'Streaming')
     [void]$cmbAnalysisMode.Items.Add('(設定ファイル既定)')
-    [void]$cmbAnalysisMode.Items.Add('Auto (自動最適化・推奨)')
-    [void]$cmbAnalysisMode.Items.Add('Full (全オブジェクト Dominator Tree)')
-    [void]$cmbAnalysisMode.Items.Add('Pruned (葉配列省略・大規模向け)')
-    [void]$cmbAnalysisMode.Items.Add('Streaming (省メモリ・超大規模向け)')
-    $toolTip.SetToolTip($cmbAnalysisMode, 'HPROF グラフ解析モード (-AnalysisMode)。')
+    [void]$cmbAnalysisMode.Items.Add('Auto (自動選択・推奨)')
+    [void]$cmbAnalysisMode.Items.Add('Full (すべてのオブジェクト)')
+    [void]$cmbAnalysisMode.Items.Add('Pruned (大規模向け・省メモリ)')
+    [void]$cmbAnalysisMode.Items.Add('Streaming (超大規模向け・保持量は算出しない)')
+    $toolTip.SetToolTip($cmbAnalysisMode, 'HPROF グラフ解析モード (-AnalysisMode)。Full と Pruned の結果は同じです。Pruned のほうが使用メモリが少なくて済みます。')
 
     $chkMaxGraphObjects = New-Object System.Windows.Forms.CheckBox
     $chkMaxGraphObjects.Text = 'Dominator 上限を指定 (-MaxGraphObjects):'
@@ -899,8 +884,6 @@ function New-AnalyzerLauncherForm {
     $btnBrowseEclipseMat.Anchor = $anchorLeft
 
     $lblEclipseMatHint = New-Object System.Windows.Forms.Label
-    $lblEclipseMatHint.Text = '※ 任意: Eclipse MAT 1.17.0 展開先フルパス (例: C:\tools\mat)。未指定時は通常分析のみ実行 (DL: MemoryAnalyzer-1.17.0.20260601-win32.win32.x86_64.zip)'
-    $lblEclipseMatHint.ForeColor = [System.Drawing.Color]::DimGray
     $lblEclipseMatHint.AutoSize = $true
     $lblEclipseMatHint.Anchor = $anchorLeft
 
@@ -920,10 +903,10 @@ function New-AnalyzerLauncherForm {
     $lblJava8Hint.Anchor = $anchorLeft
 
     $chkForceRecompile = New-Object System.Windows.Forms.CheckBox
-    $chkForceRecompile.Text = 'C# 解析エンジンを強制再コンパイルする (-ForceRecompile)'
+    $chkForceRecompile.Text = 'C# の解析エンジンをコンパイルし直す (-ForceRecompile)'
     $chkForceRecompile.AutoSize = $true
     $chkForceRecompile.Anchor = $anchorLeft
-    $toolTip.SetToolTip($chkForceRecompile, 'キャッシュ DLL を無視して src\core\*.cs を再コンパイルします (-ForceRecompile)。')
+    $toolTip.SetToolTip($chkForceRecompile, '保存済みの DLL を使わず、src\core\*.cs をコンパイルし直します (-ForceRecompile)。')
 
     $tlpAnalysis = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A')
     $tlpAnalysis.Dock = [System.Windows.Forms.DockStyle]::Top
@@ -958,7 +941,7 @@ function New-AnalyzerLauncherForm {
     # Section 3: レポート出力オプション
     # =========================================================================
     $grpOutput = New-Object System.Windows.Forms.GroupBox
-    $grpOutput.Text = '3. レポート出力オプション'
+    $grpOutput.Text = '3. レポート出力'
     $grpOutput.AutoSize = $true
     $grpOutput.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
     $grpOutput.Anchor = $anchorLR
@@ -980,7 +963,7 @@ function New-AnalyzerLauncherForm {
     $btnBrowseOutput.Anchor = $anchorLeft
 
     $lblExcelEngine = New-Object System.Windows.Forms.Label
-    $lblExcelEngine.Text = 'Excel 出力エンジン:'
+    $lblExcelEngine.Text = '保存方法:'
     $lblExcelEngine.AutoSize = $true
     $lblExcelEngine.Anchor = $anchorLeft
 
@@ -989,10 +972,10 @@ function New-AnalyzerLauncherForm {
     $cmbExcelEngine.Width = 270
     $excelEngineKeys = @('', 'Com', 'Auto', 'OpenXml')
     [void]$cmbExcelEngine.Items.Add('(設定ファイル既定)')
-    [void]$cmbExcelEngine.Items.Add('Com (Microsoft Excel COM)')
-    [void]$cmbExcelEngine.Items.Add('Auto (COM 試行 → OpenXml 自動切替)')
-    [void]$cmbExcelEngine.Items.Add('OpenXml (Excel 不要・純粋 .NET)')
-    $toolTip.SetToolTip($cmbExcelEngine, 'Excel 出力エンジン (-ExcelEngine)。Excel 未導入 PC では OpenXml または Auto を選択してください。')
+    [void]$cmbExcelEngine.Items.Add('Com (Microsoft Excel で保存)')
+    [void]$cmbExcelEngine.Items.Add('Auto (Excel で保存できなければ OpenXml)')
+    [void]$cmbExcelEngine.Items.Add('OpenXml (Excel 不要)')
+    $toolTip.SetToolTip($cmbExcelEngine, 'レポートの保存方法 (-ExcelEngine)。どれを選んでも内容は同じです。Excel がない PC では OpenXml または Auto を選択してください。')
 
     $chkOpenReport = New-Object System.Windows.Forms.CheckBox
     $chkOpenReport.Text = '完了後に Excel レポートを自動で開く (-OpenReport)'
@@ -1036,7 +1019,7 @@ function New-AnalyzerLauncherForm {
     # Section 4: 実行コマンドプレビュー
     # =========================================================================
     $grpPreview = New-Object System.Windows.Forms.GroupBox
-    $grpPreview.Text = '実行コマンドプレビュー (CLI 等価オプション)'
+    $grpPreview.Text = '同じ設定で実行するコマンド'
     $grpPreview.AutoSize = $true
     $grpPreview.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
     $grpPreview.Anchor = $anchorLR
@@ -1049,7 +1032,7 @@ function New-AnalyzerLauncherForm {
     $txtPreview.Multiline = $true
     $txtPreview.WordWrap = $true
     $txtPreview.ScrollBars = [System.Windows.Forms.ScrollBars]::Vertical
-    $txtPreview.BackColor = [System.Drawing.Color]::FromArgb(247, 249, 252)
+    $txtPreview.BackColor = Get-DialogColor 'Soft'
     $txtPreview.Font = New-Object System.Drawing.Font('Consolas', 8.5)
     $txtPreview.Height = 64
     $txtPreview.Anchor = $anchorLR
@@ -1080,7 +1063,7 @@ function New-AnalyzerLauncherForm {
     $pnlBottom = New-Object System.Windows.Forms.Panel
     $pnlBottom.Dock = [System.Windows.Forms.DockStyle]::Bottom
     $pnlBottom.Height = 60
-    $pnlBottom.BackColor = [System.Drawing.Color]::FromArgb(245, 246, 248)
+    $pnlBottom.BackColor = Get-DialogColor 'Soft'
 
     $lblStatus = New-Object System.Windows.Forms.Label
     $lblStatus.AutoSize = $false
@@ -1104,12 +1087,12 @@ function New-AnalyzerLauncherForm {
     $btnRun.Anchor = [System.Windows.Forms.AnchorStyles]::None
     $btnRun.Margin = New-Object System.Windows.Forms.Padding(4, 3, 4, 3)
     $btnRun.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    # 処理開始ボタンは常時有効にし、ヘッダーと同じ紺色で目立たせる。入力が不足する
+    # 処理開始ボタンは常時有効にし、ヘッダーと同じ濃い色で目立たせる。入力が不足する
     # 状態でクリックされた場合は、FormClosing の検証で理由をステータス欄に表示して
     # ダイアログを開いたままにする (従来は検証が通るまでボタンを無効化していたため、
     # 起動方法が分からない・実行ボタンが見当たらないという状態になっていた)
-    $btnRun.BackColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
-    $btnRun.ForeColor = [System.Drawing.Color]::White
+    $btnRun.BackColor = Get-DialogColor 'Ink'
+    $btnRun.ForeColor = Get-DialogColor 'White'
     $btnRun.UseVisualStyleBackColor = $false
     $toolTip.SetToolTip($btnRun, 'クリックすると入力内容を検証し、問題がなければ解析を開始します。未入力の項目がある場合は、ステータス欄に理由を表示します。')
 
@@ -1194,6 +1177,7 @@ function New-AnalyzerLauncherForm {
         LastBrowseDir           = $baseDir
         ScriptRoot              = $ScriptRoot
         IsUpdating              = $false
+        SetStatus               = $null
         RefreshUi               = $null
         AddFilesToList          = $null
         ResetAll                = $null
@@ -1215,6 +1199,11 @@ function New-AnalyzerLauncherForm {
         }
     }
 
+    $setStatus = {
+        param($st, [string]$Text, [string]$State)
+        Set-DialogStatus -Label $st.StatusLabel -Text $Text -State $State -ProblemFont $st.RunButton.Font -ToolTip $st.ToolTip
+    }
+
     $refreshUi = {
         param($st)
         if ($st.IsUpdating) { return }
@@ -1225,41 +1214,35 @@ function New-AnalyzerLauncherForm {
         $javaCheck = Resolve-Java8JhatInstallation -Path $params.Java8Path
         foreach ($pair in @(@($matCheck, $st.EclipseMatHintLabel), @($javaCheck, $st.Java8HintLabel))) {
             $check, $label = $pair
-            $label.Text = $check.Message
-            $label.ForeColor = switch ($check.State) {
-                'Available' { [System.Drawing.Color]::FromArgb(20, 108, 67) }
-                'Missing'   { [System.Drawing.Color]::FromArgb(180, 83, 9) }
-                default     { [System.Drawing.Color]::DimGray }
-            }
-            $st.ToolTip.SetToolTip($label, $label.Text)
+            $state = switch ($check.State) { 'Available' { 'Ok' } 'Missing' { 'Problem' } default { 'Info' } }
+            Set-DialogStatus -Label $label -Text $check.Message -State $state -ToolTip $st.ToolTip
         }
         if ($validation.IsValid) {
             $missing = @()
             if ($matCheck.State -eq 'Missing') { $missing += 'Eclipse MAT' }
             if ($javaCheck.State -eq 'Missing') { $missing += 'Java 8 jhat' }
             if ($missing.Count -gt 0) {
-                $st.StatusLabel.Text = ('⚠ ' + ($missing -join ' / ') + ' 未検出。通常分析へフォールバックします。 ' + $validation.InfoMessage)
-                $st.StatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(180, 83, 9)
+                & $st.SetStatus $st (($missing -join ' / ') + ' が見つかりません。通常の分析だけを行います。 ' + $validation.InfoMessage) 'Problem'
             }
             else {
-                $st.StatusLabel.Text = $validation.InfoMessage
-                $st.StatusLabel.ForeColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
+                & $st.SetStatus $st $validation.InfoMessage 'Ok'
             }
         }
         else {
-            $st.StatusLabel.Text = $validation.ErrorMessage
-            $st.StatusLabel.ForeColor = [System.Drawing.Color]::Firebrick
+            & $st.SetStatus $st $validation.ErrorMessage 'Problem'
         }
-        if ($null -ne $st.ToolTip) { $st.ToolTip.SetToolTip($st.StatusLabel, $st.StatusLabel.Text) }
         # 「解析実行」ボタンは常時有効に保つ (無効化すると開始手段が見えなくなる)。
         # ここでは検証結果をステータス欄へ表示するのみとし、確定可否は FormClosing で判定する
     }
 
     $resizeGroups = {
         param($st)
-        # 各セクションの幅は TableLayoutPanel が本体パネル幅へ自動追従させるため、
-        # 固定幅の再計算は行わない (互換性のため呼び出し口のみ残す)
-        $null = $st
+        # 各セクションの幅は TableLayoutPanel が本体パネルに合わせる。高さは、GroupBox が中の表を
+        # 幅なしで測るため、折り返す行が 2 行分に数えられて余白が残る。実際の幅で測った高さを上限にする
+        $group = $st.GroupBoxes[2]
+        $table = $group.Controls[0]
+        $needed = $table.GetPreferredSize((New-Object System.Drawing.Size($table.Width, 0))).Height
+        $group.MaximumSize = New-Object System.Drawing.Size(0, ($needed + $group.Height - $group.DisplayRectangle.Height))
     }
 
     $resetAll = {
@@ -1297,6 +1280,7 @@ function New-AnalyzerLauncherForm {
     }
 
     $state.AddFilesToList = $addFilesToList
+    $state.SetStatus = $setStatus
     $state.RefreshUi = $refreshUi
     $state.ResetAll = $resetAll
     $state.ResizeGroups = $resizeGroups
@@ -1606,12 +1590,10 @@ function New-AnalyzerLauncherForm {
         if ([string]::IsNullOrEmpty($cmd)) { return }
         try {
             [System.Windows.Forms.Clipboard]::SetText($cmd)
-            $st.StatusLabel.Text = '実行コマンドをクリップボードにコピーしました。'
-            $st.StatusLabel.ForeColor = [System.Drawing.Color]::DarkGreen
+            & $st.SetStatus $st '実行コマンドをクリップボードにコピーしました。' 'Ok'
         }
         catch {
-            $st.StatusLabel.Text = ('クリップボードへのコピーに失敗しました: {0}' -f $_.Exception.Message)
-            $st.StatusLabel.ForeColor = [System.Drawing.Color]::Firebrick
+            & $st.SetStatus $st ('クリップボードへコピーできませんでした: {0}' -f $_.Exception.Message) 'Problem'
         }
     })
 
@@ -1634,9 +1616,7 @@ function New-AnalyzerLauncherForm {
             $params = Get-AnalyzerLauncherParameters -Form $sender
             $validation = Test-LauncherParameters -Parameters $params
             if (-not $validation.IsValid) {
-                $st.StatusLabel.Text = $validation.ErrorMessage
-                $st.StatusLabel.ForeColor = [System.Drawing.Color]::Firebrick
-                if ($null -ne $st.ToolTip) { $st.ToolTip.SetToolTip($st.StatusLabel, $st.StatusLabel.Text) }
+                & $st.SetStatus $st $validation.ErrorMessage 'Problem'
                 $sender.DialogResult = [System.Windows.Forms.DialogResult]::None
                 $e.Cancel = $true
             }

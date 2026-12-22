@@ -50,6 +50,19 @@ function Test-Case {
     }
 }
 
+# Colors of a form and of everything in it that are no shade of gray.
+function Get-ColoredControl {
+    param($Control)
+    $parts = @($Control)
+    if ($Control -is [System.Windows.Forms.ListView]) { $parts += @($Control.Items) }
+    foreach ($part in $parts) {
+        foreach ($color in $part.ForeColor, $part.BackColor) {
+            if ($color.R -ne $color.G -or $color.G -ne $color.B) { '{0}: {1}' -f $part.GetType().Name, $color.Name }
+        }
+    }
+    foreach ($child in $Control.Controls) { Get-ColoredControl $child }
+}
+
 function New-TestZip {
     <#
     .SYNOPSIS
@@ -370,6 +383,8 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
         [System.Windows.Forms.Application]::DoEvents()
 
         $st = $form.Tag
+        $colored = @(Get-ColoredControl $form)
+        $okText = $st.SummaryLabel.Text
         $initSel = @(Get-ZipSelectionFormSelectedItems -Form $form)
         Test-Case '初期表示: 全 4 グループ / 12 項目を表示し、先頭フォルダ task_01 の 4 件が既定チェック済み' {
             $st.ListView.Groups.Count -eq 4 -and
@@ -411,6 +426,10 @@ if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) {
             $emptySel.Count -eq 0 -and
             $st.OkButton.Enabled -eq $true -and
             $st.SummaryLabel.Text -match '1 件以上選択'
+        }
+        $colored += @(Get-ColoredControl $form)
+        Test-Case ('配色: 選択の状態によらずグレーの濃淡だけを使い、✓ と ⚠ で区別する ' + ($colored -join ', ')) {
+            $colored.Count -eq 0 -and $okText.StartsWith('✓') -and $st.SummaryLabel.Text.StartsWith('⚠')
         }
 
         # 未選択のまま DialogResult=OK で閉じようとしても FormClosing でキャンセルされること

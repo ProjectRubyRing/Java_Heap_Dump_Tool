@@ -49,7 +49,7 @@ function Resolve-EclipseMatInstallation {
             MatDirectory   = ''
             LauncherPath   = ''
             LauncherType   = ''
-            WarningMessage = ("指定されたパスに Eclipse MAT が見つかりません: '{0}'。Eclipse MAT 詳細分析は利用できないため、通常の分析のみへフォールバックします。(導入リンク: {1})" -f $raw, $script:ECLIPSE_MAT_DOWNLOAD_URL)
+            WarningMessage = ("指定されたパスに Eclipse MAT が見つかりません: '{0}'。通常の分析だけを行います。Eclipse MAT の入手先: {1}" -f $raw, $script:ECLIPSE_MAT_DOWNLOAD_URL)
         }
     }
 
@@ -62,7 +62,7 @@ function Resolve-EclipseMatInstallation {
             MatDirectory   = ''
             LauncherPath   = ''
             LauncherType   = ''
-            WarningMessage = ("指定された Eclipse MAT パスにアクセスできません: '{0}'。通常の分析のみへフォールバックします。" -f $raw)
+            WarningMessage = ("指定された Eclipse MAT のパスにアクセスできません: '{0}'。通常の分析だけを行います。" -f $raw)
         }
     }
 
@@ -111,7 +111,7 @@ function Resolve-EclipseMatInstallation {
             MatDirectory   = ''
             LauncherPath   = ''
             LauncherType   = ''
-            WarningMessage = ("指定されたファイルは Eclipse MAT の実行ファイル (ParseHeapDump.bat / MemoryAnalyzer.exe) ではありません: '{0}'。Eclipse MAT 詳細分析は利用できないため、通常の分析のみへフォールバックします。" -f $raw)
+            WarningMessage = ("指定されたファイルは Eclipse MAT の実行ファイル (ParseHeapDump.bat / MemoryAnalyzer.exe) ではありません: '{0}'。通常の分析だけを行います。" -f $raw)
         }
     }
 
@@ -152,7 +152,7 @@ function Resolve-EclipseMatInstallation {
         MatDirectory   = ''
         LauncherPath   = ''
         LauncherType   = ''
-        WarningMessage = ("指定されたフォルダ内に Eclipse MAT (ParseHeapDump.bat または MemoryAnalyzer.exe) が配置されていません: '{0}'。Eclipse MAT 詳細分析は利用できないため、通常の分析のみへフォールバックします。(導入リンク: {1})" -f $raw, $script:ECLIPSE_MAT_DOWNLOAD_URL)
+        WarningMessage = ("指定されたフォルダに Eclipse MAT (ParseHeapDump.bat または MemoryAnalyzer.exe) がありません: '{0}'。通常の分析だけを行います。Eclipse MAT の入手先: {1}" -f $raw, $script:ECLIPSE_MAT_DOWNLOAD_URL)
     }
 }
 
@@ -304,7 +304,7 @@ function Invoke-MatSnapshotReports {
     Write-Host ("  -> Eclipse MAT 解析中 ({0}): {1}..." -f $Snapshot.Phase, $files.Name) -ForegroundColor Cyan
     $run = Invoke-EclipseMatCli -Installation $Installation -MatArguments @($files.Path, 'org.eclipse.mat.api:overview', 'org.eclipse.mat.api:suspects', 'org.eclipse.mat.api:top_components') -TimeoutMinutes $TimeoutMinutes
     if (-not $run.Success) {
-        Write-Warning ("Eclipse MAT の {0} 解析が非ゼロ終了しました (ExitCode={1}): {2}" -f $Snapshot.Phase, $run.ExitCode, $run.StdErr)
+        Write-Warning ("Eclipse MAT による {0} の解析が正常に終了しませんでした (ExitCode={1}): {2}" -f $Snapshot.Phase, $run.ExitCode, $run.StdErr)
         return $files
     }
     $files.Success = $true
@@ -324,7 +324,7 @@ function Get-MatInterval {
             $deltaZip = Find-MatReportZip -HprofPath $To.Path -SuffixPattern '_Leak_Suspects_Delta.zip'
         }
         else {
-            Write-Warning ("Eclipse MAT の suspects2 差分解析が非ゼロ終了しました (ExitCode={0})。単体レポートの前後比較で継続します。" -f $run.ExitCode)
+            Write-Warning ("Eclipse MAT の差分レポート (suspects2) を作成できませんでした (ExitCode={0})。各時点のレポートを比較して続行します。" -f $run.ExitCode)
         }
     }
     return [JavaHeapDumpTool.EclipseMatReportParser]::BuildInterval(
@@ -347,7 +347,7 @@ function Invoke-EclipseMatAnalysis {
     $sw = $null
     $workDir = $null
     try {
-        # 1. Eclipse MAT 配置チェック (存在しない場合は警告して通常分析へフォールバック)
+        # Eclipse MAT がなければ、警告して通常の分析だけを続ける
         $resolved = Resolve-EclipseMatInstallation -Path $EclipseMatPath
         if (-not $resolved.IsAvailable) {
             $result.Status = 'FallbackUnavailable'
@@ -393,7 +393,7 @@ function Invoke-EclipseMatAnalysis {
 
         if (-not $parsed.HasData) {
             if ([string]::IsNullOrEmpty($parsed.WarningMessage)) {
-                $parsed.WarningMessage = 'Eclipse MAT の実行が完了しましたが、解析レポート ZIP を取得できませんでした。通常の分析結果のみを出力します。'
+                $parsed.WarningMessage = 'Eclipse MAT の実行は完了しましたが、レポートの ZIP を取得できませんでした。通常の分析の結果だけを出力します。'
             }
             Write-Warning $parsed.WarningMessage
         }
@@ -401,7 +401,7 @@ function Invoke-EclipseMatAnalysis {
     }
     catch {
         if ($null -ne $sw) { $sw.Stop() }
-        $errMsg = ("Eclipse MAT の実行中にエラーが発生したため、通常の分析のみへフォールバックしました: {0}" -f $_.Exception.Message)
+        $errMsg = ("Eclipse MAT の実行中にエラーが発生したため、通常の分析だけを行いました: {0}" -f $_.Exception.Message)
         Write-Warning $errMsg
         $result.Status = 'FallbackError'
         $result.HasData = $false

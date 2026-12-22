@@ -50,23 +50,23 @@ namespace JavaHeapDumpTool
         public readonly List<XlsxShape> Shapes = new List<XlsxShape>();
     }
 
-    // A horizontal bar chart with the values stored next to the cell references.
-    public sealed class XlsxFigureChart : XlsxChartSpec
+    // The chart refers to cells of the workbook. Their values are stored in the chart as well.
+    public class XlsxChartSpec
     {
-        public string Description;
-        public string[] Categories;
-        public readonly List<double?[]> Values = new List<double?[]>();
-        public readonly List<bool> Labeled = new List<bool>(); // series that show their value
+        public string Title;                     // null = the sheet has a title above the chart
+        public string Description;               // read by screen readers; null = the title
+        public string ChartType = "bar";         // "bar" (horizontal) or "line"
+        public int FromCol, FromRow, ToCol, ToRow; // cells, counted from 0
+        public string CategoryRangeFormula;      // e.g. "'Sheet'!$A$22:$A$25"
+        public readonly List<string> SeriesNames = new List<string>();
+        public readonly List<string> SeriesValueFormulas = new List<string>();
+        public readonly List<string> SeriesColorsHex = new List<string>();
+        public readonly List<bool> Labeled = new List<bool>(); // series that show their values
         public bool Stacked;
         public string NumberFormat = "#,##0";    // of the value labels
         public string AxisFormat = "#,##0";
         public string AxisTitle;
         public int GapWidth = 60;
-
-        public XlsxFigureChart()
-        {
-            ChartType = "bar";
-        }
     }
 
     internal static class OpenXmlDrawingWriter
@@ -170,70 +170,144 @@ namespace JavaHeapDumpTool
             sb.Append("</xdr:sp>");
         }
 
+        internal static string BuildDrawingXml(XlsxSheet sheet, string font)
+        {
+            StringBuilder sb = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<xdr:wsDr xmlns:xdr=\"http://schemas.openxmlformats.org/drawingml/2006/spreadsheetDrawing\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">");
+            int id = 2;
+            for (int i = 0; i < sheet.Charts.Count; i++, id++)
+            {
+                XlsxChartSpec chart = sheet.Charts[i];
+                sb.Append("<xdr:twoCellAnchor>");
+                AppendMarker(sb, "from", chart.FromCol, chart.FromRow, 1);
+                AppendMarker(sb, "to", chart.ToCol, chart.ToRow, 1);
+                sb.AppendFormat("<xdr:graphicFrame macro=\"\"><xdr:nvGraphicFramePr><xdr:cNvPr id=\"{0}\" name=\"Chart {0}\" descr=\"{1}\"/><xdr:cNvGraphicFramePr/></xdr:nvGraphicFramePr>",
+                    id, OpenXmlWorkbookWriter.EscapeXmlAttr(chart.Description ?? chart.Title));
+                sb.Append("<xdr:xfrm><a:off x=\"0\" y=\"0\"/><a:ext cx=\"0\" cy=\"0\"/></xdr:xfrm><a:graphic><a:graphicData uri=\"" + ChartNamespace + "\">");
+                sb.Append("<c:chart xmlns:c=\"" + ChartNamespace + "\" xmlns:r=\"http://schemas.openxmlformats.org/officeDocument/2006/relationships\" r:id=\"rId" + (i + 1) + "\"/>");
+                sb.Append("</a:graphicData></a:graphic></xdr:graphicFrame><xdr:clientData/></xdr:twoCellAnchor>");
+            }
+            foreach (XlsxFigure figure in sheet.Figures) AppendFigure(sb, figure, sheet.GridPx, font, ref id);
+            return sb.Append("</xdr:wsDr>").ToString();
+        }
+
         // =====================================================================
         // Charts
         // =====================================================================
+
+        private const string ChartNamespace = "http://schemas.openxmlformats.org/drawingml/2006/chart";
+        // Lines are told apart by their markers as well as by their shade.
+        private static readonly string[] Markers = { "circle", "square", "triangle", "diamond" };
+        private static readonly string[] Shades = { ReportColor.Phase[2], ReportColor.Phase[1], ReportColor.Phase[0] };
 
         private static string TextProperties(string font, int size, string colorHex, bool bold)
         {
             return string.Format(CultureInfo.InvariantCulture, "<a:defRPr sz=\"{0}\" b=\"{1}\">{2}{3}</a:defRPr>", size, bold ? 1 : 0, Solid(colorHex), FontXml(font));
         }
 
-        private static string TextBlock(string font, int size, string colorHex)
+        private static string TextBlock(string font, string colorHex)
         {
-            return "<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr>" + TextProperties(font, size, colorHex, false) + "</a:pPr><a:endParaRPr lang=\"ja-JP\"/></a:p></c:txPr>";
+            return "<c:txPr><a:bodyPr/><a:lstStyle/><a:p><a:pPr>" + TextProperties(font, 900, colorHex, false) + "</a:pPr><a:endParaRPr lang=\"ja-JP\"/></a:p></c:txPr>";
         }
 
-        internal static string BuildChartXml(XlsxFigureChart spec, string font)
+        private static string TitleBlock(string text, string font, int size, string colorHex, bool bold)
         {
-            StringBuilder sb = new StringBuilder();
-            sb.Append("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
-            sb.Append("<c:chartSpace xmlns:c=\"http://schemas.openxmlformats.org/drawingml/2006/chart\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\">");
-            sb.Append("<c:roundedCorners val=\"0\"/><c:chart><c:autoTitleDeleted val=\"1\"/><c:plotArea><c:layout/>");
-            sb.Append("<c:barChart><c:barDir val=\"bar\"/><c:grouping val=\"" + (spec.Stacked ? "stacked" : "clustered") + "\"/><c:varyColors val=\"0\"/>");
-            string format = OpenXmlWorkbookWriter.EscapeXmlAttr(spec.NumberFormat);
-            for (int s = 0; s < spec.Values.Count; s++)
+            return "<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr>" + TextProperties(font, size, colorHex, bold) + "</a:pPr><a:r><a:rPr lang=\"ja-JP\" sz=\"" + size + "\" b=\"" + (bold ? 1 : 0) + "\">" +
+                Solid(colorHex) + FontXml(font) + "</a:rPr><a:t>" + OpenXmlWorkbookWriter.EscapeXmlText(text) + "</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>";
+        }
+
+        private static string Outline(string colorHex, int width)
+        {
+            return colorHex == null ? "<a:ln><a:noFill/></a:ln>" : "<a:ln w=\"" + width + "\">" + Solid(colorHex) + "</a:ln>";
+        }
+
+        private static double? NumberOf(object value)
+        {
+            return value is double || value is long || value is int ? (double?)Convert.ToDouble(value, CultureInfo.InvariantCulture) : null;
+        }
+
+        // Reads the cells of the chart through the given function.
+        internal static string BuildChartXml(XlsxChartSpec spec, XlsxSheet sheet, string font, Func<string, object[]> read)
+        {
+            bool line = string.Equals(spec.ChartType, "line", StringComparison.OrdinalIgnoreCase);
+            object[] categories = read(spec.CategoryRangeFormula);
+            List<object[]> values = new List<object[]>();
+            foreach (string range in spec.SeriesValueFormulas) values.Add(read(range));
+            double least = 0, largest = 0;
+            for (int i = 0; i < categories.Length; i++)
             {
-                sb.AppendFormat("<c:ser><c:idx val=\"{0}\"/><c:order val=\"{0}\"/><c:tx><c:v>{1}</c:v></c:tx>", s, OpenXmlWorkbookWriter.EscapeXmlText(spec.SeriesNames[s]));
-                // A white outline separates the touching segments of a stacked bar.
-                sb.Append("<c:spPr>" + Solid(spec.SeriesColorsHex[s]) + (spec.Stacked ? "<a:ln w=\"19050\">" + Solid("FFFFFF") + "</a:ln>" : "<a:ln><a:noFill/></a:ln>") + "</c:spPr>");
-                sb.Append("<c:invertIfNegative val=\"0\"/>");
-                if (spec.Labeled.Count > s && spec.Labeled[s])
-                    sb.Append("<c:dLbls><c:numFmt formatCode=\"" + format + "\" sourceLinked=\"0\"/><c:spPr><a:noFill/><a:ln><a:noFill/></a:ln></c:spPr>" +
-                        TextBlock(font, 900, "191919") + "<c:dLblPos val=\"" + (spec.Stacked ? "ctr" : "outEnd") + "\"/>" +
-                        "<c:showLegendKey val=\"0\"/><c:showVal val=\"1\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/></c:dLbls>");
-                sb.Append("<c:cat><c:strRef><c:f>" + OpenXmlWorkbookWriter.EscapeXmlText(spec.CategoryRangeFormula) + "</c:f><c:strCache><c:ptCount val=\"" + spec.Categories.Length + "\"/>");
-                for (int i = 0; i < spec.Categories.Length; i++)
-                    sb.AppendFormat("<c:pt idx=\"{0}\"><c:v>{1}</c:v></c:pt>", i, OpenXmlWorkbookWriter.EscapeXmlText(spec.Categories[i]));
-                sb.Append("</c:strCache></c:strRef></c:cat>");
-                sb.Append("<c:val><c:numRef><c:f>" + OpenXmlWorkbookWriter.EscapeXmlText(spec.SeriesValueFormulas[s]) + "</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"" + spec.Values[s].Length + "\"/>");
-                for (int i = 0; i < spec.Values[s].Length; i++)
-                    if (spec.Values[s][i].HasValue)
-                        sb.AppendFormat("<c:pt idx=\"{0}\"><c:v>{1}</c:v></c:pt>", i, spec.Values[s][i].Value.ToString("R", CultureInfo.InvariantCulture));
-                sb.Append("</c:numCache></c:numRef></c:val></c:ser>");
+                double sum = 0;
+                foreach (object[] series in values)
+                {
+                    double number = i < series.Length ? NumberOf(series[i]) ?? 0 : 0;
+                    sum += number;
+                    least = Math.Min(least, number);
+                }
+                largest = Math.Max(largest, sum);
             }
-            sb.AppendFormat(CultureInfo.InvariantCulture, "<c:gapWidth val=\"{0}\"/><c:overlap val=\"{1}\"/>", spec.GapWidth, spec.Stacked ? 100 : -12);
-            sb.Append("<c:axId val=\"1001\"/><c:axId val=\"1002\"/></c:barChart>");
+            double width = 0;
+            for (int c = spec.FromCol; c < spec.ToCol; c++) width += sheet.ColumnPx(c + 1);
+
+            StringBuilder sb = new StringBuilder("<?xml version=\"1.0\" encoding=\"UTF-8\" standalone=\"yes\"?>");
+            sb.Append("<c:chartSpace xmlns:c=\"" + ChartNamespace + "\" xmlns:a=\"http://schemas.openxmlformats.org/drawingml/2006/main\"><c:roundedCorners val=\"0\"/><c:chart>");
+            bool titled = !string.IsNullOrEmpty(spec.Title);
+            sb.Append((titled ? TitleBlock(spec.Title, font, 1100, ReportColor.Ink, true) : "") + "<c:autoTitleDeleted val=\"" + (titled ? 0 : 1) + "\"/><c:plotArea><c:layout/>");
+            sb.Append(line ? "<c:lineChart><c:grouping val=\"standard\"/>" : "<c:barChart><c:barDir val=\"bar\"/><c:grouping val=\"" + (spec.Stacked ? "stacked" : "clustered") + "\"/>");
+            sb.Append("<c:varyColors val=\"0\"/>");
+            for (int s = 0; s < values.Count; s++)
+            {
+                string color = s < spec.SeriesColorsHex.Count && OpenXmlWorkbookWriter.IsRgbHex(spec.SeriesColorsHex[s]) ? OpenXmlWorkbookWriter.RgbHex(spec.SeriesColorsHex[s]) : Shades[s % Shades.Length];
+                sb.AppendFormat("<c:ser><c:idx val=\"{0}\"/><c:order val=\"{0}\"/><c:tx><c:v>{1}</c:v></c:tx>", s, OpenXmlWorkbookWriter.EscapeXmlText(s < spec.SeriesNames.Count ? spec.SeriesNames[s] : "系列 " + (s + 1)));
+                if (line)
+                    sb.Append("<c:spPr><a:ln w=\"25400\" cap=\"rnd\">" + Solid(color) + "<a:round/></a:ln></c:spPr><c:marker><c:symbol val=\"" + Markers[s % Markers.Length] + "\"/><c:size val=\"9\"/><c:spPr>" + Solid(color) + Outline(ReportColor.White, 12700) + "</c:spPr></c:marker>");
+                else
+                    // A white outline separates the touching parts of a stacked bar. A white part needs a gray one.
+                    sb.Append("<c:spPr>" + Solid(color) + (color == ReportColor.White ? Outline(ReportColor.Phase[1], 9525) : Outline(spec.Stacked ? ReportColor.White : null, 19050)) + "</c:spPr><c:invertIfNegative val=\"0\"/>");
+                if (s < spec.Labeled.Count && spec.Labeled[s]) AppendLabels(sb, spec, font, color, values[s], largest <= 0 ? 0 : width * 0.6 / largest, line);
+
+                sb.Append("<c:cat><c:strRef><c:f>" + OpenXmlWorkbookWriter.EscapeXmlText(spec.CategoryRangeFormula) + "</c:f><c:strCache><c:ptCount val=\"" + categories.Length + "\"/>");
+                for (int i = 0; i < categories.Length; i++)
+                    sb.Append("<c:pt idx=\"" + i + "\"><c:v>" + OpenXmlWorkbookWriter.EscapeXmlText(Convert.ToString(categories[i], CultureInfo.InvariantCulture)) + "</c:v></c:pt>");
+                sb.Append("</c:strCache></c:strRef></c:cat><c:val><c:numRef><c:f>" + OpenXmlWorkbookWriter.EscapeXmlText(spec.SeriesValueFormulas[s]) + "</c:f><c:numCache><c:formatCode>General</c:formatCode><c:ptCount val=\"" + values[s].Length + "\"/>");
+                for (int i = 0; i < values[s].Length; i++)
+                    if (NumberOf(values[s][i]).HasValue)
+                        sb.Append("<c:pt idx=\"" + i + "\"><c:v>" + NumberOf(values[s][i]).Value.ToString("R", CultureInfo.InvariantCulture) + "</c:v></c:pt>");
+                sb.Append("</c:numCache></c:numRef></c:val>" + (line ? "<c:smooth val=\"0\"/>" : "") + "</c:ser>");
+            }
+            sb.Append(line ? "<c:marker val=\"1\"/>" : "<c:gapWidth val=\"" + spec.GapWidth + "\"/><c:overlap val=\"" + (spec.Stacked ? 100 : -12) + "\"/>");
+            sb.Append("<c:axId val=\"1001\"/><c:axId val=\"1002\"/>" + (line ? "</c:lineChart>" : "</c:barChart>"));
 
             // The first row of the table is the top bar.
-            sb.Append("<c:catAx><c:axId val=\"1001\"/><c:scaling><c:orientation val=\"maxMin\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"l\"/>");
+            sb.Append("<c:catAx><c:axId val=\"1001\"/><c:scaling><c:orientation val=\"" + (line ? "minMax" : "maxMin") + "\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"" + (line ? "b" : "l") + "\"/>");
             sb.Append("<c:numFmt formatCode=\"General\" sourceLinked=\"0\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"low\"/>");
-            sb.Append("<c:spPr><a:ln w=\"9525\">" + Solid("C2C2C2") + "</a:ln></c:spPr>" + TextBlock(font, 900, "191919"));
+            sb.Append("<c:spPr>" + Outline(ReportColor.Line, 9525) + "</c:spPr>" + TextBlock(font, ReportColor.Ink));
             sb.Append("<c:crossAx val=\"1002\"/><c:crosses val=\"autoZero\"/><c:auto val=\"0\"/><c:lblAlgn val=\"ctr\"/><c:lblOffset val=\"100\"/><c:noMultiLvlLbl val=\"1\"/></c:catAx>");
-            sb.Append("<c:valAx><c:axId val=\"1002\"/><c:scaling><c:orientation val=\"minMax\"/><c:min val=\"0\"/></c:scaling><c:delete val=\"0\"/><c:axPos val=\"b\"/>");
-            sb.Append("<c:majorGridlines><c:spPr><a:ln w=\"9525\">" + Solid("E7E7E7") + "</a:ln></c:spPr></c:majorGridlines>");
-            if (!string.IsNullOrEmpty(spec.AxisTitle))
-                sb.Append("<c:title><c:tx><c:rich><a:bodyPr/><a:lstStyle/><a:p><a:pPr>" + TextProperties(font, 900, "666666", false) + "</a:pPr><a:r><a:rPr lang=\"ja-JP\" sz=\"900\" b=\"0\">" +
-                    Solid("666666") + FontXml(font) + "</a:rPr><a:t>" + OpenXmlWorkbookWriter.EscapeXmlText(spec.AxisTitle) + "</a:t></a:r></a:p></c:rich></c:tx><c:overlay val=\"0\"/></c:title>");
+            sb.Append("<c:valAx><c:axId val=\"1002\"/><c:scaling><c:orientation val=\"minMax\"/>" + (!line && least >= 0 ? "<c:min val=\"0\"/>" : "") + "</c:scaling><c:delete val=\"0\"/><c:axPos val=\"" + (line ? "l" : "b") + "\"/>");
+            sb.Append("<c:majorGridlines><c:spPr>" + Outline(ReportColor.Grid, 9525) + "</c:spPr></c:majorGridlines>");
+            if (!string.IsNullOrEmpty(spec.AxisTitle)) sb.Append(TitleBlock(spec.AxisTitle, font, 900, ReportColor.Muted, false));
             sb.Append("<c:numFmt formatCode=\"" + OpenXmlWorkbookWriter.EscapeXmlAttr(spec.AxisFormat) + "\" sourceLinked=\"0\"/><c:majorTickMark val=\"none\"/><c:minorTickMark val=\"none\"/><c:tickLblPos val=\"nextTo\"/>");
-            sb.Append("<c:spPr><a:ln><a:noFill/></a:ln></c:spPr>" + TextBlock(font, 900, "666666"));
-            sb.Append("<c:crossAx val=\"1001\"/><c:crosses val=\"max\"/><c:crossBetween val=\"between\"/></c:valAx>");
+            sb.Append("<c:spPr>" + Outline(null, 0) + "</c:spPr>" + TextBlock(font, ReportColor.Muted));
+            sb.Append("<c:crossAx val=\"1001\"/><c:crosses val=\"" + (line ? "autoZero" : "max") + "\"/><c:crossBetween val=\"between\"/></c:valAx>");
             sb.Append("<c:spPr><a:noFill/></c:spPr></c:plotArea>");
-            if (spec.Values.Count > 1)
-                sb.Append("<c:legend><c:legendPos val=\"t\"/><c:overlay val=\"0\"/>" + TextBlock(font, 900, "191919") + "</c:legend>");
+            if (values.Count > 1) sb.Append("<c:legend><c:legendPos val=\"t\"/><c:overlay val=\"0\"/>" + TextBlock(font, ReportColor.Ink) + "</c:legend>");
             sb.Append("<c:plotVisOnly val=\"1\"/><c:dispBlanksAs val=\"gap\"/></c:chart>");
-            sb.Append("<c:spPr>" + Solid("FFFFFF") + "<a:ln w=\"9525\">" + Solid("D4D4D4") + "</a:ln></c:spPr></c:chartSpace>");
+            sb.Append("<c:spPr>" + Solid(ReportColor.White) + Outline(ReportColor.Border, 9525) + "</c:spPr></c:chartSpace>");
             return sb.ToString();
+        }
+
+        // pxPerUnit: the approximate length of the value 1, to leave out labels that do not fit into their part of a stacked bar.
+        private static void AppendLabels(StringBuilder sb, XlsxChartSpec spec, string font, string color, object[] values, double pxPerUnit, bool line)
+        {
+            sb.Append("<c:dLbls>");
+            for (int i = 0; i < values.Length && spec.Stacked; i++)
+            {
+                double value = NumberOf(values[i]) ?? 0;
+                if (value * pxPerUnit < FigureText.Width(value.ToString("#,##0", CultureInfo.InvariantCulture), 9, false) + 8)
+                    sb.Append("<c:dLbl><c:idx val=\"" + i + "\"/><c:delete val=\"1\"/></c:dLbl>");
+            }
+            sb.Append("<c:numFmt formatCode=\"" + OpenXmlWorkbookWriter.EscapeXmlAttr(spec.NumberFormat) + "\" sourceLinked=\"0\"/><c:spPr><a:noFill/>" + Outline(null, 0) + "</c:spPr>" +
+                TextBlock(font, spec.Stacked ? ReportColor.TextOn(color) : ReportColor.Ink) + "<c:dLblPos val=\"" + (line ? "t" : spec.Stacked ? "ctr" : "outEnd") + "\"/>" +
+                "<c:showLegendKey val=\"0\"/><c:showVal val=\"1\"/><c:showCatName val=\"0\"/><c:showSerName val=\"0\"/><c:showPercent val=\"0\"/><c:showBubbleSize val=\"0\"/></c:dLbls>");
         }
     }
 }

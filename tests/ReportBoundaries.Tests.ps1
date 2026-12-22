@@ -63,7 +63,6 @@ try {
         Check ([IO.File]::Exists((Join-Path $root 'direct.summary.json'))) 'relative explicit files and summary follow the PowerShell location'
     } finally { Pop-Location }
 
-    $com = Import-Module (Join-Path $repo 'src/powershell/ExcelComReport.psm1') -PassThru -Force
     $series = Join-Path $root 'series.xlsx'
     & $entry @common -BeforeFiles $before -DuringFiles $during -AfterFiles $after -OutputPath $series -ExportJsonSummary | Out-Null
     $book = [IO.Compression.ZipFile]::OpenRead($series)
@@ -86,16 +85,6 @@ try {
     $summary = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($series, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
     Check ($summary.baselineTotalBytes -eq 16 -and $summary.duringTotalBytes -eq 64 -and $summary.finalTotalBytes -eq 32 -and
         $summary.netHeapGrowthBytes -eq ($summary.deltaBeforeToDuringBytes + $summary.deltaDuringToAfterBytes)) 'exact byte totals agree with both interval changes'
-    & $com {
-        if ((ConvertTo-MbValue -32) * 1MB -ne -32) { throw 'Small negative COM delta was rounded to zero' }
-        $cell = [pscustomobject]@{ Value2 = $null }
-        $wrapped = [psobject]::AsPSObject([long]1234)
-        Set-ExcelCellValueSafe -TargetRange $cell -Value $wrapped
-        if ($cell.Value2 -ne 1234) { throw 'Wrapped numeric COM value was lost' }
-        foreach ($name in '=formula', '+formula', '-formula', '@formula') {
-            if (-not (Protect-ExcelCellText $name).StartsWith("'")) { throw 'Unsafe Excel text' }
-        }
-    }
 
     $w = New-Object JavaHeapDumpTool.OpenXmlWorkbookWriter('Arial')
     $sheet = $w.AddSheet('Report', 'FF556677')

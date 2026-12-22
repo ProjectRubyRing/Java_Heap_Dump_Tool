@@ -1,20 +1,20 @@
 ﻿#Requires -Version 5.1
 <#
 .SYNOPSIS
-    OpenJDK 21 + JBoss EAP 8.1.9 (ECS) 上の WAR アプリ向け ヒープダンプ (.hprof) /
-    クラスヒストグラム (GC.class_histogram .txt) リーク分析＆Excelレポート出力ツール。
+    OpenJDK 21 + JBoss EAP 8.1.9 (ECS) で動く WAR アプリのヒープダンプ (.hprof) と
+    クラスヒストグラム (GC.class_histogram) から、メモリリークの調査レポートを Excel で出力します。
 
 .DESCRIPTION
-    性能試験の前後・中に ECS Exec 経由で取得した jcmd GC.heap_dump (.hprof / .hprof.gz)
-    および jcmd GC.class_histogram (.txt / .txt.gz) を自動解析し、
-    以下を含む 9シート構成の Excel レポート (.xlsx) を生成します。
+    性能試験の前・中・後に ECS Exec で取得した jcmd GC.heap_dump (.hprof / .hprof.gz) と
+    jcmd GC.class_histogram (.txt / .txt.gz) を解析し、9 シートの Excel レポート (.xlsx) を作ります。
+    Eclipse MAT や jhat を指定すると、その結果と図解のシート (10～14) も追加します。
 
-    - 試験前・中・後の時系列推移比較＆リークスコア判定 (残存率・単調増加率)
-    - HPROF Dominator Tree (Lengauer-Tarjan) による正確な Retained Size 算出
-    - リーク容疑オブジェクトの蓄積点 (Accumulation Point) ＆ GC Root 最短経路 (フィールド名付き)
-    - JBoss EAP 8.1.9 ModuleClassLoader からの WAR 自動判別・ClassLoader リーク検出
-    - Static フィールド保持・肥大化コレクション・Undertow ThreadLocal・HTTP Session・
-      Weld CDI・Hibernate JPA・JDBC・ECS オフヒープ (DirectByteBuffer) 診断
+    - 試験前・中・後の推移の比較と、リークスコアによる判定 (残存率・単調増加率)
+    - HPROF の Dominator Tree (Lengauer-Tarjan) による保持量 (Retained Size) の算出
+    - データの蓄積点 (Accumulation Point) と、GC Root からの最短経路 (フィールド名付き)
+    - JBoss EAP 8.1.9 の ModuleClassLoader による WAR の自動判別と、ClassLoader リークの検出
+    - static フィールドの保持、要素数の多いコレクション、Undertow の ThreadLocal、HTTP セッション、
+      Weld CDI、Hibernate JPA、JDBC、ヒープ外メモリ (DirectByteBuffer) の診断
 
 .PARAMETER InputDir
     .hprof / .hprof.gz / GC.class_histogram .txt を格納したフォルダパス。
@@ -62,7 +62,8 @@
     HPROF 入力時は JBoss ModuleClassLoader (deployment.*.war) からも自動判別されます。
 
 .PARAMETER AnalysisMode
-    HPROF グラフ解析モード: Auto (推奨), Full, Pruned (葉配列省略), Streaming (超大規模向け)。
+    HPROF グラフ解析モード: Auto (推奨), Full, Pruned (省メモリ・結果は Full と同じ),
+    Streaming (超大規模向け・保持量は算出しない)。
 
 .PARAMETER MaxGraphObjects
     Dominator Tree をフル構築する最大オブジェクト数 (既定: 22,000,000)。
@@ -70,17 +71,18 @@
 .PARAMETER EclipseMatPath
     Windows 11 環境に展開した Eclipse MAT (Memory Analyzer Tool 1.17.0) のフルパス (任意)。
     展開先フォルダまたは ParseHeapDump.bat / MemoryAnalyzer.exe のフルパスを指定すると、
-    Eclipse MAT による詳細解析を実行して「10_Eclipse_MAT分析結果」シートを追加します。
-    結果の図（MAT図解）と、容疑対象に何が入っているかを前後で並べた図（容疑対象_前後比較図）も追加します。
-    指定パスに Eclipse MAT が配置されていない場合は警告を出力し、通常分析のみへフォールバックします。
+    Eclipse MAT による詳細解析を実行し、「10_Eclipse_MAT分析結果」シートを追加します。
+    結果の図「12_Eclipse_MAT図解」と、容疑対象に何が入っているかを前後で並べた図「14_容疑対象_前後比較図」も追加します。
+    指定したパスに Eclipse MAT がない場合は警告を表示し、通常の分析だけを行います。
 
 .PARAMETER Java8Path
     Eclipse 同梱の JDK 8 の bin\java.exe のフルパス (任意)。JDK ルート、bin、jhat.exe も指定可。
-    jhat の集計結果を「java8_jhat分析結果」シートに追加します。利用できない場合は警告して通常分析を続行します。
-    結果の図（jhat図解）と、容疑対象に何が入っているかを前後で並べた図（容疑対象_前後比較図）も追加します。
+    jhat の集計結果を「11_Java8_jhat分析結果」シートに追加します。利用できない場合は警告を表示し、通常の分析を続けます。
+    結果の図「13_Java8_jhat図解」と、容疑対象に何が入っているかを前後で並べた図「14_容疑対象_前後比較図」も追加します。
 
 .PARAMETER ExcelEngine
-    Excel 出力エンジン: Com (既定・Microsoft Excel COM), Auto (COM試行→OpenXml自動切替), OpenXml (Excel不要)。
+    レポートの保存方法: Com (既定。Microsoft Excel で保存), Auto (Excel で保存できなければ OpenXml に切り替え),
+    OpenXml (Excel 不要)。どれを選んでも、レポートの内容は同じです。
 
 .PARAMETER ExportJsonSummary
     Excel と同じフォルダに解析サマリー JSON も併せて出力します。
@@ -152,6 +154,16 @@ function Get-OptionalProp {
     return $Default
 }
 
+function Get-ConfigChoice {
+    # A mistyped setting must not silently select another behavior.
+    param($Section, [string]$SectionName, [string]$Name, [string[]]$Allowed)
+    $value = [string](Get-OptionalProp -Object $Section -Name $Name)
+    if ($value -ne '' -and $value -notin $Allowed) {
+        throw "設定 $SectionName.$Name には $($Allowed -join ' / ') のいずれかを指定してください: $value"
+    }
+    return $value
+}
+
 function ConvertTo-SnapshotJson {
     # timestampUtc is the time that ordered the snapshot (null when the HPROF header was out of
     # range); timestampSource says where it came from; acquisitionTimestampUtc is the HPROF header
@@ -179,11 +191,12 @@ $cacheDir   = Join-Path $scriptRoot '.cache'
 Import-Module (Join-Path $psModDir 'EngineLoader.psm1')      -Force
 Import-Module (Join-Path $psModDir 'InputDiscovery.psm1')    -Force
 Import-Module (Join-Path $psModDir 'ZipInputDiscovery.psm1') -Force
-Import-Module (Join-Path $psModDir 'Java8JhatRunner.psm1')  -Force
+# The dialog uses the two runners, so they are loaded before it.
+Import-Module (Join-Path $psModDir 'Java8JhatRunner.psm1')   -Force
+Import-Module (Join-Path $psModDir 'EclipseMatRunner.psm1')  -Force
 Import-Module (Join-Path $psModDir 'LauncherDialog.psm1')    -Force
 Import-Module (Join-Path $psModDir 'ExcelComReport.psm1')    -Force
 Import-Module (Join-Path $psModDir 'OpenXmlReport.psm1')     -Force
-Import-Module (Join-Path $psModDir 'EclipseMatRunner.psm1')  -Force
 Import-Module (Join-Path $psModDir 'SuspectDeepDive.psm1')   -Force
 
 Write-Host '========================================================================' -ForegroundColor Cyan
@@ -447,15 +460,15 @@ foreach ($protected in @($inputs.FilePath) + @($resolvedConfigPath, $effectiveMa
 }
 
 # コア C# 5.0 エンジンロード
-Write-Host "`n[1/4] 高速解析エンジン (C# 5.0 / .NET Framework) を初期化しています..." -ForegroundColor Yellow
+Write-Host "`n[1/4] 解析エンジンを準備しています..." -ForegroundColor Yellow
 Initialize-HeapDumpEngine -CoreSourceDir $coreDir -CacheDir $cacheDir -ForceRecompile:$effectiveForceRecompile
 
 # AnalysisOptions 構築
 $aOpts = New-Object JavaHeapDumpTool.AnalysisOptions
 $cfgAnalysis = Get-OptionalProp -Object $cfg -Name 'analysis'
 if ($null -ne $cfgAnalysis) {
-    $vMode = Get-OptionalProp -Object $cfgAnalysis -Name 'mode'
-    if (-not [string]::IsNullOrEmpty([string]$vMode)) { $aOpts.Mode = [string]$vMode }
+    $vMode = Get-ConfigChoice -Section $cfgAnalysis -SectionName 'analysis' -Name 'mode' -Allowed 'Auto', 'Full', 'Pruned', 'Streaming'
+    if ($vMode) { $aOpts.Mode = $vMode }
     $vMaxG = Get-OptionalProp -Object $cfgAnalysis -Name 'maxGraphObjects' -Default 0
     if ($vMaxG -gt 0) { $aOpts.MaxGraphObjects = [int]$vMaxG }
     $vTopD = Get-OptionalProp -Object $cfgAnalysis -Name 'topDominators' -Default 0
@@ -472,10 +485,13 @@ $vMaxDepth = Get-OptionalProp -Object $cfgReport -Name 'maxGcRootPathDepth' -Def
 if ($vMaxDepth -gt 0) {
     $aOpts.MaxGcRootPathDepth = [int]$vMaxDepth
 }
-# A mistyped value must not show data that was meant to be hidden.
-$suspectValueDisplay = [string](Get-OptionalProp -Object $cfgReport -Name 'suspectValueDisplay')
-if ($suspectValueDisplay -notin @('', 'masked', 'hidden')) {
-    throw "設定 report.suspectValueDisplay には masked または hidden を指定してください: $suspectValueDisplay"
+$suspectValueDisplay = Get-ConfigChoice -Section $cfgReport -SectionName 'report' -Name 'suspectValueDisplay' -Allowed 'masked', 'hidden'
+$configuredEngine = Get-ConfigChoice -Section $cfgReport -SectionName 'report' -Name 'excelEngine' -Allowed 'Com', 'Auto', 'OpenXml'
+$effectiveEngine = if ($effectiveExcelEngine) { $effectiveExcelEngine } elseif ($configuredEngine) { $configuredEngine } else { 'Com' }
+$excelInstalled = [Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT -and $null -ne [Type]::GetTypeFromProgID('Excel.Application')
+if ($effectiveEngine -eq 'Com' -and -not $excelInstalled) {
+    # The report could not be saved. Say so before the analysis, not after it.
+    throw 'Microsoft Excel が見つからないため、-ExcelEngine Com では出力できません。Excel をインストールするか、-ExcelEngine OpenXml または Auto を指定してください。'
 }
 $suspectDetails = Get-OptionalProp -Object $cfgAnalysis -Name 'topSuspectDetails'
 if ($null -eq $suspectDetails) { $suspectDetails = 5 }
@@ -494,55 +510,70 @@ if ($effectiveMaxGraphObjects -gt 0) { $aOpts.MaxGraphObjects = $effectiveMaxGra
 
 # 各スナップショットの解析実行
 Write-Host "`n[2/4] スナップショットを解析しています..." -ForegroundColor Yellow
-$hprofAnalyzer = New-Object JavaHeapDumpTool.HprofAnalyzer($aOpts)
 $snapshotList = New-Object 'System.Collections.Generic.List[JavaHeapDumpTool.SnapshotData]'
+$hprofBatch = New-Object JavaHeapDumpTool.HprofBatch($aOpts)
+$hprofInputs = @($inputs | Where-Object { $_.SourceType -eq 'HPROF' })
+$hprofIndex = 0
 
-for ($i = 0; $i -lt $inputCount; $i++) {
-    $it = $inputs[$i]
-    $pct = [int](100.0 * $i / $inputCount)
-    Write-Progress -Activity 'Java ヒープダンプ解析中' -Status ("[{0}/{1}] {2} ({3})" -f ($i + 1), $inputCount, $it.FileName, $it.SourceType) -PercentComplete $pct
-
-    $inputPhase = if ($it.PairPhase) { $it.PairPhase } else { $it.Phase }
-    if ($it.SourceType -eq 'HPROF') {
-        Write-Host ("  -> HPROF解析開始: {0} (Phase={1}, Mode={2})..." -f $it.FileName, $inputPhase, $aOpts.Mode)
-        try {
-            $hRes = $hprofAnalyzer.Analyze($it.FilePath, $inputPhase, $it.SnapshotId)
-        }
-        catch {
-            # 元の例外 (スタックトレース・型) を InnerException として保持する
-            throw (New-Object System.Exception(("HPROF の解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $inputPhase, $_.Exception.Message), $_.Exception))
-        }
-        $snap = [JavaHeapDumpTool.HistogramParser]::FromHprofResult($hRes)
-        $snap.CaptureGroup = [string]$it.CaptureGroup
-        $snap.HasReliableTimestamp = $snap.TimestampUtc -gt [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
-        if ($snap.HasReliableTimestamp -and $it.HasManifestTimestamp -and
-            [Math]::Abs(($snap.TimestampUtc - $it.TimestampUtc).TotalMinutes) -gt 5) {
-            throw ("HPROF ヘッダーとマニフェストの採取時刻に矛盾があります: {0}。取得元と timestampUtc を確認してください。" -f $it.FileName)
-        }
-        $snap.SequenceOrder = $i + 1
-        $snapshotList.Add($snap)
-        Write-Host ("     完了: {0:0.00}s | Objects={1:N0} | Heap={2:0.00} MB | Mode={3} | WARs=[{4}]" -f `
-            $hRes.ParseSeconds, $hRes.TotalObjects, ($hRes.TotalShallowBytes / 1MB), $hRes.AnalysisModeUsed, ([string]::Join(', ', [string[]]@($hRes.DetectedWars)))) -ForegroundColor Gray
+try {
+    foreach ($it in $hprofInputs) {
+        $hprofBatch.Add($it.FilePath, $(if ($it.PairPhase) { $it.PairPhase } else { $it.Phase }), $it.SnapshotId)
     }
-    else {
-        Write-Host ("  -> Histogram解析開始: {0} (Phase={1})..." -f $it.FileName, $inputPhase)
-        try {
-            $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $inputPhase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
+    $hprofBatch.Start()
+    if ($hprofBatch.MaxParallel -gt 1) {
+        Write-Host ("  -> HPROF {0} 件のうち最大 {1} 件を同時に解析します (空きメモリに合わせて調整)。" -f $hprofInputs.Count, $hprofBatch.MaxParallel) -ForegroundColor Gray
+    }
+    for ($i = 0; $i -lt $inputCount; $i++) {
+        $it = $inputs[$i]
+        $pct = [int](100.0 * $i / $inputCount)
+        Write-Progress -Activity 'Java ヒープダンプ解析中' -Status ("[{0}/{1}] {2} ({3})" -f ($i + 1), $inputCount, $it.FileName, $it.SourceType) -PercentComplete $pct
+
+        $inputPhase = if ($it.PairPhase) { $it.PairPhase } else { $it.Phase }
+        if ($it.SourceType -eq 'HPROF') {
+            Write-Host ("  -> HPROF: {0} ({1}, モード {2})..." -f $it.FileName, $inputPhase, $aOpts.Mode)
+            try {
+                # Waiting in short steps keeps Ctrl+C responsive.
+                while (-not $hprofBatch.Wait($hprofIndex, 200)) { }
+                $hRes = $hprofBatch.GetResult($hprofIndex++)
+            }
+            catch {
+                # 元の例外 (スタックトレース・型) を InnerException として保持する
+                $cause = if ($null -ne $_.Exception.InnerException) { $_.Exception.InnerException } else { $_.Exception }
+                throw (New-Object System.Exception(("HPROF の解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $inputPhase, $cause.Message), $cause))
+            }
+            $snap = [JavaHeapDumpTool.HistogramParser]::FromHprofResult($hRes)
+            $snap.CaptureGroup = [string]$it.CaptureGroup
+            $snap.HasReliableTimestamp = $snap.TimestampUtc -gt [DateTime]::new(1970, 1, 1, 0, 0, 0, [DateTimeKind]::Utc)
+            if ($snap.HasReliableTimestamp -and $it.HasManifestTimestamp -and
+                [Math]::Abs(($snap.TimestampUtc - $it.TimestampUtc).TotalMinutes) -gt 5) {
+                throw ("HPROF ヘッダーとマニフェストの採取時刻に矛盾があります: {0}。取得元と timestampUtc を確認してください。" -f $it.FileName)
+            }
+            $snap.SequenceOrder = $i + 1
+            $snapshotList.Add($snap)
+            Write-Host ("     完了: {0:0.00} 秒 | オブジェクト {1:N0} 件 | ヒープ {2:0.00} MB | {3} | WAR [{4}]" -f `
+                $hRes.ParseSeconds, $hRes.TotalObjects, ($hRes.TotalShallowBytes / 1MB), $hRes.AnalysisModeUsed, ([string]::Join(', ', [string[]]@($hRes.DetectedWars)))) -ForegroundColor Gray
         }
-        catch {
-            throw (New-Object System.Exception(("ヒストグラムの解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $inputPhase, $_.Exception.Message), $_.Exception))
+        else {
+            Write-Host ("  -> ヒストグラム: {0} ({1})..." -f $it.FileName, $inputPhase)
+            try {
+                $snap = [JavaHeapDumpTool.HistogramParser]::ParseFile($it.FilePath, $inputPhase, $it.SnapshotId, $it.TimestampUtc, $aOpts)
+            }
+            catch {
+                throw (New-Object System.Exception(("ヒストグラムの解析に失敗しました: {0} (Phase={1}): {2}" -f $it.FilePath, $inputPhase, $_.Exception.Message), $_.Exception))
+            }
+            $snap.CaptureGroup = [string]$it.CaptureGroup
+            $snap.HasReliableTimestamp = [bool]$it.HasManifestTimestamp
+            # Discovery chose the time from the manifest, else the file name, else the file's modification time.
+            $snap.TimestampSource = if ($it.HasManifestTimestamp) { 'Manifest' } elseif ($it.HasFileNameTimestamp) { 'FileName' } else { 'LastWriteTime' }
+            $snap.HasAcquisitionTimestamp = [bool]$it.HasManifestTimestamp
+            $snap.SequenceOrder = $i + 1
+            $snapshotList.Add($snap)
+            Write-Host ("     完了: {0:0.00} 秒 | クラス {1:N0} 件 | インスタンス {2:N0} 件 | ヒープ {3:0.00} MB" -f `
+                $snap.ParseSeconds, $snap.ClassCount, $snap.TotalInstances, ($snap.TotalBytes / 1MB)) -ForegroundColor Gray
         }
-        $snap.CaptureGroup = [string]$it.CaptureGroup
-        $snap.HasReliableTimestamp = [bool]$it.HasManifestTimestamp
-        # Discovery chose the time from the manifest, else the file name, else the file's modification time.
-        $snap.TimestampSource = if ($it.HasManifestTimestamp) { 'Manifest' } elseif ($it.HasFileNameTimestamp) { 'FileName' } else { 'LastWriteTime' }
-        $snap.HasAcquisitionTimestamp = [bool]$it.HasManifestTimestamp
-        $snap.SequenceOrder = $i + 1
-        $snapshotList.Add($snap)
-        Write-Host ("     完了: {0:0.00}s | Classes={1:N0} | Instances={2:N0} | Heap={3:0.00} MB" -f `
-            $snap.ParseSeconds, $snap.ClassCount, $snap.TotalInstances, ($snap.TotalBytes / 1MB)) -ForegroundColor Gray
     }
 }
+finally { $hprofBatch.Dispose() }
 Write-Progress -Activity 'Java ヒープダンプ解析中' -Completed
 
 $orderNote = ''
@@ -574,7 +605,7 @@ if ($inputs[0].IsDatedTriple -or $datedPair) {
         Write-Warning $conflict
     }
     if (-not $datedPair) {
-        $orderNote = "ファイル名の日時順に3時点を比較しました（During は2回目の計測であり、負荷のピークとは限りません）。対象順: $($names -join ' → ')。$conflict"
+        $orderNote = "ファイル名の日時順に 3 時点を比較しました（During は 2 回目の採取を指し、負荷のピークとは限りません）。比較した順: $($names -join ' → ')。$conflict"
     }
 }
 if ($inputCount -eq 2 -and $inputs[0].PairPhase) {
@@ -596,7 +627,7 @@ if ($inputCount -eq 2 -and $inputs[0].PairPhase) {
         throw "$pairPhase 同士の比較順を同じ基準で確認できません。両方のファイル名の日時、または両方の timestampUtc を確認してください。"
     }
     else {
-        $orderEvidence = 'ファイル更新日時（コピー時刻の可能性があるため要確認）'
+        $orderEvidence = 'ファイル更新日時（コピーした時刻の可能性があるため、要確認）'
     }
     if ($snapshotList[0].TimestampUtc -eq $snapshotList[1].TimestampUtc) {
         throw "$pairPhase 同士の採取時刻が同時刻のため比較順を決められません。時刻を確認してください。"
@@ -614,11 +645,11 @@ if ($inputCount -eq 2 -and $inputs[0].PairPhase) {
             $zipInputByPath[$pairSnapshot.FilePath]
         } else { $pairSnapshot.FileName })
     }
-    $orderNote = "元ラベルは両方 $pairPhase です。${orderEvidence}で確認し、古い方を比較基準 Before ($($pairNames[0]))、新しい方を After ($($pairNames[1])) としました。${conflict}同じ JVM・負荷条件での比較か確認してください。"
+    $orderNote = "元ラベルは両方 $pairPhase です。${orderEvidence}で順序を確認し、古いほうを Before（$($pairNames[0])）、新しいほうを After（$($pairNames[1])）として比較しました。${conflict}同じ JVM・負荷条件で採取したものか確認してください。"
 }
 
 # 時系列比較＆リークスコアリング
-Write-Host "`n[3/4] 時系列比較・WAR帰属統合・リークスコアリングを実行しています..." -ForegroundColor Yellow
+Write-Host "`n[3/4] 時点間の比較とリークスコアの計算を実行しています..." -ForegroundColor Yellow
 $sOpts = New-Object JavaHeapDumpTool.ScoringOptions
 $vEnvName = Get-OptionalProp -Object $cfgTarget -Name 'environmentName'
 if (-not [string]::IsNullOrEmpty([string]$vEnvName)) {
@@ -664,7 +695,7 @@ if ((Get-SafeCount $report.Snapshots) -ge 2) {
     foreach ($chkIdx in $indices) {
         $chkSnap = $report.Snapshots[$chkIdx]
         if ($chkSnap.ClassCount -eq 0) {
-            throw ("{0} スナップショット '{1}' からクラス行を 1 件も読み取れませんでした (空のヒストグラム・取得失敗の可能性)。Before/After を比較できないため中止します。" -f $chkSnap.Phase, $chkSnap.FileName)
+            throw ("{0} の '{1}' からクラス行を 1 件も読み取れませんでした（空のヒストグラム、または取得の失敗が考えられます）。前後を比較できないため中止します。" -f $chkSnap.Phase, $chkSnap.FileName)
         }
     }
 }
@@ -677,14 +708,14 @@ if ([string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
     }
 }
 if ($isCrossFolderComparison -and -not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
-    $report.AnalysisNotes.Add('異なる ZIP フォルダの参考比較では Eclipse MAT のリーク差分判定も実行しません。')
+    $report.AnalysisNotes.Add('ZIP 内の異なるフォルダを比べる参考比較のため、Eclipse MAT による差分の分析は行っていません。')
 }
 elseif (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
-    Write-Host ("`n[3.5/4] Eclipse MAT 詳細解析を実行しています: {0}" -f $effectiveEclipseMatPath) -ForegroundColor Yellow
+    Write-Host ("Eclipse MAT で詳細解析を実行しています: {0}" -f $effectiveEclipseMatPath) -ForegroundColor Yellow
     $matResult = Invoke-EclipseMatAnalysis -EclipseMatPath $effectiveEclipseMatPath -Report $report
     $report.EclipseMatResult = $matResult
     if ($null -ne $matResult -and $matResult.HasData) {
-        $report.AnalysisNotes.Add(("Eclipse MAT 詳細比較分析を実行し、10_Eclipse_MAT分析結果 シートを追加しました (所要: {0:0.0}秒)。" -f $matResult.ExecutionSeconds))
+        $report.AnalysisNotes.Add(('Eclipse MAT の分析結果をシート「{0}」に追加しました（所要 {1:0.0} 秒）。' -f [JavaHeapDumpTool.ReportSheet]::Mat.Name, $matResult.ExecutionSeconds))
         if ($matResult.IsSeries) {
             $report.AnalysisNotes.Add($matResult.IntervalStatus)
             if ($matResult.WarningMessage) {
@@ -692,10 +723,10 @@ elseif (-not [string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
                 Write-Warning $matResult.WarningMessage
             }
         }
-        Write-Host ("     Eclipse MAT 解析完了: 容疑者={0}件 / 上位コンポーネント比較={1}件 ({2:0.0}s)" -f $matResult.Suspects.Count, $matResult.Components.Count, $matResult.ExecutionSeconds) -ForegroundColor Green
+        Write-Host ("  -> Eclipse MAT 完了: 容疑 {0} 件 / 保持量の比較 {1} 件 ({2:0.0} 秒)" -f $matResult.Suspects.Count, $matResult.Components.Count, $matResult.ExecutionSeconds) -ForegroundColor Green
     }
     elseif ($null -ne $matResult -and -not [string]::IsNullOrWhiteSpace($matResult.WarningMessage)) {
-        $report.AnalysisNotes.Add(('【Eclipse MAT フォールバック】 ' + $matResult.WarningMessage))
+        $report.AnalysisNotes.Add('【Eclipse MAT の結果なし】' + $matResult.WarningMessage)
     }
 }
 
@@ -705,27 +736,17 @@ if ([string]::IsNullOrWhiteSpace($effectiveJava8Path)) {
     $effectiveJava8Path = [string](Get-OptionalProp -Object $cfgAnalysis -Name 'java8Path')
 }
 if (-not [string]::IsNullOrWhiteSpace($effectiveJava8Path)) {
-    Write-Host 'Java 8 jhat の追加分析を実行しています...' -ForegroundColor Yellow
+    Write-Host 'Java 8 の jhat で集計しています...' -ForegroundColor Yellow
     $jhat = Invoke-Java8JhatAnalysis -Java8Path $effectiveJava8Path -Report $report -TopClasses $sOpts.TopHistogramClasses
     $report.JhatResult = $jhat
     if ($jhat.HasData) {
-        $report.AnalysisNotes.Add(('java8_jhat分析結果 シートを追加しました。' + $jhat.Subtitle))
-        Write-Host ("  -> jhat 完了  {0}" -f $jhat.Section) -ForegroundColor Green
+        $report.AnalysisNotes.Add(('jhat の集計結果をシート「{0}」に追加しました（{1}）。' -f [JavaHeapDumpTool.ReportSheet]::Jhat.Name, $jhat.Version))
+        Write-Host ("  -> jhat 完了: {0}" -f $jhat.Section) -ForegroundColor Green
     } else {
         $report.AnalysisNotes.Insert(0, $jhat.WarningMessage)
     }
 }
 
-$effectiveEngine = $effectiveExcelEngine
-if ([string]::IsNullOrEmpty($effectiveEngine)) {
-    $vEng = Get-OptionalProp -Object $cfgReport -Name 'excelEngine'
-    if (-not [string]::IsNullOrEmpty([string]$vEng)) {
-        $effectiveEngine = [string]$vEng
-    }
-    else {
-        $effectiveEngine = 'Com'
-    }
-}
 $vFont = Get-OptionalProp -Object $cfgReport -Name 'fontName'
 $fontName = if (-not [string]::IsNullOrEmpty([string]$vFont)) { [string]$vFont } else { 'Meiryo UI' }
 $includeCharts = -not $effectiveNoCharts
@@ -737,10 +758,10 @@ if (-not $effectiveNoCharts -and $null -ne $vIncCharts) {
 # What the suspects of MAT and jhat hold before and after the test. Also before ZIP cleanup.
 if ($includeCharts -and [JavaHeapDumpTool.FigureReportBuilder]::HasFigures($report)) {
     if ([int]$suspectDetails -gt 0) {
-        Write-Host '容疑対象の中身を前後で比較しています...' -ForegroundColor Yellow
+        Write-Host '容疑対象に入っているデータを前後で比較しています...' -ForegroundColor Yellow
         $report.SuspectDeepDive = Invoke-SuspectDeepDive -Report $report -MaxTargets ([int]$suspectDetails) -HideValues:($suspectValueDisplay -eq 'hidden')
         if ($null -ne $report.SuspectDeepDive) {
-            Write-Host ("  -> 容疑対象の前後比較 完了: {0} 件 ({1:0.0}s)" -f $report.SuspectDeepDive.Targets.Count, $report.SuspectDeepDive.Seconds) -ForegroundColor Green
+            Write-Host ("  -> 容疑対象の比較 完了: {0} 件 ({1:0.0} 秒)" -f $report.SuspectDeepDive.Targets.Count, $report.SuspectDeepDive.Seconds) -ForegroundColor Green
         }
     }
     $report.AnalysisNotes.Add([JavaHeapDumpTool.FigureReportBuilder]::Note($report))
@@ -756,13 +777,13 @@ elseif ($effectiveEngine -eq 'OpenXml') {
     $finalExcelPath = Export-HeapAnalysisExcelOpenXml -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
 }
 else {
-    # Auto: COM を試し、Excel 未導入環境なら OpenXML へ自動フォールバック
+    # Auto: Excel で保存できなければ OpenXML で保存する
     try {
         $finalExcelPath = Export-HeapAnalysisExcelCom -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
     }
     catch {
         $posInfo = if ($null -ne $_.InvocationInfo -and -not [string]::IsNullOrEmpty($_.InvocationInfo.PositionMessage)) { ' | ' + ($_.InvocationInfo.PositionMessage.Trim() -replace '\r?\n', ' ') } else { '' }
-        Write-Warning ("Excel COM で出力できなかったため OpenXML エンジンへフォールバックします: {0}{1}" -f $_.Exception.Message, $posInfo)
+        Write-Warning ("Excel で保存できなかったため、Excel を使わずに保存します (OpenXml): {0}{1}" -f $_.Exception.Message, $posInfo)
         $finalExcelPath = Export-HeapAnalysisExcelOpenXml -Report $report -OutputPath $effectiveOutputPath -FontName $fontName -IncludeCharts $includeCharts
     }
 }
@@ -874,11 +895,11 @@ $vColor = switch ($report.OverallVerdict) {
 Write-Host (" 総合判定        : {0}" -f $report.OverallVerdictJa) -ForegroundColor $vColor
 $modeJa = switch ($report.ComparisonMode) {
     'BEFORE_AFTER' { '2時点比較 (Before → After)' }
-    'INDEPENDENT_PAIR' { '参考差分 (異なる ZIP 採取元)' }
-    'INDEPENDENT_SERIES' { '3時点の参考差分 (異なる ZIP 採取元)' }
-    'REFERENCE_ONLY' { '参考表示 (同種の前後データなし)' }
+    'INDEPENDENT_PAIR' { '2時点の参考比較 (ZIP 内の採取元が異なる)' }
+    'INDEPENDENT_SERIES' { '3時点の参考比較 (ZIP 内の採取元が異なる)' }
+    'REFERENCE_ONLY' { '参考表示 (前後で入力の種類が異なる)' }
     'TIME_SERIES'  { '時系列比較 (Before → During → After)' }
-    default        { '単一スナップショット解析' }
+    default        { '単一時点の分析' }
 }
 Write-Host (" 比較モード      : {0}" -f $modeJa)
 if ((Get-SafeCount $report.Snapshots) -ge 2) {
@@ -887,12 +908,12 @@ if ((Get-SafeCount $report.Snapshots) -ge 2) {
     Write-Host (" After           : {0}" -f $report.Snapshots[$report.AfterSnapshotIndex].FileName)
 }
 if ($null -ne $middle) {
-    Write-Host (" 総ヒープ推移    : {0}" -f [JavaHeapDumpTool.ReportText]::ThreePointTrend($report))
+    Write-Host (" 総ヒープの推移  : {0}" -f [JavaHeapDumpTool.ReportText]::ThreePointTrend($report))
 }
 elseif ($report.HasComparableShallow) {
-    Write-Host (" 総ヒープ推移    : {0} -> {1} (純増 {2})" -f [JavaHeapDumpTool.ReportText]::FormatSize($report.BaselineTotalBytes, $false), [JavaHeapDumpTool.ReportText]::FormatSize($report.FinalTotalBytes, $false), [JavaHeapDumpTool.ReportText]::FormatSize($report.NetTotalHeapGrowthBytes, $true))
+    Write-Host (" 総ヒープの推移  : {0} → {1} (増減 {2})" -f [JavaHeapDumpTool.ReportText]::FormatSize($report.BaselineTotalBytes, $false), [JavaHeapDumpTool.ReportText]::FormatSize($report.FinalTotalBytes, $false), [JavaHeapDumpTool.ReportText]::FormatSize($report.NetTotalHeapGrowthBytes, $true))
 } else {
-    Write-Host ' 総ヒープ純増    : N/A (比較可能な前後データなし)'
+    Write-Host ' 総ヒープの増減  : N/A (比較できる前後のデータなし)'
 }
 # Same text as the KPI on sheet 01, including the reason when it cannot be measured.
 Write-Host (" 試験後 残存率   : {0}" -f [JavaHeapDumpTool.ReportText]::UnreclaimedKpi($report))
@@ -905,11 +926,11 @@ foreach ($note in $report.AnalysisNotes) {
 }
 
 if ((Get-SafeCount $report.Findings) -gt 0) {
-    Write-Host '【最優先 調査対象 (TOP 5)】' -ForegroundColor White
+    Write-Host '【優先して調べる項目（上位 5 件）】' -ForegroundColor White
     $topF = @($report.Findings | Select-Object -First 5)
     foreach ($f in $topF) {
-        Write-Host ("  #{0} [{1}] {2} : {3}" -f $f.Priority, $f.Severity, $f.Category, $f.TargetProgram) -ForegroundColor $(if ($f.Severity -eq 'CRITICAL') { 'Red' } else { 'Yellow' })
-        Write-Host ("     根拠: {0}" -f $f.EvidenceSummary) -ForegroundColor Gray
+        Write-Host ("  #{0} [{1}] {2} : {3}" -f $f.Priority, $f.Severity, $f.Category, $f.TargetProgram.Replace("`n", ' ')) -ForegroundColor $(if ($f.Severity -eq 'CRITICAL') { 'Red' } else { 'Yellow' })
+        Write-Host ("     根拠: {0}" -f $f.EvidenceSummary.Replace("`n", ' ')) -ForegroundColor Gray
         Write-Host ("     経路: {0}" -f $f.RootCausePath) -ForegroundColor DarkGray
     }
 }

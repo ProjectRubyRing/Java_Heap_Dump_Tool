@@ -172,11 +172,15 @@ try {
         Assert-Equal ($classes['fixture.HolderA'].ShallowBytes + 1040) $classes['fixture.HolderA'].RetainedBytes "$mode HolderA retains only one exclusive array"
         Assert-Equal $classes['fixture.HolderB'].ShallowBytes $classes['fixture.HolderB'].RetainedBytes "$mode HolderB retains no shared arrays"
     }
-    Assert-Equal $results.Full.UnreachableObjects $results.Pruned.UnreachableObjects 'Pruned counts weak-only objects and arrays as unreachable'
-    Assert-Equal $results.Full.UnreachableShallowBytes $results.Pruned.UnreachableShallowBytes 'Pruned preserves known unreachable bytes'
-    Assert-Equal 3 ($results.Full.ReachableObjects - $results.Pruned.ReachableObjects) 'Pruned reports shared leaf reachability as unknown'
-    Assert-Equal (3 * 1040) ($results.Full.ReachableShallowBytes - $results.Pruned.ReachableShallowBytes) 'Pruned separately counts directly rooted/unique leaves'
-    Assert-Equal $true ([string]::Join(' ', $results.Pruned.Warnings) -like '*下限推計*') 'Pruned warns about omitted shared arrays'
+    foreach ($total in 'ReachableObjects', 'ReachableShallowBytes', 'UnreachableObjects', 'UnreachableShallowBytes') {
+        Assert-Equal $results.Full.$total $results.Pruned.$total "Pruned counts weak-only and shared arrays like Full: $total"
+    }
+    foreach ($mode in @('Full', 'Pruned')) {
+        $bytes = $results[$mode].ClassStats | Where-Object { $_.ClassName -eq 'byte[]' }
+        # Six of the seven arrays; only a weak reference leads to the other one.
+        Assert-Equal (6 * 1040) $bytes.RetainedBytes "$mode retained size of all reachable arrays"
+        Assert-Equal 0 $results[$mode].Warnings.Count "$mode has nothing to warn about"
+    }
     Write-Host 'Graph retention regressions: PASS (Full and Pruned)' -ForegroundColor Green
 }
 finally {

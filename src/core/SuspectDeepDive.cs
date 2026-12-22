@@ -2,6 +2,8 @@ using System;
 using System.Collections.Generic;
 using System.Diagnostics;
 using System.Globalization;
+using System.Runtime.ExceptionServices;
+using System.Threading.Tasks;
 
 namespace JavaHeapDumpTool
 {
@@ -231,6 +233,8 @@ namespace JavaHeapDumpTool
             public HeapContentInspector Hidden; // shows types and lengths only
             public HprofAnalysisResult Detail;
             public List<HeapThreadLocal> ThreadLocals;
+            // Of the collections that do not store their size, by object.
+            public readonly Dictionary<long, long> Counts = new Dictionary<long, long>();
         }
 
         // What a candidate points to in one dump.
@@ -324,6 +328,16 @@ namespace JavaHeapDumpTool
             foreach (PhaseHeap p in _phases) if (p != null && p.Heap != null) p.Heap.Dispose();
         }
 
+        // Each dump has a reader of its own, so that the dumps can be read at the same time.
+        private void ForEachPhase(Action<int> work)
+        {
+            try { Parallel.For(0, 3, delegate(int p) { if (_phases[p] != null) work(p); }); }
+            catch (AggregateException ex)
+            {
+                ExceptionDispatchInfo.Capture(ex.InnerException).Throw();
+            }
+        }
+
         private bool OutOfTime { get { return _watch.Elapsed.TotalSeconds > _options.MaxSeconds; } }
 
         private string PhaseName(int phase) { return SuspectDeepDiveResult.PhaseNames[phase]; }
@@ -336,14 +350,13 @@ namespace JavaHeapDumpTool
             AddEngineCandidates();
             List<string> tracked = new List<string>();
             foreach (Candidate c in _candidates.Values) if (c.Kind == "instance") tracked.Add(c.Class);
-            for (int i = 0; i < 3; i++)
+            ForEachPhase(delegate(int p)
             {
-                if (_phases[i] == null) continue;
-                _phases[i].Heap = new HeapObjectReader(_phases[i].Path, tracked);
-                _phases[i].View = new HeapContentInspector(_phases[i].Heap, _options.HideValues);
-                _phases[i].Hidden = new HeapContentInspector(_phases[i].Heap, true);
-                _phases[i].ThreadLocals = _phases[i].View.ThreadLocals();
-            }
+                _phases[p].Heap = new HeapObjectReader(_phases[p].Path, tracked);
+                _phases[p].View = new HeapContentInspector(_phases[p].Heap, _options.HideValues);
+                _phases[p].Hidden = new HeapContentInspector(_phases[p].Heap, true);
+                _phases[p].ThreadLocals = _phases[p].View.ThreadLocals();
+            });
             AddProgramStatics();
             AddThreadLocals();
 
@@ -353,7 +366,7 @@ namespace JavaHeapDumpTool
                 if (_result.Targets.Count >= _options.MaxTargets) break;
                 if (OutOfTime)
                 {
-                    _result.Notes.Add(string.Format(CultureInfo.InvariantCulture, "上限の {0} 秒に達したため、残りの容疑対象は分析していません。", _options.MaxSeconds));
+                    _result.Notes.Add(string.Format(CultureInfo.InvariantCulture, "上限の {0} 秒に達したため、残りの容疑対象は調べていません。", _options.MaxSeconds));
                     break;
                 }
                 SuspectTarget target = Explain(c);
@@ -362,7 +375,7 @@ namespace JavaHeapDumpTool
                 _result.Targets.Add(target);
             }
             if (ranked.Count > _result.Targets.Count && _result.Targets.Count == _options.MaxTargets)
-                _result.Notes.Add(string.Format(CultureInfo.InvariantCulture, "候補 {0} 件のうち上位 {1} 件を表示しています。", ranked.Count, _result.Targets.Count));
+                _result.Notes.Add(string.Format(CultureInfo.InvariantCulture, "候補 {0} 件のうち、上位 {1} 件を表示しています。", ranked.Count, _result.Targets.Count));
             _result.Seconds = _watch.Elapsed.TotalSeconds;
             return _result;
         }
@@ -419,7 +432,7 @@ namespace JavaHeapDumpTool
                 c.MatRank = Math.Max(c.MatRank, atEnd ? 3 : 1);
                 if (c.Steps == null || atEnd) c.Steps = steps;
                 if (d.HolderKind == "local") c.Thread = d.HolderThread;
-                c.AddEvidence(string.Format(CultureInfo.InvariantCulture, d.IsDelta ? "MAT 差分 {0} 容疑{1} (+{2:0.0}%)" : "MAT {0} 容疑{1} ({2:0.0}%)",
+                c.AddEvidence(string.Format(CultureInfo.InvariantCulture, d.IsDelta ? "MAT 差分（{0}）の容疑 {1}（+{2:0.0}%）" : "MAT {0} の容疑 {1}（{2:0.0}%）",
                     d.Phase, d.SuspectIndex, d.OccupiedPercent));
             }
         }
@@ -449,13 +462,21 @@ namespace JavaHeapDumpTool
             if (c != null) c.AddEvidence(evidence);
         }
 
+        // The kinds of evidence are told apart by how they begin.
+        private const string OwnTool = "本ツール", OwnSuspect = OwnTool + "の容疑 ";
+
+        private static string SuspectRank(TimeSeriesClassRow row)
+        {
+            return string.Format(CultureInfo.InvariantCulture, OwnSuspect + "{0} 位（スコア {1}）", row.Rank, row.LeakScore);
+        }
+
         private void AddEngineCandidates()
         {
             int listed = 0;
             foreach (TimeSeriesClassRow row in _report.LeakSuspects)
             {
                 if (listed++ >= 20) break;
-                AddHolder(row.SuspectedHolder, string.Format(CultureInfo.InvariantCulture, "本体 容疑{0}位 (スコア {1})", row.Rank, row.LeakScore));
+                AddHolder(row.SuspectedHolder, SuspectRank(row));
             }
             HprofAnalysisResult detail = _phases[_last].Detail;
             if (detail == null) return;
@@ -463,7 +484,7 @@ namespace JavaHeapDumpTool
             foreach (CollectionDiagnostic d in detail.OversizedCollections)
             {
                 if (listed++ >= 30) break;
-                AddHolder(d.OwnerClassName, "本体 大きいコレクション " + d.Rank.ToString(CultureInfo.InvariantCulture) + "位");
+                AddHolder(d.OwnerClassName, OwnTool + "のコレクション " + d.Rank.ToString(CultureInfo.InvariantCulture) + " 位");
             }
             listed = 0;
             foreach (StaticHolderDiagnostic d in detail.StaticHolders)
@@ -471,7 +492,7 @@ namespace JavaHeapDumpTool
                 if (listed++ >= 30) break;
                 if (ClassClassifier.IsJdkClass(d.OwnerClassName)) continue;
                 Candidate c = Add("static", d.OwnerClassName, d.FieldName, null);
-                if (c != null) c.AddEvidence("本体 static 保持 " + d.Rank.ToString(CultureInfo.InvariantCulture) + "位");
+                if (c != null) c.AddEvidence(OwnTool + "の static フィールド " + d.Rank.ToString(CultureInfo.InvariantCulture) + " 位");
             }
         }
 
@@ -547,37 +568,38 @@ namespace JavaHeapDumpTool
         {
             PhaseHeap h = _phases[phase];
             List<HeapObject> roots = new List<HeapObject>();
+            HashSet<long> listed = new HashSet<long>();
             if (c.Kind == "static")
             {
                 foreach (HeapClass k in h.Heap.ClassesNamed(c.Class))
                     foreach (HeapStatic s in k.Statics)
-                        if (s.Name == c.Member && s.Type == HeapObjectReader.TypeObject && s.Bits != 0) AddObject(roots, h.Heap.Get(s.Bits));
+                        if (s.Name == c.Member && s.Type == HeapObjectReader.TypeObject && s.Bits != 0) AddObject(roots, listed, h.Heap.Get(s.Bits));
             }
             else if (c.Kind == "instance")
             {
                 List<long> ids;
                 if (h.Heap.TrackedInstances.TryGetValue(c.Class, out ids))
-                    for (int i = 0; i < ids.Count && i < limit; i++) AddObject(roots, h.Heap.Get(ids[i]));
+                    for (int i = 0; i < ids.Count && i < limit; i++) AddObject(roots, listed, h.Heap.Get(ids[i]));
             }
             else if (c.Kind == "threadlocal")
             {
                 foreach (HeapThreadLocal v in h.ThreadLocals)
-                    if (v.ValueClass == c.Class && roots.Count < limit) AddObject(roots, h.Heap.Get(v.ValueId));
+                    if (v.ValueClass == c.Class && roots.Count < limit) AddObject(roots, listed, h.Heap.Get(v.ValueId));
             }
             else
             {
                 foreach (KeyValuePair<long, uint> local in h.Heap.Locals)
                 {
                     HeapObject o = h.Heap.Get(local.Key);
-                    if (o != null && o.ClassName == c.Class && ThreadOf(h, local.Value) == c.Thread) AddObject(roots, o);
+                    if (o != null && o.ClassName == c.Class && ThreadOf(h, local.Value) == c.Thread) AddObject(roots, listed, o);
                 }
             }
             return roots;
         }
 
-        private static void AddObject(List<HeapObject> list, HeapObject o)
+        private static void AddObject(List<HeapObject> list, HashSet<long> listed, HeapObject o)
         {
-            if (o != null && !list.Contains(o)) list.Add(o);
+            if (o != null && listed.Add(o.Id)) list.Add(o);
         }
 
         private static string ThreadOf(PhaseHeap h, uint serial)
@@ -588,8 +610,11 @@ namespace JavaHeapDumpTool
 
         private long CountOf(PhaseHeap h, HeapContainer container)
         {
-            if (container.Count < 0) container.Count = h.View.ReadEntries(container, _options.MaxEntries).Count;
-            return container.Count;
+            if (container.Count >= 0) return container.Count;
+            long count;
+            if (!h.Counts.TryGetValue(container.Inner.Id, out count))
+                h.Counts.Add(container.Inner.Id, count = h.View.CountEntries(container, _options.MaxReachableObjects));
+            return container.Count = count;
         }
 
         // Decide which collection below the held object explains the suspect. The same path is
@@ -784,15 +809,9 @@ namespace JavaHeapDumpTool
                 Locate(c);
                 double[] sizes = new double[3];
                 long first = c.At[_first].Count, last = c.At[_last].Count;
-                bool any = false;
-                for (int p = 0; p < 3; p++)
-                {
-                    Found f = c.At[p];
-                    if (f == null || (f.Target == null && f.Count == 0)) continue;
-                    any = true;
-                    sizes[p] = SizeOf(_phases[p], f);
-                }
-                if (!any) continue;
+                Found[] found = Array.ConvertAll(c.At, delegate(Found f) { return f == null || (f.Target == null && f.Count == 0) ? null : f; });
+                if (Array.TrueForAll(found, delegate(Found f) { return f == null; })) continue;
+                ForEachPhase(delegate(int p) { if (found[p] != null) sizes[p] = SizeOf(_phases[p], found[p]); });
                 c.Growth = sizes[_last] - sizes[_first];
                 c.Size = sizes[_last];
                 // Without a finding of MAT, only growth makes a holder suspicious.
@@ -805,7 +824,7 @@ namespace JavaHeapDumpTool
                 int order = b.Tier.CompareTo(a.Tier);
                 if (order == 0) order = b.Growth.CompareTo(a.Growth);
                 if (order == 0) order = b.Size.CompareTo(a.Size);
-                return order != 0 ? order : StringComparer.Ordinal.Compare(a.Class + a.Member, b.Class + b.Member);
+                return order != 0 ? order : StringComparer.Ordinal.Compare(a.Class + "\n" + a.Member + "\n" + a.Kind + a.Path, b.Class + "\n" + b.Member + "\n" + b.Kind + b.Path);
             });
             // One collection can be reached through a static field and through the instance below it.
             List<Candidate> distinct = new List<Candidate>();
@@ -849,6 +868,8 @@ namespace JavaHeapDumpTool
             Dictionary<string, long[]>[] types = new Dictionary<string, long[]>[3];
             List<Example>[] examples = new List<Example>[3]; // of the last dump, by origin
             Example?[] followed = new Example?[3];           // the item of each origin that lasted longest
+            HeapReachable[] sizes = new HeapReachable[3];
+            ForEachPhase(delegate(int p) { if (c.At[p] != null) sizes[p] = _phases[p].View.MeasureReachable(RootsOf(c.At[p]), _options.MaxReachableObjects); });
             for (int p = 0; p < 3; p++)
             {
                 if (c.At[p] == null) continue;
@@ -861,11 +882,10 @@ namespace JavaHeapDumpTool
                     : f.Container != null ? HeapContentInspector.SimpleName(f.Target.ClassName) : h.View.Describe(f.Target.Id, c.Member, 0);
                 s.Count = f.Count;
                 if (f.Container != null) s.Capacity = f.Container.Capacity;
-                HeapReachable size = h.View.MeasureReachable(RootsOf(f), _options.MaxReachableObjects);
-                s.Objects = size.Objects;
-                s.Bytes = size.Bytes;
-                s.SizeTruncated = size.Truncated;
-                types[p] = size.Types;
+                s.Objects = sizes[p].Objects;
+                s.Bytes = sizes[p].Bytes;
+                s.SizeTruncated = sizes[p].Truncated;
+                types[p] = sizes[p].Types;
                 if (f.IsCollection) items[p] = ReadItems(t, h, f, p, items, patterns, patternExamples, itemTypes, examples, followed);
                 else if (Array.Exists(c.At, delegate(Found other) { return other != null && other.IsCollection; }))
                 {
@@ -877,7 +897,7 @@ namespace JavaHeapDumpTool
             }
             t.ItemType = MostFrequent(itemTypes);
             string end = "MAT " + PhaseName(_last);
-            string[] order = { end, "MAT 差分", "MAT 保持量", "MAT", "jhat", "本体" };
+            string[] order = { end, "MAT 差分", "MAT 保持量", "MAT", "jhat", OwnTool };
             AddPatterns(t, patterns, patternExamples);
             AddTypes(t, types);
             if (t.ItemsMatched)
@@ -893,9 +913,9 @@ namespace JavaHeapDumpTool
             foreach (string prefix in order)
                 foreach (string e in t.Evidence)
                     // Of the classes in one holder, the best placed one is enough.
-                    if (e.StartsWith(prefix, StringComparison.Ordinal) && !evidence.Contains(e) && !(e.StartsWith("本体 容疑", StringComparison.Ordinal) &&
-                        evidence.Exists(delegate(string x) { return x.StartsWith("本体 容疑", StringComparison.Ordinal); }))) evidence.Add(e);
-            if (evidence.Count == 0) evidence.Add("本体 前後で増加した保持元");
+                    if (e.StartsWith(prefix, StringComparison.Ordinal) && !evidence.Contains(e) && !(e.StartsWith(OwnSuspect, StringComparison.Ordinal) &&
+                        evidence.Exists(delegate(string x) { return x.StartsWith(OwnSuspect, StringComparison.Ordinal); }))) evidence.Add(e);
+            if (evidence.Count == 0) evidence.Add(OwnTool + "が検出した、前後で増えた保持元");
             t.Evidence = evidence;
             AddTargetNotes(t, c);
             WriteHeadline(t, c);
@@ -952,7 +972,7 @@ namespace JavaHeapDumpTool
             current.View = HeapContentInspector.IsSecretName(FieldName(t.Member, t.Path)) ? h.Hidden : h.View;
             if (f.Container != null) current.KeyName = h.View.SecretKeyName(f.Container, current.Entries);
             current.Hashes = new ulong[current.Entries.Count];
-            current.Counts = new Dictionary<ulong, int>();
+            current.Counts = new Dictionary<ulong, int>(t.ItemsMatched ? current.Entries.Count : 0);
 
             int previous = phase - 1;
             while (previous >= 0 && items[previous] == null) previous--;
@@ -1048,13 +1068,24 @@ namespace JavaHeapDumpTool
                 Dictionary<ulong, int> a = IndexOf(first, wanted), b = IndexOf(last, wanted);
                 SuspectContentGroup group = GroupOf(t.States[end], origin);
                 List<Example> changed = new List<Example>();
-                foreach (ulong hash in wanted)
+                List<ulong> kept = new List<ulong>(wanted);
+                ulong[] before = new ulong[kept.Count], after = new ulong[kept.Count];
+                for (int from = 0; from < kept.Count && !OutOfTime; )
                 {
-                    if (OutOfTime) break;
-                    group.ComparedValues++;
-                    if (_phases[origin].View.Fingerprint(first.ContentOf(a[hash])) == _phases[end].View.Fingerprint(last.ContentOf(b[hash]))) continue;
-                    group.ChangedValues++;
-                    KeepSmallest(changed, new Example { Text = last.View.Label(last.Entries[b[hash]].Key, last.KeyName).Text, Hash = hash, Index = b[hash] }, 1);
+                    int start = from, stop = Math.Min(kept.Count, start + 10000);
+                    ForEachPhase(delegate(int p)
+                    {
+                        if (p == origin) for (int i = start; i < stop; i++) before[i] = _phases[p].View.Fingerprint(first.ContentOf(a[kept[i]]));
+                        if (p == end) for (int i = start; i < stop; i++) after[i] = _phases[p].View.Fingerprint(last.ContentOf(b[kept[i]]));
+                    });
+                    for (; from < stop; from++)
+                    {
+                        group.ComparedValues++;
+                        if (before[from] == after[from]) continue;
+                        group.ChangedValues++;
+                        int at = b[kept[from]];
+                        KeepSmallest(changed, new Example { Text = last.View.Label(last.Entries[at].Key, last.KeyName).Text, Hash = kept[from], Index = at }, 1);
+                    }
                 }
                 if (changed.Count == 0) continue;
                 followed[origin] = changed[0];
@@ -1265,7 +1296,7 @@ namespace JavaHeapDumpTool
                     : origin == _last ? PhaseName(_last) + " で新規"
                     : PhaseName(origin) + " から残存" + (changed ? "・値が変化" : "");
                 if (_first == _last) row.Status = "";
-                if (keyless) row.Name = "(キーなし)";
+                if (keyless) row.Name = "（キーなし）";
                 t.Samples.Add(row);
             }
         }
@@ -1386,14 +1417,14 @@ namespace JavaHeapDumpTool
             foreach (TimeSeriesClassRow row in _report.LeakSuspects)
                 if (row.ClassName == t.ItemType)
                 {
-                    string text = string.Format(CultureInfo.InvariantCulture, "本体 容疑{0}位 (スコア {1})", row.Rank, row.LeakScore);
+                    string text = SuspectRank(row);
                     if (!t.Evidence.Contains(text)) t.Evidence.Add(text);
                 }
             if (_report.JhatResult == null || !_report.JhatResult.HasData) return;
             JhatSnapshot[] snapshots = { _report.JhatResult.Before, _report.JhatResult.During, _report.JhatResult.After };
             List<string> counts = new List<string>();
-            foreach (JhatSnapshot s in snapshots) if (s != null) counts.Add(SuspectDeepDiveResult.Number(s.CountOf(t.ItemType)));
-            t.Evidence.Add("jhat " + HeapContentInspector.SimpleName(t.ItemType) + " " + string.Join("→", counts.ToArray()) + "件");
+            foreach (JhatSnapshot s in snapshots) if (s != null) counts.Add(SuspectDeepDiveResult.Number(s.StatsOf(t.ItemType).Count));
+            t.Evidence.Add("jhat の " + HeapContentInspector.SimpleName(t.ItemType) + " " + string.Join(" → ", counts.ToArray()) + " 件");
         }
 
         private void AddTargetNotes(SuspectTarget t, Candidate c)
@@ -1402,18 +1433,18 @@ namespace JavaHeapDumpTool
             {
                 if (c.At[p] == null) continue;
                 if (c.At[p].Copies > 1 && c.Kind == "static")
-                    t.Notes.Add(string.Format(CultureInfo.InvariantCulture, "{0} では同名クラスが {1} 個ロードされています（ClassLoader 重複の可能性）。件数の多い方を表示しています。",
+                    t.Notes.Add(string.Format(CultureInfo.InvariantCulture, "{0} では、同じ名前のクラスが {1} 個ロードされています（ClassLoader が重複している可能性があります）。件数の多いほうを表示しています。",
                         PhaseName(p), c.At[p].Copies));
                 else if (c.At[p].Copies > 1 && c.Kind == "instance")
-                    t.Notes.Add(string.Format(CultureInfo.InvariantCulture, "{0} では同じクラスのインスタンスが {1} 個あります。同じ文字列設定を持つもの、なければ件数の多いものを表示しています。",
+                    t.Notes.Add(string.Format(CultureInfo.InvariantCulture, "{0} では、同じクラスのインスタンスが {1} 個あります。同じ文字列の設定を持つもの、なければ件数の多いものを表示しています。",
                         PhaseName(p), SuspectDeepDiveResult.Number(c.At[p].Copies)));
                 if (t.States[p].SizeTruncated)
-                    t.Notes.Add(PhaseName(p) + " の容量は、到達できるオブジェクトが " + SuspectDeepDiveResult.Number(_options.MaxReachableObjects) + " 個を超えるため途中までの値です。");
+                    t.Notes.Add(PhaseName(p) + " の容量は、到達できるオブジェクトが " + SuspectDeepDiveResult.Number(_options.MaxReachableObjects) + " 個を超えるため、途中までの値です。");
             }
             if (!_options.HideValues && HeapContentInspector.IsSecretName(FieldName(t.Member, t.Path)))
-                t.Notes.Add("名前が機密情報を示すため、中身は種類と長さだけを表示しています。");
+                t.Notes.Add("名前から機密情報と考えられるため、値の種類と長さだけを表示しています。");
             if (!t.ItemsMatched)
-                t.Notes.Add("要素が " + SuspectDeepDiveResult.Number(_options.MaxEntries) + " 件を超えるため、1件ずつの照合は行わず、件数と先頭 100,000 件の種類だけを表示しています。");
+                t.Notes.Add("要素が " + SuspectDeepDiveResult.Number(_options.MaxEntries) + " 件を超えるため、1 件ずつの照合は行わず、件数と、先頭 100,000 件の種類だけを表示しています。");
         }
 
         private void WriteHeadline(SuspectTarget t, Candidate c)
@@ -1436,8 +1467,11 @@ namespace JavaHeapDumpTool
             if (!first.IsCollection && !last.IsCollection)
             {
                 bool same = first.ValueText == last.ValueText && first.Bytes == last.Bytes;
-                t.Headline = same ? "前後とも同じ大きさの " + (last.ValueText.Length == 0 ? "値" : last.ValueText) + " を保持しています (" + last.SizeText + ")。"
-                    : from + " の " + Shown(first) + " (" + first.SizeText + ") が、" + to + " では " + Shown(last) + " (" + last.SizeText + ") になっています。";
+                t.Headline = !last.HolderExists ? (first.HolderExists ? from + " の " + Shown(first) + "は、" + to + " には残っていません。"
+                        : "During の " + Shown(middle) + "は、" + to + " には残っていません。一時的な使用と考えられます。")
+                    : !first.HolderExists ? NotYet(t) + to + " では " + Shown(last) + "を保持しています。"
+                    : same ? "前後とも同じ大きさの " + last.ValueText + " を保持しています（" + last.SizeText + "）。"
+                    : from + " の " + Shown(first) + "が、" + to + " では " + Shown(last) + "になっています。";
                 t.Detail = "";
                 return;
             }
@@ -1450,20 +1484,20 @@ namespace JavaHeapDumpTool
                 else addedMiddle = g.Count;
             }
             if (!t.ItemsMatched)
-                t.Headline = from + " の " + SuspectDeepDiveResult.Number(first.Count) + unit + " が、" + to + " では " + now + " になっています。";
+                t.Headline = from + " の " + SuspectDeepDiveResult.Number(first.Count) + unit + "が、" + to + " では " + now + " になっています。";
             else if (last.Count == 0 && middle != null && middle.Count > first.Count)
-                t.Headline = "During で " + SuspectDeepDiveResult.Number(middle.Count) + unit + " (" + middle.SizeText + ") まで増えましたが、" + to + " では空です。一時的な使用です。";
+                t.Headline = "During で " + SuspectDeepDiveResult.Number(middle.Count) + unit + "（" + middle.SizeText + "）まで増えましたが、" + to +
+                    (last.HolderExists ? " では空です。" : " には残っていません。") + "一時的な使用と考えられます。";
             else if (last.Count == 0)
-                t.Headline = from + " の " + SuspectDeepDiveResult.Number(first.Count) + unit + " は、" + to + " ではすべてなくなっています。";
+                t.Headline = first.Count == 0 ? "前後とも空です。" : from + " の " + SuspectDeepDiveResult.Number(first.Count) + unit + "は、" + to + " ではすべてなくなっています。";
             else if (first.Count == 0)
-                t.Headline = from + (first.HolderExists ? " では空でしたが、" : t.Kind == "static" ? " では未ロードでしたが、" : " には存在しませんでしたが、") +
-                    to + " では " + kind + " が " + now + " 入ったままです。";
+                t.Headline = (first.HolderExists ? from + " では空でしたが、" : NotYet(t)) + to + " では " + kind + " が " + now + " 入ったままです。";
             else if (last.Count > first.Count)
                 t.Headline = (kept == first.Count ? from + " の " + SuspectDeepDiveResult.Number(kept) + unit + "が 1 件も消えずに残り、"
                     : from + " の " + SuspectDeepDiveResult.Number(first.Count) + unit + "のうち " + SuspectDeepDiveResult.Number(kept) + unit + "が残り、") +
                     kind + " が " + SuspectDeepDiveResult.Number(addedMiddle + addedLast) + unit + "加わって、" + to + " は " + now + " です。";
             else if (kept == last.Count && last.Count == first.Count)
-                t.Headline = from + " と同じ " + SuspectDeepDiveResult.Number(kept) + unit + "のデータが " + to + " にも残っています (" + last.SizeText + ")。";
+                t.Headline = from + " と同じ " + SuspectDeepDiveResult.Number(kept) + unit + "のデータが " + to + " にも残っています（" + last.SizeText + "）。";
             else if (last.Count == first.Count)
                 t.Headline = "件数は同じ " + SuspectDeepDiveResult.Number(last.Count) + unit + "ですが、" + SuspectDeepDiveResult.Number(last.Count - kept) + unit + "が入れ替わっています。";
             else
@@ -1486,9 +1520,14 @@ namespace JavaHeapDumpTool
             t.Detail = string.Join(" ", details.ToArray());
         }
 
+        private string NotYet(SuspectTarget t)
+        {
+            return PhaseName(_first) + (t.Kind == "static" ? " では未ロードでしたが、" : " には存在しませんでしたが、");
+        }
+
         private static string Shown(SuspectSnapshot s)
         {
-            return !s.HolderExists ? "未ロード" : s.IsCollection ? s.ValueText + " " + SuspectDeepDiveResult.Number(s.Count) + " 件" : s.ValueText;
+            return s.ValueText + (s.IsCollection ? " " + SuspectDeepDiveResult.Number(s.Count) + " 件" : "") + "（" + s.SizeText + "）";
         }
     }
 }

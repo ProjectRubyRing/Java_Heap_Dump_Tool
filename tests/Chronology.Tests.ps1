@@ -172,7 +172,7 @@ try {
     [IO.File]::WriteAllBytes((Join-Path $root 'old_after.hprof'), $raw)
     $r = Invoke-Case 'after-pair-hprof-use-header' @(@{path='after.hprof'},@{path='old_after.hprof'})
     Check ($r.beforeSnapshot.fileName -eq 'old_after.hprof' -and $r.retentionEvidenceSnapshot.fileName -eq 'after.hprof' -and
-        ($r.analysisNotes -join ' ') -like '*HPROF ヘッダーで確認*') 'undated After HPROFs still use the header, independent of manifest order'
+        ($r.analysisNotes -join ' ') -like '*HPROF ヘッダーで順序を確認*') 'undated After HPROFs still use the header, independent of manifest order'
     $earlyDump = 'heap_before_20261214_105900.hprof'
     $lateDump = 'heap_before_20261214_110000.hprof'
     Copy-Item -LiteralPath (Join-Path $fixture '01_before.hprof') -Destination (Join-Path $root $earlyDump)

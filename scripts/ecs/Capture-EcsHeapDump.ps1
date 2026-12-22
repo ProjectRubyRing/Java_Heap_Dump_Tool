@@ -98,10 +98,18 @@ function Invoke-AwsCli {
         $awsExit = $LASTEXITCODE
     }
     finally { $ErrorActionPreference = $savedEap }
-    if ($awsExit -ne 0) {
-        throw ("aws コマンド失敗 (ExitCode={0}): {1}" -f $awsExit, ($out -join "`n"))
+    # 警告 (stderr) が結果に混ざると、list-tasks の JSON を読めなくなる。
+    $text = New-Object System.Collections.Generic.List[string]
+    $messages = New-Object System.Collections.Generic.List[string]
+    foreach ($line in $out) {
+        if ($line -isnot [System.Management.Automation.ErrorRecord]) { $text.Add([string]$line) }
+        elseif (-not [string]::IsNullOrWhiteSpace($line.Exception.Message)) { $messages.Add($line.Exception.Message) }
     }
-    return ($out -join "`n")
+    if ($awsExit -ne 0) {
+        throw ("aws コマンド失敗 (ExitCode={0}): {1}" -f $awsExit, (($messages.ToArray() + $text.ToArray()) -join "`n"))
+    }
+    if ($messages.Count -gt 0) { Write-Warning ("aws: {0}" -f ($messages -join "`n")) }
+    return ($text -join "`n")
 }
 
 function ConvertTo-ShLiteral {

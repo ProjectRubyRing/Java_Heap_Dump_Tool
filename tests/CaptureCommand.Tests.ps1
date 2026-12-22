@@ -10,6 +10,7 @@ $mock = @{
     Calls = New-Object 'System.Collections.Generic.List[object]'
     Reply = 'success'
     Tasks = @()
+    Warning = ''
     Table = @(' num  #instances  #bytes class name (module)', '-----', ' 1: 1 16 example.Test', 'Total 1 16')
 }
 
@@ -22,6 +23,8 @@ function Assert-True($Value, [string]$Name) {
 Set-Item -Path Function:aws -Value ({
     $mock.Calls.Add(@($args))
     $global:LASTEXITCODE = 0
+    # A redirected stderr of a native program arrives as error records too, blank lines included.
+    if ($mock.Warning) { foreach ($line in '', $mock.Warning) { Write-Error -Exception (New-Object Exception($line)) -ErrorAction Continue } }
     if ($args[0] -eq 's3') { return }
     if ($args[1] -eq 'list-tasks') { return (@{ taskArns = $mock.Tasks } | ConvertTo-Json -Compress) }
     $command = [string]$args[[Array]::IndexOf($args, '--command') + 1]
@@ -76,6 +79,20 @@ try {
     & $entry @service -LocalOutputDir (Join-Path $work 'from service')
     $callArgs = $mock.Calls[1]
     Assert-True ($mock.Calls.Count -eq 2 -and $callArgs[[Array]::IndexOf($callArgs, '--task') + 1] -eq '0123456789abcdef') 'use the entire task ID of a single running task'
+
+    # A warning of the AWS CLI is shown, but is no part of its answer.
+    $mock.Warning = 'a newer version of the AWS CLI is available'
+    $mock.Calls.Clear()
+    $warned = Join-Path $work 'with warnings'
+    $shown = @()
+    & $entry @service -LocalOutputDir $warned -WarningVariable shown -WarningAction SilentlyContinue
+    Assert-True ($mock.Calls.Count -eq 2 -and @(Get-ChildItem -LiteralPath $warned -Filter '*_histogram.txt').Count -eq 1 -and
+        $shown.Count -eq 2 -and [string]$shown[0] -eq 'aws: a newer version of the AWS CLI is available') 'a warning on stderr does not spoil the task list or the histogram'
+    $mock.Reply = 'aws-failure'
+    $failure = ''
+    try { & $entry @service -LocalOutputDir $warned -WarningAction SilentlyContinue } catch { $failure = $_.Exception.Message }
+    Assert-True ($failure -match 'ExitCode=254\): a newer version') 'an error of the AWS CLI is reported without blank lines in front of it'
+    $mock.Warning = ''
 
     foreach ($case in @(
         @{ Reply = 'missing'; Pattern = '終了マーカー 0 件' },

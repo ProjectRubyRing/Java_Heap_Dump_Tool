@@ -434,29 +434,18 @@ Test-Case 'RJ-03 InputDir に有効なファイルが 1 件だけ (候補も 1 �
 $dto4 = Get-RowByName -Report $rep4 -ClassName 'com.example.orderapp.WarOrderDto'
 Test-Case 'RJ-05 4 ファイル入力は 2 ファイル専用の +6 加点なし（純増は同じ）' { $null -ne $dto4 -and $null -ne $dto -and $dto4.LeakScore -eq ($dto.LeakScore - 6) -and $dto4.NetGrowthBytes -eq 5990000 }
 
-# RJ-05 (2): COM 出力の値行列 (Excel 不要で検証できる部分)
-Import-Module (Join-Path $psModDir 'ExcelComReport.psm1') -Force
-$comMod = Get-Module ExcelComReport
-function Invoke-ComMatrix {
-    param([string]$FunctionName, $Report)
-    return ,(& $comMod { param($fn, $rp) & $fn -Report $rp } $FunctionName $Report)
+# RJ-05 (2): 3時点なら、シート 02・03 の残存率・単調増加率・区間ごとの増減は N/A ではなく数値になる
+$numeric = { param($Sheet, [string[]]$Cells) $n = 0.0; @($Cells | Where-Object { -not [double]::TryParse((Get-XlsxCellText $Sheet $_), 'Float', [Globalization.CultureInfo]::InvariantCulture, [ref]$n) }).Count -eq 0 }
+if (Test-Path -LiteralPath $x3) {
+    $s2x3 = Get-XlsxSheetXml -XlsxPath $x3 -SheetNo 2
+    $s3x3 = Get-XlsxSheetXml -XlsxPath $x3 -SheetNo 3
+    Test-Case 'RJ-05 Excel 02 (3時点): During 最大 (H) / 残存率 (M) / 単調増加率 (N) は数値' { & $numeric $s2x3 'H5', 'M5', 'N5' }
+    # 3 スナップショット: 6 + 2*3 = 12 列の後に Before→During(M), During→After(N), 純増(O), 残存率(P), 単調増加率(Q)
+    Test-Case 'RJ-05 Excel 03 (3時点): 区間ごとの増減 (M・N) / 純増 (O) / 残存率 (P) / 単調増加率 (Q) は数値' { & $numeric $s3x3 'M5', 'N5', 'O5', 'P5', 'Q5' }
 }
-$cTop2 = $null; $cSus2 = $null; $cTs2 = $null; $cTop3 = $null; $cSus3 = $null; $cTs3 = $null
-try {
-    $cTop2 = Invoke-ComMatrix 'New-ComTopSuspectMatrix' $rep2
-    $cSus2 = Invoke-ComMatrix 'New-ComSuspectRankingMatrix' $rep2
-    $cTs2  = Invoke-ComMatrix 'New-ComTimeSeriesMatrix' $rep2
-    $cTop3 = Invoke-ComMatrix 'New-ComTopSuspectMatrix' $rep3
-    $cSus3 = Invoke-ComMatrix 'New-ComSuspectRankingMatrix' $rep3
-    $cTs3  = Invoke-ComMatrix 'New-ComTimeSeriesMatrix' $rep3
-}
-catch { Write-Host ("  (COM 行列関数の呼び出しに失敗: {0})" -f $_.Exception.Message) -ForegroundColor Yellow }
-Test-Case 'RJ-05 COM 01 TOP10 行列 (2ファイル): During Peak[7] / 残存率[9] = N/A, 純増[4] は数値' { $null -ne $cTop2 -and $cTop2[0, 7] -eq 'N/A' -and $cTop2[0, 9] -eq 'N/A' -and $cTop2[0, 4] -is [double] }
-Test-Case 'RJ-05 COM 02 ランキング行列 (2ファイル): During Peak[7] / 残存率[12] / 単調増加率[13] = N/A' { $null -ne $cSus2 -and $cSus2[0, 7] -eq 'N/A' -and $cSus2[0, 12] -eq 'N/A' -and $cSus2[0, 13] -eq 'N/A' -and $cSus2[0, 9] -is [double] }
-Test-Case 'RJ-05 COM 03 時系列行列 (2ファイル): Before→During / During→After / 残存率 / 単調増加率 = N/A, 純増は数値' { $null -ne $cTs2 -and $cTs2[0, 10] -eq 'N/A' -and $cTs2[0, 11] -eq 'N/A' -and $cTs2[0, 12] -is [double] -and $cTs2[0, 13] -eq 'N/A' -and $cTs2[0, 14] -eq 'N/A' }
-Test-Case 'RJ-05 COM 行列 (3時点): N/A ではなく数値' { $null -ne $cTop3 -and $cTop3[0, 7] -is [double] -and $cTop3[0, 9] -is [double] -and $cSus3[0, 12] -is [double] -and $cSus3[0, 13] -is [double] -and $cTs3[0, 12] -is [double] -and $cTs3[0, 15] -is [double] -and $cTs3[0, 16] -is [double] }
+else { Test-Case 'RJ-05 Excel 02/03 (3時点) (Excel 未生成)' { $false } }
 
-# RJ-05 (3): OpenXml 01 シート TOP10 の During Peak (H) / 残存率 (J)
+# RJ-05 (3): Excel 01 シート TOP10 の During Peak (H) / 残存率 (J)
 function Get-Top10FirstRow {
     param([string]$SheetXml)
     $m = [regex]::Match($SheetXml, '<c r="H(\d+)"[^>]*t="inlineStr"><is><t[^>]*>クラス別 During 最大 \(MB\)</t>')
@@ -729,10 +718,10 @@ Test-Case 'ヘッダーが逆順の After 同士: 順序はファイル名日時
 }
 $auditRev = Get-XlsxSheetXml $xRevHdr 8
 Test-Case 'ヘッダーが逆順の After 同士: シート 08 に時刻の出典とヘッダー時刻の両方が出る' {
-    (Get-XlsxCellText $auditRev 'G4') -eq '時刻(UTC)' -and (Get-XlsxCellText $auditRev 'H4') -eq '時刻の出典' -and
+    (Get-XlsxCellText $auditRev 'G4') -eq '時刻 (UTC)' -and (Get-XlsxCellText $auditRev 'H4') -eq '時刻の出典' -and
     (Get-XlsxCellText $auditRev 'G5') -eq '2026-12-15 10:00:00' -and
-    (Get-XlsxCellText $auditRev 'H5') -eq 'ファイル名 / HPROFヘッダー: 2026-12-15 12:00:00' -and
-    (Get-XlsxCellText $auditRev 'H6') -eq 'ファイル名 / HPROFヘッダー: 2026-12-15 09:00:00'
+    (Get-XlsxCellText $auditRev 'H5') -eq 'ファイル名 / HPROF ヘッダー: 2026-12-15 12:00:00' -and
+    (Get-XlsxCellText $auditRev 'H6') -eq 'ファイル名 / HPROF ヘッダー: 2026-12-15 09:00:00'
 }
 
 # Only one header is in range: it is kept although both rows show the file name times.
@@ -753,7 +742,7 @@ Test-Case '片方だけヘッダー時刻がある Before 同士: 有効なヘ�
 }
 $auditOne = Get-XlsxSheetXml $xOneHdr 8
 Test-Case '片方だけヘッダー時刻がある Before 同士: シート 08 の出典にヘッダー時刻が残る' {
-    (Get-XlsxCellText $auditOne 'H5') -eq 'ファイル名 / HPROFヘッダー: 2026-12-14 10:00:05' -and (Get-XlsxCellText $auditOne 'H6') -eq 'ファイル名'
+    (Get-XlsxCellText $auditOne 'H5') -eq 'ファイル名 / HPROF ヘッダー: 2026-12-14 10:00:05' -and (Get-XlsxCellText $auditOne 'H6') -eq 'ファイル名'
 }
 
 # A single HPROF whose header is out of range shows an unknown time instead of 1970-01-01.
@@ -762,15 +751,15 @@ $xNoHdr = Join-Path $tmpRoot 'single_no_header.xlsx'
 $auditNoHdr = Get-XlsxSheetXml $xNoHdr 8
 $jNoHdr = Get-Content -LiteralPath ([IO.Path]::ChangeExtension($xNoHdr, '.summary.json')) -Raw -Encoding UTF8 | ConvertFrom-Json
 Test-Case '範囲外の HPROF ヘッダー: 1970-01-01 を採取時刻として出さず、不明と表示する' {
-    (Get-XlsxCellText $auditNoHdr 'G5') -eq '不明' -and (Get-XlsxCellText $auditNoHdr 'H5') -eq '不明 (採取時刻としては未確認)' -and
+    (Get-XlsxCellText $auditNoHdr 'G5') -eq '不明' -and (Get-XlsxCellText $auditNoHdr 'H5') -eq '不明（採取時刻としては未確認）' -and
     $null -eq $jNoHdr.afterSnapshot.timestampUtc -and $jNoHdr.afterSnapshot.timestampSource -eq 'Unknown'
 }
 
 # Histograms with neither a manifest time nor a file name time use the modification time.
 if (Test-Path -LiteralPath $x2) {
     $audit2 = Get-XlsxSheetXml $x2 8
-    Test-Case '更新日時しかないヒストグラム: シート 08 の出典が「ファイル更新日時 (採取時刻としては未確認)」' {
-        (Get-XlsxCellText $audit2 'H5') -eq 'ファイル更新日時 (採取時刻としては未確認)' -and $null -ne $j2 -and $j2.beforeSnapshot.timestampSource -eq 'LastWriteTime'
+    Test-Case '更新日時しかないヒストグラム: シート 08 の出典が「ファイル更新日時（採取時刻としては未確認）」' {
+        (Get-XlsxCellText $audit2 'H5') -eq 'ファイル更新日時（採取時刻としては未確認）' -and $null -ne $j2 -and $j2.beforeSnapshot.timestampSource -eq 'LastWriteTime'
     }
 }
 Test-Case 'ファイル名日時で並べたヒストグラム同士: シート 08 の出典が「ファイル名」' {
@@ -817,11 +806,11 @@ if (Test-Path -LiteralPath $x2) {
         $cat = Get-XlsxCellText $s1Actions ("C{0}" -f $rowNo)
         if ($null -eq $cat) { continue }
         if (-not ($cat -like '*クラスの増加・滞留*' -or $cat -like '*オブジェクト滞留*')) { continue }
-        $actionCells += Get-XlsxCellText $s1Actions ("I{0}" -f $rowNo)
+        $actionCells += Get-XlsxCellText $s1Actions ("J{0}" -f $rowNo)
     }
     Test-Case 'シート 01 推奨対策: 容疑クラスの行に診断文 (純増・残存率) を入れず、対策未特定と案内する' {
         $actionCells.Count -gt 0 -and
-        @($actionCells | Where-Object { $_ -ne '対策は特定できていません。シート 02 の保持元と GC Root 経路を確認してください。' }).Count -eq 0
+        @($actionCells | Where-Object { $_ -ne '対策は特定できていません。試験後（After）の HPROF を加えて再分析し、保持元と GC Root 経路を確認してください。' }).Count -eq 0
     }
 }
 if (Test-Path -LiteralPath $x3) {

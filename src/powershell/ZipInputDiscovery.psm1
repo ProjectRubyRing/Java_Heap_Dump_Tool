@@ -1,6 +1,7 @@
 ﻿#Requires -Version 5.1
 Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'SnapshotFileName.ps1')
+. (Join-Path $PSScriptRoot 'DialogStyle.ps1')
 
 function Get-ZipSafeCount {
     param($Value)
@@ -618,7 +619,8 @@ function Find-ZipHeapDumpTargets {
                     @{ Expression = { $_.PhaseRank } }, `
                     @{ Expression = { $_.SourceTypeRank } }, `
                     @{ Expression = { $_.TimestampUtc } }, `
-                    @{ Expression = { $_.FileName } })
+                    @{ Expression = { $_.FileName } }, `
+                    @{ Expression = { $_.UniqueEntryKey } })
 
                 $enrichedItems = New-Object 'System.Collections.Generic.List[object]'
                 $hprofCount = 0
@@ -919,17 +921,20 @@ function New-ZipTargetSelectionForm {
     $pnlHeader.Dock = [System.Windows.Forms.DockStyle]::Top
     $pnlHeader.Height = 56
     $pnlHeader.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 4)
+    $pnlHeader.BackColor = Get-DialogColor 'Ink'
 
     $lblZip = New-Object System.Windows.Forms.Label
     $lblZip.Text = ('ZIP ファイル: {0}' -f $DiscoveryResult.ZipFileName)
     $lblZip.Font = New-Object System.Drawing.Font('Meiryo UI', 9.5, [System.Drawing.FontStyle]::Bold)
+    $lblZip.ForeColor = Get-DialogColor 'White'
+    $lblZip.UseMnemonic = $false
     $lblZip.AutoSize = $true
     $lblZip.Location = New-Object System.Drawing.Point(12, 8)
     $toolTip.SetToolTip($lblZip, $DiscoveryResult.ZipPath)
 
     $lblInfo = New-Object System.Windows.Forms.Label
     $lblInfo.Text = ('検出結果: {0} フォルダ / {1} ファイル  (解析したいファイルにチェックを入れて「解析開始」をクリックしてください)' -f (Get-ZipSafeCount $groups), (Get-ZipSafeCount $allItems))
-    $lblInfo.ForeColor = [System.Drawing.Color]::DimGray
+    $lblInfo.ForeColor = Get-DialogColor 'Light'
     $lblInfo.AutoSize = $true
     $lblInfo.Location = New-Object System.Drawing.Point(12, 32)
 
@@ -1014,6 +1019,7 @@ function New-ZipTargetSelectionForm {
     $pnlBottom.Dock = [System.Windows.Forms.DockStyle]::Bottom
     $pnlBottom.Height = 56
     $pnlBottom.Padding = New-Object System.Windows.Forms.Padding(12, 8, 12, 8)
+    $pnlBottom.BackColor = Get-DialogColor 'Soft'
 
     $lblSummary = New-Object System.Windows.Forms.Label
     $lblSummary.AutoSize = $false
@@ -1029,11 +1035,12 @@ function New-ZipTargetSelectionForm {
     $btnOk.Anchor = [System.Windows.Forms.AnchorStyles]::None
     $btnOk.Margin = New-Object System.Windows.Forms.Padding(4, 0, 4, 0)
     $btnOk.DialogResult = [System.Windows.Forms.DialogResult]::OK
-    # 処理開始ボタンは常時有効にし、目立つ紺色にする。未選択のままクリックされた
+    # 処理開始ボタンは常時有効にし、ヘッダーと同じ濃い色で目立たせる。未選択のままクリックされた
     # 場合は、FormClosing の検証で閉じずにサマリー欄の注意表示で知らせる
     # (従来は 0 件選択時にボタンを無効化していた)
-    $btnOk.BackColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
-    $btnOk.ForeColor = [System.Drawing.Color]::White
+    $btnOk.BackColor = Get-DialogColor 'Ink'
+    $btnOk.ForeColor = Get-DialogColor 'White'
+    $btnOk.Font = New-Object System.Drawing.Font('Meiryo UI', 9, [System.Drawing.FontStyle]::Bold)
     $btnOk.UseVisualStyleBackColor = $false
     $toolTip.SetToolTip($btnOk, 'クリックすると選択内容を検証し、問題がなければ解析を開始します。未選択の場合はダイアログを開いたまま注意を表示します。')
 
@@ -1098,8 +1105,7 @@ function New-ZipTargetSelectionForm {
         }
         $cnt = Get-ZipSafeCount $checked
         if ($cnt -eq 0) {
-            $st.SummaryLabel.Text = '解析対象を 1 件以上選択してください'
-            $st.SummaryLabel.ForeColor = [System.Drawing.Color]::Firebrick
+            Set-DialogStatus -Label $st.SummaryLabel -Text '解析対象を 1 件以上選択してください。' -State Problem -ProblemFont $st.OkButton.Font
             # 「解析開始」ボタンは常時有効に保つ (クリック時に FormClosing で検証する)
             return
         }
@@ -1150,21 +1156,18 @@ function New-ZipTargetSelectionForm {
         if ($isDatedTriplePreview) {
             $msg += '  [3時点比較 (ファイル名の日時順)]'
         }
+        $status = 'Ok'
         if ((Get-ZipSafeCount $folderSet) -gt 1) {
+            $status = 'Problem'
             try {
                 Assert-ZipSingleCaptureGroup -SelectedTargets @($checked | ForEach-Object { $_.Tag })
-                $msg += '  ※ フォルダをまたぐ比較は参考差分のみです。リーク判定は保留します。'
-                $st.SummaryLabel.ForeColor = [System.Drawing.Color]::DarkOrange
+                $msg += '  ※ 異なるフォルダどうしの比較は参考用です。リークの判定は保留します。'
             }
             catch {
                 $msg += '  ※ ' + $_.Exception.Message
-                $st.SummaryLabel.ForeColor = [System.Drawing.Color]::Firebrick
             }
         }
-        else {
-            $st.SummaryLabel.ForeColor = [System.Drawing.Color]::FromArgb(31, 78, 121)
-        }
-        $st.SummaryLabel.Text = $msg
+        Set-DialogStatus -Label $st.SummaryLabel -Text $msg -State $status -ProblemFont $st.OkButton.Font
         $st.OkButton.Enabled = $true
     }
 

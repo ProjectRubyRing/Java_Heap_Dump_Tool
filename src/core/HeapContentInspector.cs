@@ -53,29 +53,131 @@ namespace JavaHeapDumpTool
         public bool Truncated;
         // class name -> { objects, bytes }
         public readonly Dictionary<string, long[]> Types = new Dictionary<string, long[]>(StringComparer.Ordinal);
+
+        public long[] TypeOf(string className)
+        {
+            long[] type;
+            if (!Types.TryGetValue(className, out type)) Types.Add(className, type = new long[2]);
+            return type;
+        }
     }
 
-    // A set of object IDs. HotSpot IDs are addresses that are multiples of 8, so that one bit for each
-    // address needs a fraction of the memory of a hash set.
-    internal sealed class HeapIdSet
+    // The objects that a walk has found and those that it still has to visit. HotSpot IDs are addresses
+    // that are multiples of 8, so that two bits for each address need a fraction of the memory of a hash
+    // set. The pages are visited in ascending order: the file is read almost sequentially, and an object
+    // that is found further on is visited in the same sweep.
+    internal sealed class HeapFrontier
     {
-        private readonly Dictionary<ulong, ulong[]> _pages = new Dictionary<ulong, ulong[]>();
-        private ulong _key;
-        private ulong[] _page;
-
-        public bool Add(long id)
+        private sealed class Page
         {
+            public ulong Key;
+            public bool Queued;
+            // For 32,768 addresses: found (even index), not yet visited (odd index)
+            public readonly ulong[] Bits = new ulong[1024];
+        }
+
+        private const int Recent = 64;
+        private readonly Dictionary<ulong, Page> _pages = new Dictionary<ulong, Page>();
+        // References jump between a few areas of the heap (nodes, keys, values).
+        private readonly Page[] _recent = new Page[Recent];
+        private readonly List<Page> _sweep = new List<Page>(); // binary heap, smallest key first
+        private readonly List<Page> _later = new List<Page>(); // behind the current page: for the next sweep
+        private Page _current;
+        private int _word;
+        private bool _again;
+
+        // Objects in excluded are remembered, but not visited.
+        public void Add(long id, HashSet<long> excluded)
+        {
+            if (id == 0) return;
             ulong slot = (ulong)id >> 3 | (ulong)id << 61; // rotated: every ID has a bit of its own
-            if (_page == null || slot >> 15 != _key)
+            ulong key = slot >> 15;
+            Page page = _recent[(int)key & (Recent - 1)];
+            if (page == null || page.Key != key)
             {
-                _key = slot >> 15;
-                if (!_pages.TryGetValue(_key, out _page)) _pages.Add(_key, _page = new ulong[512]);
+                if (!_pages.TryGetValue(key, out page)) _pages.Add(key, page = new Page { Key = key });
+                _recent[(int)key & (Recent - 1)] = page;
             }
-            int bit = (int)(slot & 0x7FFF);
-            ulong mask = 1UL << (bit & 63);
-            if ((_page[bit >> 6] & mask) != 0) return false;
-            _page[bit >> 6] |= mask;
-            return true;
+            int word = (int)(slot >> 6) & 511;
+            ulong bit = 1UL << (int)(slot & 63);
+            if ((page.Bits[2 * word] & bit) != 0) return;
+            page.Bits[2 * word] |= bit;
+            if (excluded != null && excluded.Contains(id)) return;
+            page.Bits[2 * word + 1] |= bit;
+            if (page == _current) _again |= word < _word;
+            else if (!page.Queued)
+            {
+                page.Queued = true;
+                if (_current == null || key > _current.Key) Push(page); else _later.Add(page);
+            }
+        }
+
+        // The next object to visit, or 0.
+        public long Next()
+        {
+            while (true)
+            {
+                if (_current != null)
+                {
+                    ulong[] bits = _current.Bits;
+                    for (; _word < 512; _word++)
+                    {
+                        ulong open = bits[2 * _word + 1];
+                        if (open == 0) continue;
+                        ulong lowest = open & (~open + 1);
+                        bits[2 * _word + 1] = open ^ lowest;
+                        ulong slot = _current.Key << 15 | (ulong)(uint)_word << 6 | (ulong)(uint)BitIndex[(int)(unchecked(lowest * DeBruijn) >> 58)];
+                        return (long)(slot << 3 | slot >> 61);
+                    }
+                    _word = 0;
+                    if (_again) { _again = false; continue; }
+                    _current.Queued = false;
+                    _current = null;
+                }
+                if (_sweep.Count == 0)
+                {
+                    foreach (Page page in _later) Push(page);
+                    _later.Clear();
+                    if (_sweep.Count == 0) return 0;
+                }
+                _current = Pop();
+            }
+        }
+
+        private const ulong DeBruijn = 0x03F79D71B4CB0A89UL;
+        private static readonly byte[] BitIndex = CreateBitIndex();
+
+        private static byte[] CreateBitIndex()
+        {
+            byte[] index = new byte[64];
+            for (int i = 0; i < 64; i++) index[(int)(unchecked((1UL << i) * DeBruijn) >> 58)] = (byte)i;
+            return index;
+        }
+
+        private void Push(Page page)
+        {
+            int at = _sweep.Count;
+            _sweep.Add(page);
+            while (at > 0 && _sweep[(at - 1) / 2].Key > page.Key) { _sweep[at] = _sweep[(at - 1) / 2]; at = (at - 1) / 2; }
+            _sweep[at] = page;
+        }
+
+        private Page Pop()
+        {
+            Page first = _sweep[0], last = _sweep[_sweep.Count - 1];
+            _sweep.RemoveAt(_sweep.Count - 1);
+            int at = 0, count = _sweep.Count;
+            if (count == 0) return first;
+            while (2 * at + 1 < count)
+            {
+                int child = 2 * at + 1;
+                if (child + 1 < count && _sweep[child + 1].Key < _sweep[child].Key) child++;
+                if (_sweep[child].Key >= last.Key) break;
+                _sweep[at] = _sweep[child];
+                at = child;
+            }
+            _sweep[at] = last;
+            return first;
         }
     }
 
@@ -332,19 +434,13 @@ namespace JavaHeapDumpTool
                         break;
                     }
                 case HeapStorage.SkipList:
+                case HeapStorage.Linked:
+                    foreach (HeapEntry entry in Chain(c))
                     {
-                        HeapObject index = _heap.Get(_heap.Ref(c.Inner, shape.Data));
-                        for (HeapObject down = index; down != null; down = _heap.Get(_heap.Ref(down, "down"))) index = down;
-                        HeapObject node = _heap.Get(_heap.Ref(index, "node"));
-                        while (node != null && entries.Count < limit)
-                        {
-                            long key = _heap.Ref(node, "key");
-                            long value = _heap.Ref(node, _heap.HasRef(node, "val") ? "val" : "value");
-                            if (key != 0 && value != 0) entries.Add(new HeapEntry { Key = key, Value = value });
-                            node = _heap.Get(_heap.Ref(node, "next"));
-                        }
-                        break;
+                        entries.Add(entry);
+                        if (entries.Count == limit) break;
                     }
+                    break;
                 case HeapStorage.Alternating:
                     {
                         HeapObject table = ArrayOf(c);
@@ -393,22 +489,43 @@ namespace JavaHeapDumpTool
                         for (int i = 0; i < limit; i++) entries.Add(new HeapEntry { Key = ids[(head + i) % ids.Length] });
                         break;
                     }
-                case HeapStorage.Linked:
-                    {
-                        HeapObject node = _heap.Get(_heap.Ref(c.Inner, shape.Data));
-                        while (node != null && entries.Count < limit)
-                        {
-                            long item = _heap.Ref(node, shape.Key), next = _heap.Ref(node, "next");
-                            if (item != 0 && item != node.Id) entries.Add(new HeapEntry { Key = item });
-                            if (next == node.Id) break;
-                            node = _heap.Get(next);
-                        }
-                        break;
-                    }
             }
             if (c.IsMap || !shape.IsMap) return entries;
             for (int i = 0; i < entries.Count; i++) entries[i] = new HeapEntry { Key = entries[i].Key }; // a set backed by a map
             return entries;
+        }
+
+        // A skip list and a linked queue are read node by node.
+        private IEnumerable<HeapEntry> Chain(HeapContainer c)
+        {
+            HeapObject node = _heap.Get(_heap.Ref(c.Inner, c.Shape.Data));
+            if (c.Shape.Storage == HeapStorage.SkipList)
+            {
+                HeapObject index = node;
+                for (HeapObject down = index; down != null; down = _heap.Get(_heap.Ref(down, "down"))) index = down;
+                for (node = _heap.Get(_heap.Ref(index, "node")); node != null; node = _heap.Get(_heap.Ref(node, "next")))
+                {
+                    long key = _heap.Ref(node, "key"), value = _heap.Ref(node, _heap.HasRef(node, "val") ? "val" : "value");
+                    if (key != 0 && value != 0) yield return new HeapEntry { Key = key, Value = value };
+                }
+                yield break;
+            }
+            while (node != null)
+            {
+                long item = _heap.Ref(node, c.Shape.Key), next = _heap.Ref(node, "next");
+                if (item != 0 && item != node.Id) yield return new HeapEntry { Key = item };
+                node = next == node.Id ? null : _heap.Get(next);
+            }
+        }
+
+        // Counts the items of a collection that does not store its size, without keeping them.
+        public long CountEntries(HeapContainer c, int limit)
+        {
+            if (c.Count >= 0) return c.Count;
+            if (c.Shape.Storage != HeapStorage.SkipList && c.Shape.Storage != HeapStorage.Linked) return ReadEntries(c, limit).Count;
+            int count = 0;
+            foreach (HeapEntry entry in Chain(c)) if (++count == limit) break;
+            return count;
         }
 
         private static void AddRef(List<long> list, long id)
@@ -602,45 +719,36 @@ namespace JavaHeapDumpTool
                         if (s.Type == HeapObjectReader.TypeObject && s.Bits != 0) _staticTargets.Add(s.Bits);
             }
             HeapReachable result = new HeapReachable();
-            HeapIdSet seen = new HeapIdSet();
-            List<long> layer = new List<long>();
-            foreach (long id in roots) if (id != 0 && seen.Add(id)) layer.Add(id);
-            while (layer.Count > 0)
+            HeapFrontier frontier = new HeapFrontier();
+            foreach (long id in roots) frontier.Add(id, null);
+            HeapVisit visit = new HeapVisit();
+            long[][] primitives = new long[HeapObjectReader.TypeLong + 1][];
+            for (long id = frontier.Next(); id != 0; id = frontier.Next())
             {
-                layer.Sort();
-                List<long> next = new List<long>();
-                foreach (long id in layer)
+                if (!_heap.Visit(id, ref visit)) continue;
+                if (result.Objects >= maxObjects) { result.Truncated = true; break; }
+                result.Objects++;
+                result.Bytes += visit.Bytes;
+                HeapClass c = visit.Class;
+                long[] tally = c != null ? c.Tally : primitives[visit.ElementType];
+                if (c != null && c.TallyOf != result)
                 {
-                    HeapObject o = _heap.Get(id);
-                    if (o == null || o.Kind == HeapObjectKind.Class || (o.Class != null && (_heap.IsA(o.Class, "java.lang.ClassLoader") || _heap.IsA(o.Class, "java.lang.Thread")))) continue;
-                    if (result.Objects >= maxObjects) { result.Truncated = true; return result; }
-                    long size = _heap.ShallowSize(o);
-                    result.Objects++;
-                    result.Bytes += size;
-                    long[] type;
-                    if (!result.Types.TryGetValue(o.ClassName, out type)) result.Types.Add(o.ClassName, type = new long[2]);
-                    type[0]++;
-                    type[1] += size;
-                    if (o.Kind == HeapObjectKind.ObjectArray)
-                    {
-                        foreach (long child in _heap.Refs(o, 0, o.Length)) Reach(next, seen, child);
-                    }
-                    else if (o.Kind == HeapObjectKind.Instance && o.Class != null)
-                    {
-                        bool weak = _heap.IsA(o.Class, "java.lang.ref.WeakReference") || _heap.IsA(o.Class, "java.lang.ref.SoftReference") ||
-                            _heap.IsA(o.Class, "java.lang.ref.PhantomReference");
-                        foreach (HeapField f in _heap.FieldsOf(o.Class))
-                            if (f.Type == HeapObjectReader.TypeObject && !(weak && f.Name == "referent")) Reach(next, seen, _heap.RefAt(o, f));
-                    }
+                    c.TallyOf = result;
+                    c.Tally = tally = result.TypeOf(c.Name);
                 }
-                layer = next;
+                else if (tally == null)
+                {
+                    primitives[visit.ElementType] = tally = result.TypeOf(visit.ElementType == 0 ? "<unknown>" : HeapObjectReader.PrimitiveName(visit.ElementType) + "[]");
+                }
+                tally[0]++;
+                tally[1] += visit.Bytes;
+                do
+                {
+                    for (int i = 0; i < visit.ReferenceCount; i++) frontier.Add(visit.References[i], _staticTargets);
+                }
+                while (_heap.MoreReferences(ref visit));
             }
             return result;
-        }
-
-        private void Reach(List<long> next, HeapIdSet seen, long id)
-        {
-            if (id != 0 && !_staticTargets.Contains(id) && seen.Add(id)) next.Add(id);
         }
 
         // =====================================================================
@@ -707,7 +815,9 @@ namespace JavaHeapDumpTool
 
         private static string MaskParts(string text)
         {
-            text = UrlPasswordRegex.Replace(InlineSecretRegex.Replace(text, "$1***"), "$1***@");
+            // Most keys are short and have no separator.
+            if (text.IndexOf(':') >= 0 || text.IndexOf('=') >= 0) text = UrlPasswordRegex.Replace(InlineSecretRegex.Replace(text, "$1***"), "$1***@");
+            if (text.Length < 16) return text;
             return TokenRegex.Replace(text, delegate(Match m) { return LooksGenerated(m.Value) ? m.Value.Substring(0, 4) + "***" : m.Value; });
         }
 
@@ -796,7 +906,7 @@ namespace JavaHeapDumpTool
         private bool CountItems(HeapContainer container)
         {
             if (container.Count >= 0) return false;
-            container.Count = ReadEntries(container, CountLimit).Count;
+            container.Count = CountEntries(container, CountLimit);
             return container.Count == CountLimit;
         }
 
@@ -913,7 +1023,7 @@ namespace JavaHeapDumpTool
             if (b[0] == 0x1F && b[1] == 0x8B) return " GZIP";
             if (b[0] == 0x89 && b[1] == 'P' && b[2] == 'N' && b[3] == 'G') return " PNG";
             if (b[0] == 0xFF && b[1] == 0xD8 && b[2] == 0xFF) return " JPEG";
-            if (b[0] == 0xAC && b[1] == 0xED) return " Javaシリアライズ";
+            if (b[0] == 0xAC && b[1] == 0xED) return " Java シリアライズ";
             if (b[0] == '<' && b[1] == '?' && b[2] == 'x' && b[3] == 'm') return " XML";
             if (b[0] == '{' && (b[1] == '"' || b[1] == '\n' || b[1] == '\r')) return " JSON";
             return "";
@@ -1125,24 +1235,31 @@ namespace JavaHeapDumpTool
         // The business key of a list element, so that a changed element is still the same element.
         private HeapField IdentityField(HeapObject o)
         {
-            if (o.Kind != HeapObjectKind.Instance || o.Class == null || ClassClassifier.IsJdkClass(o.Class.Name)) return null;
-            HeapField best = null;
-            int rank = 0;
-            foreach (HeapField f in _heap.FieldsOf(o.Class))
+            if (o.Kind != HeapObjectKind.Instance || o.Class == null) return null;
+            foreach (HeapField f in o.Class.KeyFields ?? (o.Class.KeyFields = FindKeyFields(o.Class)))
             {
-                if (f.Type != HeapObjectReader.TypeObject) continue;
-                string n = f.Name.ToLowerInvariant();
-                int score = n == "id" || n == "uuid" || n == "key" ? 3
-                    : f.Name.EndsWith("Id", StringComparison.Ordinal) || f.Name.EndsWith("No", StringComparison.Ordinal) ||
-                      f.Name.EndsWith("Key", StringComparison.Ordinal) || f.Name.EndsWith("Code", StringComparison.Ordinal) ||
-                      f.Name.EndsWith("Number", StringComparison.Ordinal) ? 2 : n == "name" ? 1 : 0;
-                if (score <= rank) continue;
                 HeapObject value = _heap.Get(_heap.RefAt(o, f));
-                if (value == null || (value.ClassName != "java.lang.String" && Scalar(value) == null)) continue;
-                best = f;
-                rank = score;
+                if (value != null && (value.ClassName == "java.lang.String" || Scalar(value) != null)) return f;
             }
-            return best;
+            return null;
+        }
+
+        // Fields that can identify an object by their name, the most likely ones first.
+        private HeapField[] FindKeyFields(HeapClass c)
+        {
+            List<HeapField> found = new List<HeapField>();
+            if (ClassClassifier.IsJdkClass(c.Name)) return found.ToArray();
+            string[] suffixes = { "Id", "No", "Key", "Code", "Number" };
+            for (int rank = 3; rank > 0; rank--)
+                foreach (HeapField f in _heap.FieldsOf(c))
+                {
+                    if (f.Type != HeapObjectReader.TypeObject) continue;
+                    string n = f.Name.ToLowerInvariant();
+                    int score = n == "id" || n == "uuid" || n == "key" ? 3
+                        : Array.Exists(suffixes, delegate(string s) { return f.Name.EndsWith(s, StringComparison.Ordinal); }) ? 2 : n == "name" ? 1 : 0;
+                    if (score == rank) found.Add(f);
+                }
+            return found.ToArray();
         }
 
         // ORD-1024 -> ORD-#. Entries created by the same code share a pattern.
