@@ -45,6 +45,19 @@ namespace JavaHeapDumpTool
             if (mat != null) LinkSuspects(mat, report.SuspectDeepDive, locations);
         }
 
+        private static bool MatchesSuspect(SuspectTarget t, EclipseMatSuspectDetail d)
+        {
+            if (t.Kind != d.HolderKind || t.HolderClass != d.HolderClass) return false;
+            if (t.Kind != "instance") return t.Member == d.HolderMember;
+            if (t.Member == d.HolderMember || string.IsNullOrEmpty(d.HolderMember)) return true;
+            if (!string.IsNullOrEmpty(t.Member) || string.IsNullOrEmpty(t.Path)) return false;
+            string prefix = "." + d.HolderMember;
+            if (!t.Path.StartsWith(prefix, StringComparison.Ordinal)) return false;
+            if (t.Path.Length == prefix.Length) return true;
+            char next = t.Path[prefix.Length];
+            return next == '.' || next == '[';
+        }
+
         // From a suspect of MAT to what its holder contains.
         private static void LinkSuspects(MatFigureSheet mat, SuspectDeepDiveResult suspects, string[] locations)
         {
@@ -52,7 +65,7 @@ namespace JavaHeapDumpTool
                 for (int i = 0; i < suspects.Targets.Count; i++)
                 {
                     SuspectTarget t = suspects.Targets[i];
-                    if (t.Kind != cell.Suspect.HolderKind || t.HolderClass != cell.Suspect.HolderClass || t.Member != cell.Suspect.HolderMember) continue;
+                    if (!MatchesSuspect(t, cell.Suspect)) continue;
                     mat.Link(cell, (suspects.MeasuredPhases().Count > 1 ? "→ 中身の前後比較（容疑" : "→ 中身（容疑") + t.Rank.ToString(CultureInfo.InvariantCulture) + "）", locations[i]);
                     break;
                 }

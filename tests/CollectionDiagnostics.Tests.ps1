@@ -203,6 +203,7 @@ public static class CollectionHprofFixture
     }
 
     public const long LARGE_LATE_MAP = 0x7FFFFF;
+    public const long LARGE_AFTER_TINY = 0x9FFFFF;
 
     // fillers maps with 100 entries, then one map with 5,000 entries at the end of the dump.
     public static void WriteLimit(string path, int fillers)
@@ -211,6 +212,28 @@ public static class CollectionHprofFixture
         CommonClasses(w);
         for (int i = 0; i < fillers; i++) w.Instance(0x400000 + i, CLS_HASHMAP, MapTypes, new long[] { 100, 0 });
         w.Instance(LARGE_LATE_MAP, CLS_HASHMAP, MapTypes, new long[] { 5000, 0 });
+        w.Save(path);
+    }
+
+    // Many tiny ConcurrentHashMap / ArrayDeque / CopyOnWriteArrayList instances followed by one large map.
+    public static void WriteTinySpecialCollections(string path, int tinyChmCount)
+    {
+        Writer w = new Writer();
+        CommonClasses(w);
+        w.Class(CLS_HOLDER, "fixture/Holder", CLS_OBJECT, 0, None, new byte[0], new[] { "big" }, new[] { LARGE_AFTER_TINY });
+        w.StickyRoot(CLS_HOLDER);
+        long id = 0x500000;
+        for (int i = 0; i < tinyChmCount; i++)
+            w.Instance(id++, CLS_CHM, ChmTypes, new long[] { 1, 0, 0 });
+        for (int i = 0; i < 1000; i++)
+            w.Instance(id++, CLS_DEQUE, DequeTypes, new long[] { 0, 0, 1 });
+        for (int i = 0; i < 1000; i++)
+        {
+            long arrId = id++;
+            w.Instance(id++, CLS_COWAL, new[] { OBJ }, new long[] { arrId });
+            w.ObjArray(arrId, CLS_OBJ_ARR, Empty(1));
+        }
+        w.Instance(LARGE_AFTER_TINY, CLS_HASHMAP, MapTypes, new long[] { 600, 0 });
         w.Save(path);
     }
 }
@@ -320,6 +343,25 @@ try {
     $first = @($limited.OversizedCollections)[0]
     Check ($first.ObjectId -eq [CollectionHprofFixture]::LARGE_LATE_MAP -and $first.ElementCount -eq 5000) 'a large map dumped after 50,000 smaller candidates is kept'
     Check ((@($limited.Warnings) -join ' ') -like '*上限 50,000 件*1 件*') 'dropping candidates over the limit is reported as a warning'
+
+    # Regression: >50,000 tiny 1-entry CHM / ArrayDeque / COWAL instances must not trigger the 50,000 candidate overflow warning.
+    $tiny = Join-Path $work 'tiny-special.hprof'
+    [CollectionHprofFixture]::WriteTinySpecialCollections($tiny, 52000)
+    foreach ($mode in 'Full', 'Streaming') {
+        $defOpts = New-Object JavaHeapDumpTool.AnalysisOptions
+        $defOpts.Mode = $mode
+        $resTiny = (New-Object JavaHeapDumpTool.HprofAnalyzer($defOpts)).Analyze($tiny, 'After', $mode)
+        Check ((@($resTiny.Warnings) -join ' ') -notlike '*50,000*') "$mode ignores tiny 1-entry CHM/ArrayDeque/COWAL without overflow warning"
+        $foundBig = Get-ById $resTiny ([CollectionHprofFixture]::LARGE_AFTER_TINY)
+        Check ($foundBig.Count -eq 1 -and $foundBig[0].ElementCount -eq 600) "$mode still reports the 600-element map after 52,000 tiny special collections"
+    }
+
+    # Regression: Streaming mode honors MinCollectionElements (500 excludes all <=300 collections in sizes.hprof).
+    $stream500Opts = New-Object JavaHeapDumpTool.AnalysisOptions
+    $stream500Opts.Mode = 'Streaming'
+    $stream500Opts.MinCollectionElements = 500
+    $stream500 = (New-Object JavaHeapDumpTool.HprofAnalyzer($stream500Opts)).Analyze($sizes, 'After', 'Streaming500')
+    Check ($stream500.OversizedCollections.Count -eq 0) 'Streaming mode filters collections below MinCollectionElements'
 }
 finally {
     Remove-Item -LiteralPath $work -Recurse -Force

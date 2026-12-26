@@ -353,9 +353,16 @@ namespace JavaHeapDumpTool
             else if (shape.Storage == HeapStorage.Ring)
             {
                 long head, tail;
-                _heap.Number(c.Inner, "head", out head);
-                _heap.Number(c.Inner, "tail", out tail);
-                c.Count = c.Capacity <= 0 ? 0 : (tail - head + c.Capacity) % c.Capacity;
+                if (c.Capacity > 0 && _heap.Number(c.Inner, "head", out head) && _heap.Number(c.Inner, "tail", out tail) &&
+                    head >= 0 && tail >= 0 && head < c.Capacity && tail < c.Capacity)
+                {
+                    long diff = tail - head;
+                    c.Count = diff >= 0 ? diff : diff + c.Capacity;
+                }
+                else
+                {
+                    c.Count = 0;
+                }
             }
             else if (shape.Storage == HeapStorage.Pair)
             {
@@ -482,11 +489,13 @@ namespace JavaHeapDumpTool
                 case HeapStorage.Ring:
                     {
                         HeapObject array = ArrayOf(c);
-                        if (array == null) break;
+                        if (array == null || array.Length <= 0) break;
                         long head;
-                        _heap.Number(c.Inner, "head", out head);
+                        if (!_heap.Number(c.Inner, "head", out head) || head < 0 || head >= array.Length) break;
                         long[] ids = _heap.Refs(array, 0, array.Length);
-                        for (int i = 0; i < limit; i++) entries.Add(new HeapEntry { Key = ids[(head + i) % ids.Length] });
+                        if (ids.Length == 0) break;
+                        int n = Math.Min(limit, ids.Length);
+                        for (int i = 0; i < n; i++) entries.Add(new HeapEntry { Key = ids[(int)((head + i) % ids.Length)] });
                         break;
                     }
             }
@@ -498,23 +507,35 @@ namespace JavaHeapDumpTool
         // A skip list and a linked queue are read node by node.
         private IEnumerable<HeapEntry> Chain(HeapContainer c)
         {
+            const long maxSteps = 20000000;
             HeapObject node = _heap.Get(_heap.Ref(c.Inner, c.Shape.Data));
             if (c.Shape.Storage == HeapStorage.SkipList)
             {
                 HeapObject index = node;
-                for (HeapObject down = index; down != null; down = _heap.Get(_heap.Ref(down, "down"))) index = down;
-                for (node = _heap.Get(_heap.Ref(index, "node")); node != null; node = _heap.Get(_heap.Ref(node, "next")))
+                int downGuard = 0;
+                for (HeapObject down = index; down != null && ++downGuard < 64; )
+                {
+                    index = down;
+                    long downId = _heap.Ref(down, "down");
+                    if (downId == 0 || downId == down.Id) break;
+                    down = _heap.Get(downId);
+                }
+                long steps = 0;
+                for (node = _heap.Get(_heap.Ref(index, "node")); node != null && ++steps <= maxSteps; )
                 {
                     long key = _heap.Ref(node, "key"), value = _heap.Ref(node, _heap.HasRef(node, "val") ? "val" : "value");
                     if (key != 0 && value != 0) yield return new HeapEntry { Key = key, Value = value };
+                    long next = _heap.Ref(node, "next");
+                    node = next == 0 || next == node.Id ? null : _heap.Get(next);
                 }
                 yield break;
             }
-            while (node != null)
+            long linkedSteps = 0;
+            while (node != null && ++linkedSteps <= maxSteps)
             {
                 long item = _heap.Ref(node, c.Shape.Key), next = _heap.Ref(node, "next");
                 if (item != 0 && item != node.Id) yield return new HeapEntry { Key = item };
-                node = next == node.Id ? null : _heap.Get(next);
+                node = next == 0 || next == node.Id ? null : _heap.Get(next);
             }
         }
 
@@ -542,20 +563,51 @@ namespace JavaHeapDumpTool
         private void ReadChains(List<long> layer, HeapShape shape, int limit, List<HeapEntry> entries)
         {
             HashSet<long> resizeTables = null;
+            HashSet<long> seenNodes = null;
+            int depth = 0;
+            HeapClass cachedClass = null;
+            HeapField cachedKey = null, cachedVal = null, cachedNext = null;
+            bool cachedIsTreeBin = false, cachedIsReservation = false, cachedIsForwarding = false;
+            bool isConcurrent = shape.Storage == HeapStorage.ConcurrentTable;
+            bool isSegments = shape.Storage == HeapStorage.Segments;
+
             while (layer.Count > 0 && entries.Count < limit)
             {
                 layer.Sort();
+                depth++;
+                if (depth == 32 && seenNodes == null) seenNodes = new HashSet<long>();
                 List<long> next = new List<long>();
-                foreach (long id in layer)
+                for (int i = 0; i < layer.Count && entries.Count < limit; i++)
                 {
+                    long id = layer[i];
+                    if (seenNodes != null && !seenNodes.Add(id)) continue;
                     HeapObject node = _heap.Get(id);
-                    if (node == null || node.Kind != HeapObjectKind.Instance || entries.Count >= limit) continue;
-                    if (shape.Storage == HeapStorage.ConcurrentTable)
+                    if (node == null || node.Kind != HeapObjectKind.Instance || node.Class == null) continue;
+
+                    if (node.Class != cachedClass)
                     {
-                        string name = node.ClassName;
-                        if (name.EndsWith("$TreeBin", StringComparison.Ordinal)) { AddRef(next, _heap.Ref(node, "first")); continue; }
-                        if (name.EndsWith("$ReservationNode", StringComparison.Ordinal)) continue;
-                        if (name.EndsWith("$ForwardingNode", StringComparison.Ordinal))
+                        cachedClass = node.Class;
+                        cachedIsTreeBin = cachedIsReservation = cachedIsForwarding = false;
+                        if (isConcurrent)
+                        {
+                            string name = cachedClass.Name;
+                            cachedIsTreeBin = name.EndsWith("$TreeBin", StringComparison.Ordinal);
+                            cachedIsReservation = !cachedIsTreeBin && name.EndsWith("$ReservationNode", StringComparison.Ordinal);
+                            cachedIsForwarding = !cachedIsTreeBin && !cachedIsReservation && name.EndsWith("$ForwardingNode", StringComparison.Ordinal);
+                        }
+                        if (!cachedIsTreeBin && !cachedIsReservation && !cachedIsForwarding)
+                        {
+                            cachedKey = _heap.FindField(cachedClass, shape.Key, true) ?? _heap.FindField(cachedClass, "referent", true);
+                            cachedVal = _heap.FindField(cachedClass, shape.Value, true);
+                            cachedNext = _heap.FindField(cachedClass, "next", true);
+                        }
+                    }
+
+                    if (isConcurrent)
+                    {
+                        if (cachedIsTreeBin) { AddRef(next, _heap.Ref(node, "first")); continue; }
+                        if (cachedIsReservation) continue;
+                        if (cachedIsForwarding)
                         {
                             // The map was being resized: these buckets have moved to the next table.
                             long table = _heap.Ref(node, "nextTable");
@@ -564,10 +616,11 @@ namespace JavaHeapDumpTool
                             continue;
                         }
                     }
-                    long value = _heap.Ref(node, shape.Value);
-                    if (shape.Storage == HeapStorage.Segments) value = _heap.Ref(_heap.Get(value), "referent");
-                    entries.Add(new HeapEntry { Key = _heap.Ref(node, _heap.HasRef(node, shape.Key) ? shape.Key : "referent"), Value = value });
-                    AddRef(next, _heap.Ref(node, "next"));
+                    long value = _heap.RefAt(node, cachedVal);
+                    if (isSegments) value = _heap.Ref(_heap.Get(value), "referent");
+                    entries.Add(new HeapEntry { Key = _heap.RefAt(node, cachedKey), Value = value });
+                    long nextId = _heap.RefAt(node, cachedNext);
+                    if (nextId != 0 && nextId != id) next.Add(nextId);
                 }
                 layer = next;
             }
@@ -683,19 +736,32 @@ namespace JavaHeapDumpTool
             foreach (long threadId in _heap.Threads.Keys)
             {
                 HeapObject thread = _heap.Get(threadId);
+                if (thread == null) continue;
+                string threadName = null;
+                long threadNameId = 0;
+                bool resolvedName = false;
                 foreach (string field in new string[] { "threadLocals", "inheritableThreadLocals" })
                 {
                     HeapObject table = _heap.Get(_heap.Ref(_heap.Get(_heap.Ref(thread, field)), "table"));
                     if (table == null || table.Kind != HeapObjectKind.ObjectArray) continue;
                     foreach (long id in _heap.Refs(table, 0, table.Length))
                     {
+                        if (id == 0) continue;
                         HeapObject value = _heap.Get(_heap.Ref(_heap.Get(id), "value"));
                         if (value != null)
+                        {
+                            if (!resolvedName)
+                            {
+                                threadName = _heap.ThreadName(threadId);
+                                threadNameId = _heap.Ref(thread, "name");
+                                resolvedName = true;
+                            }
                             result.Add(new HeapThreadLocal
                             {
-                                ThreadName = _heap.ThreadName(threadId), ThreadNameId = _heap.Ref(thread, "name"),
+                                ThreadName = threadName, ThreadNameId = threadNameId,
                                 ValueId = value.Id, ValueClass = value.ClassName
                             });
+                        }
                     }
                 }
             }
@@ -782,28 +848,41 @@ namespace JavaHeapDumpTool
         // unlike in ORD20240101000012345.
         private static bool LooksGenerated(string text)
         {
-            if (text.Length < 16) return false;
-            int switches = 0, other = 0;
+            return LooksGenerated(text, 0, text.Length);
+        }
+
+        private static bool LooksGenerated(string text, int start, int len)
+        {
+            if (len < 16) return false;
+            int switches = 0, other = 0, longest = 0, run = 0;
             bool digit = false, any = false;
-            foreach (char c in text)
+            int end = start + len;
+            for (int i = start; i < end; i++)
             {
+                char c = text[i];
                 bool number = c >= '0' && c <= '9';
                 if (number || (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z'))
                 {
                     if (any && number != digit) switches++;
                     digit = number;
                     any = true;
+                    run++;
+                    if (run > longest) longest = run;
                 }
-                else if (c == '-' || c == '_' || c == '+' || c == '/' || c == '=' || c == '.') other++;
+                else if (c == '-' || c == '_' || c == '+' || c == '/' || c == '=' || c == '.')
+                {
+                    other++;
+                    run = 0;
+                }
                 else return false;
             }
-            int longest = 0, run = 0;
-            foreach (char c in text)
-            {
-                run = char.IsLetterOrDigit(c) ? run + 1 : 0;
-                longest = Math.Max(longest, run);
-            }
-            return switches >= 4 && longest >= 16 && other * 4 <= text.Length;
+            return switches >= 4 && longest >= 16 && other * 4 <= len;
+        }
+
+        private static bool IsTokenChar(char c)
+        {
+            return (c >= 'a' && c <= 'z') || (c >= 'A' && c <= 'Z') || (c >= '0' && c <= '9') ||
+                c == '_' || c == '+' || c == '/' || c == '=' || c == '.' || c == '-';
         }
 
         // password=..., "token":"...", Cookie: ... inside a longer text, and the password of a URL.
@@ -811,14 +890,31 @@ namespace JavaHeapDumpTool
             "((?:passw|passphrase|passcode|pwd|secret|token|credential|api[_-]?key|private[_-]?key|access[_-]?key|authorization|cookie|session[_-]?id|card[_-]?(?:number|no)|cvv)[a-z0-9_-]*[\"']?\\s*[:=]\\s*[\"']?)" +
             "((?:bearer|basic)\\s+)?[^\"',&;\\s}<>]+", RegexOptions.Compiled | RegexOptions.IgnoreCase | RegexOptions.CultureInvariant);
         private static readonly Regex UrlPasswordRegex = new Regex(@"(://[^/\s:@]*:)[^/\s@]+@", RegexOptions.Compiled);
-        private static readonly Regex TokenRegex = new Regex(@"[A-Za-z0-9_+/=.\-]{16,}", RegexOptions.Compiled);
 
         private static string MaskParts(string text)
         {
             // Most keys are short and have no separator.
             if (text.IndexOf(':') >= 0 || text.IndexOf('=') >= 0) text = UrlPasswordRegex.Replace(InlineSecretRegex.Replace(text, "$1***"), "$1***@");
             if (text.Length < 16) return text;
-            return TokenRegex.Replace(text, delegate(Match m) { return LooksGenerated(m.Value) ? m.Value.Substring(0, 4) + "***" : m.Value; });
+            StringBuilder sb = null;
+            int last = 0, i = 0, n = text.Length;
+            while (i < n)
+            {
+                while (i < n && !IsTokenChar(text[i])) i++;
+                int start = i;
+                while (i < n && IsTokenChar(text[i])) i++;
+                int len = i - start;
+                if (len >= 16 && LooksGenerated(text, start, len))
+                {
+                    if (sb == null) sb = new StringBuilder(n);
+                    if (start > last) sb.Append(text, last, start - last);
+                    sb.Append(text, start, 4).Append("***");
+                    last = i;
+                }
+            }
+            if (sb == null) return text;
+            if (last < n) sb.Append(text, last, n - last);
+            return sb.ToString();
         }
 
         // The key of a session or a token can be repeated inside its value.
@@ -838,13 +934,35 @@ namespace JavaHeapDumpTool
 
         private string ShowText(string text, string name, int length)
         {
-            string size = length.ToString("N0", CultureInfo.InvariantCulture) + "文字";
-            if (_hideValues) return "(" + size + ")";
-            if (IsSecretName(name) || IsAuthHeader(text)) return "***(" + size + ")";
-            StringBuilder sb = new StringBuilder();
-            bool generated = LooksGenerated(text), more = generated || length > text.Length;
+            if (_hideValues) return "(" + length.ToString("N0", CultureInfo.InvariantCulture) + "文字)";
+            bool isSecret = IsSecretName(name);
+            bool isAuth = !isSecret && IsAuthHeader(text);
+            bool generated = !isSecret && !isAuth && LooksGenerated(text, 0, text.Length);
+            return ShowTextCore(text, length, isSecret, isAuth, generated);
+        }
+
+        private string ShowTextCore(string text, int length, bool isSecret, bool isAuth, bool generated)
+        {
+            if (_hideValues) return "(" + length.ToString("N0", CultureInfo.InvariantCulture) + "文字)";
+            if (isSecret || isAuth) return "***(" + length.ToString("N0", CultureInfo.InvariantCulture) + "文字)";
+            bool more = generated || length > text.Length;
             if (!generated) text = MaskParts(text);
             int keep = Math.Min(text.Length, generated ? 4 : MaxText);
+            if (!more && keep == text.Length)
+            {
+                bool clean = true;
+                for (int i = 0; i < keep; i++)
+                {
+                    char c = text[i];
+                    if (c < 0x20 || c == 0x7F || (c >= 0x80 && c <= 0x9F) || (c >= 0xD800 && c <= 0xDFFF) || c >= '\uFFFE')
+                    {
+                        clean = false;
+                        break;
+                    }
+                }
+                if (clean) return text;
+            }
+            StringBuilder sb = new StringBuilder(keep + 16);
             for (int i = 0; i < keep; i++)
             {
                 char c = text[i];
@@ -855,7 +973,7 @@ namespace JavaHeapDumpTool
                 else if (char.IsControl(c) || char.IsSurrogate(c) || c >= '\uFFFE') sb.Append('·');
                 else sb.Append(c);
             }
-            if (more || keep < text.Length) sb.Append("…(").Append(size).Append(')');
+            if (more || keep < text.Length) sb.Append("…(").Append(length.ToString("N0", CultureInfo.InvariantCulture)).Append("文字)");
             return sb.ToString();
         }
 
@@ -885,8 +1003,10 @@ namespace JavaHeapDumpTool
             {
                 bool more = CountItems(container);
                 string count = "(" + container.Count.ToString("N0", CultureInfo.InvariantCulture) + (more ? "件以上)" : "件)");
-                return (o.Kind == HeapObjectKind.ObjectArray ? SimpleName(o.ClassName.Substring(0, o.ClassName.Length - 2)) +
-                    "[" + o.Length.ToString("N0", CultureInfo.InvariantCulture) + "]" : SimpleName(o.ClassName)) + count +
+                string arrName = o.ClassName;
+                string elemName = arrName.EndsWith("[]", StringComparison.Ordinal) ? arrName.Substring(0, arrName.Length - 2) : arrName;
+                return (o.Kind == HeapObjectKind.ObjectArray ? SimpleName(elemName) +
+                    "[" + o.Length.ToString("N0", CultureInfo.InvariantCulture) + "]" : SimpleName(arrName)) + count +
                     (depth > 0 ? Contents(container, depth - 1) : "");
             }
             if (depth <= 0 || o.Class == null) return SimpleName(o.ClassName);
@@ -1097,14 +1217,26 @@ namespace JavaHeapDumpTool
                 case "java.math.BigInteger":
                     {
                         HeapObject magnitude = _heap.Get(_heap.Ref(o, "mag"));
-                        if (magnitude == null || magnitude.Length > 1) return "BigInteger";
-                        long value = magnitude.Length == 0 ? 0 : HeapObjectReader.ReadBits(_heap.Bytes(magnitude, 0, 4), 0, HeapObjectReader.TypeInt) & 0xFFFFFFFFL;
+                        if (magnitude == null || magnitude.Kind != HeapObjectKind.PrimitiveArray ||
+                            magnitude.ElementType != HeapObjectReader.TypeInt || magnitude.Length < 0 || magnitude.Length > 1) return "BigInteger";
+                        long value = 0;
+                        if (magnitude.Length == 1)
+                        {
+                            byte[] rawMag = _heap.Bytes(magnitude, 0, 4);
+                            long rawBits;
+                            if (!HeapObjectReader.TryReadBits(rawMag, 0, HeapObjectReader.TypeInt, out rawBits)) return "BigInteger";
+                            value = rawBits & 0xFFFFFFFFL;
+                        }
                         return (NumberOf(o, "signum") * value).ToString(CultureInfo.InvariantCulture);
                     }
             }
             if (_heap.IsA(o.Class, "java.lang.Enum"))
                 return _heap.ReadString(_heap.Get(_heap.Ref(o, "name")), 100, out text, out length) ? text : SimpleName(o.Class.Name);
-            if (_heap.IsA(o.Class, "java.lang.Thread")) return "Thread \"" + ShowText(_heap.ThreadName(o.Id), null, _heap.ThreadName(o.Id).Length) + "\"";
+            if (_heap.IsA(o.Class, "java.lang.Thread"))
+            {
+                string threadName = _heap.ThreadName(o.Id);
+                return "Thread \"" + ShowText(threadName, null, threadName.Length) + "\"";
+            }
             if (_heap.IsA(o.Class, "java.lang.ClassLoader")) return SimpleName(o.Class.Name) + LoaderName(o);
             return null;
         }
@@ -1201,19 +1333,38 @@ namespace JavaHeapDumpTool
         public HeapLabel Label(long id, string name)
         {
             HeapLabel label = new HeapLabel();
-            HeapObject o = _heap.Get(id);
-            if (o == null)
+            if (id == 0)
             {
                 label.Text = label.Pattern = "null";
                 return label;
             }
             string text;
             int length;
-            if (o.ClassName == "java.lang.String" && _heap.ReadString(o, 65536, out text, out length))
+            bool isString;
+            if (_heap.TryReadStringById(id, 65536, out text, out length, out isString))
             {
+                bool isSecret = IsSecretName(name);
+                bool isAuth = IsAuthHeader(text);
+                bool generated = !isAuth && LooksGenerated(text, 0, text.Length);
                 label.Hash = HashText(HashSeed, text);
-                label.Text = ShowText(text, name, length);
-                label.Pattern = IsSecretName(name) ? name + " (伏せ字)" : Pattern(text);
+                label.Text = ShowTextCore(text, length, isSecret, isAuth, generated);
+                label.Pattern = isSecret ? name + " (伏せ字)" : PatternCore(text, isAuth, generated);
+                return label;
+            }
+            HeapObject o = _heap.Get(id);
+            if (o == null)
+            {
+                label.Text = label.Pattern = "null";
+                return label;
+            }
+            if (!isString && o.ClassName == "java.lang.String" && _heap.ReadString(o, 65536, out text, out length))
+            {
+                bool isSecret = IsSecretName(name);
+                bool isAuth = IsAuthHeader(text);
+                bool generated = !isAuth && LooksGenerated(text, 0, text.Length);
+                label.Hash = HashText(HashSeed, text);
+                label.Text = ShowTextCore(text, length, isSecret, isAuth, generated);
+                label.Pattern = isSecret ? name + " (伏せ字)" : PatternCore(text, isAuth, generated);
                 return label;
             }
             string scalar = Scalar(o);
@@ -1266,11 +1417,19 @@ namespace JavaHeapDumpTool
         internal string Pattern(string text)
         {
             if (text.Length == 0) return "(空文字)";
-            if (IsAuthHeader(text)) return "(認証情報)";
+            bool isAuth = IsAuthHeader(text);
+            bool generated = !isAuth && LooksGenerated(text, 0, text.Length);
+            return PatternCore(text, isAuth, generated);
+        }
+
+        private string PatternCore(string text, bool isAuth, bool generated)
+        {
+            if (text.Length == 0) return "(空文字)";
+            if (isAuth) return "(認証情報)";
             Guid ignored;
             if (text.Length == 36 && Guid.TryParse(text, out ignored)) return "(UUID)";
-            if (LooksGenerated(text)) return "(生成ID " + text.Length.ToString(CultureInfo.InvariantCulture) + "文字)";
-            StringBuilder sb = new StringBuilder();
+            if (generated) return "(生成ID " + text.Length.ToString(CultureInfo.InvariantCulture) + "文字)";
+            StringBuilder sb = new StringBuilder(Math.Min(text.Length, MaxText) + 2);
             int limit = Math.Min(text.Length, MaxText);
             for (int i = 0; i < limit; i++)
             {

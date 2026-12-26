@@ -62,10 +62,10 @@ $esc = [char]27
 $sampleHisto = @"
 The Session Manager plugin was installed successfully.
 Starting session with SessionId: ecs-execute-command-012345
-${esc}[32m1234:${esc}[0m
+${esc}[?25l${esc}[32m1234:${esc}[0m${esc}[?25h
  num     #instances         #bytes  class name (module)
 -------------------------------------------------------
-   1:         50000       12000000  [B (java.base@21.0.5)
+${esc}[?2004l   1:         50000       12000000  [B (java.base@21.0.5)
    2:          1500        4800000  com.example.orderapp.WarOrderDto
    3:         12000         384000  java.lang.String (java.base@21.0.5)
 Total         63500       17184000

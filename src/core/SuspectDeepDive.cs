@@ -233,6 +233,7 @@ namespace JavaHeapDumpTool
             public HeapContentInspector Hidden; // shows types and lengths only
             public HprofAnalysisResult Detail;
             public List<HeapThreadLocal> ThreadLocals;
+            public Dictionary<uint, string> ThreadNamesBySerial;
             // Of the collections that do not store their size, by object.
             public readonly Dictionary<long, long> Counts = new Dictionary<long, long>();
         }
@@ -243,6 +244,7 @@ namespace JavaHeapDumpTool
             public bool HolderExists;
             public HeapClass OwnerClass;
             public HeapObject Owner;         // the instance; null for a static field
+            public bool OwnerMatched;        // cached match against Candidate.Signature
             public HeapObject Root;          // where the path starts
             public HeapObject Target;
             public HeapContainer Container;
@@ -301,6 +303,16 @@ namespace JavaHeapDumpTool
             public int Index;
             public bool Repeated; // one more copy of something that an earlier dump already had
         }
+
+        private sealed class PreparedItems
+        {
+            public Items Items;
+            public string[] Patterns;
+            public string[] Texts;
+            public Dictionary<string, long> ItemTypes;
+        }
+
+        private static readonly AnalysisOptions DefaultClassifyOptions = new AnalysisOptions();
 
         private readonly CombinedAnalysisReport _report;
         private readonly SuspectDeepDiveOptions _options;
@@ -504,7 +516,7 @@ namespace JavaHeapDumpTool
                 if (_phases[i] != null && _phases[i].Detail != null)
                     foreach (HprofClassStat s in _phases[i].Detail.ClassStats)
                         if (s.ClassName == name && s.Layer != "JDK") return s.Layer;
-            return name.IndexOf('.') < 0 ? "APP_CANDIDATE" : ClassClassifier.ClassifyLayer(name, null, null);
+            return name.IndexOf('.') < 0 ? "APP_CANDIDATE" : ClassClassifier.ClassifyLayer(name, null, DefaultClassifyOptions);
         }
 
         // Growing collections below the static fields of the application, whether or not another
@@ -527,7 +539,8 @@ namespace JavaHeapDumpTool
             {
                 if (ClassClassifier.IsJdkClass(ClassClassifier.ExtractBaseClassName(c.Name)) || c.Name.IndexOf("$$", StringComparison.Ordinal) >= 0) continue;
                 string layer;
-                if (!layers.TryGetValue(c.Name, out layer)) layer = "APP_CANDIDATE";
+                if (!layers.TryGetValue(c.Name, out layer))
+                    layer = c.Name.IndexOf('.') < 0 ? "APP_CANDIDATE" : ClassClassifier.ClassifyLayer(c.Name, null, DefaultClassifyOptions);
                 if (!grown.ContainsKey(c.Name) && layer != "JDK" && !ClassClassifier.IsActionableAppLayer(layer)) continue;
                 foreach (HeapStatic s in c.Statics)
                 {
@@ -604,8 +617,15 @@ namespace JavaHeapDumpTool
 
         private static string ThreadOf(PhaseHeap h, uint serial)
         {
-            foreach (KeyValuePair<long, uint> t in h.Heap.Threads) if (t.Value == serial) return h.Heap.ThreadName(t.Key);
-            return "";
+            if (h.ThreadNamesBySerial == null)
+            {
+                Dictionary<uint, string> map = new Dictionary<uint, string>(h.Heap.Threads.Count);
+                foreach (KeyValuePair<long, uint> t in h.Heap.Threads)
+                    if (!map.ContainsKey(t.Value)) map.Add(t.Value, h.Heap.ThreadName(t.Key));
+                h.ThreadNamesBySerial = map;
+            }
+            string name;
+            return h.ThreadNamesBySerial.TryGetValue(serial, out name) ? name : "";
         }
 
         private long CountOf(PhaseHeap h, HeapContainer container)
@@ -736,13 +756,14 @@ namespace JavaHeapDumpTool
             HeapContainer container = h.View.Open(target);
             long count = container == null ? 0 : CountOf(h, container);
             bool matches = c.Signature != 0 && owner != null && SignatureOf(h, owner) == c.Signature;
-            bool bestMatches = c.Signature != 0 && best.Owner != null && SignatureOf(h, best.Owner) == c.Signature;
+            bool bestMatches = best.OwnerMatched;
             if (best.Target != null && (bestMatches && !matches || bestMatches == matches && count <= best.Count)) return;
             best.Root = root;
             best.Target = target;
             best.Container = container;
             best.Count = count;
             best.Owner = owner;
+            best.OwnerMatched = matches;
             best.OwnerClass = ownerClass;
         }
 
@@ -759,9 +780,16 @@ namespace JavaHeapDumpTool
                 {
                     if (_phases[p] == null) continue;
                     Found f = Find(c, p);
+                    c.At[p] = f;
                     if (largest == null || f.Count > largest.Count) { largest = f; reference = p; }
                 }
                 c.Signature = SignatureOf(_phases[reference], largest.Owner);
+                if (c.Signature != 0)
+                {
+                    for (int p = 0; p < 3; p++)
+                        if (_phases[p] != null && p != reference) c.At[p] = Find(c, p);
+                }
+                return;
             }
             for (int p = 0; p < 3; p++) if (_phases[p] != null) c.At[p] = Find(c, p);
         }
@@ -869,7 +897,15 @@ namespace JavaHeapDumpTool
             List<Example>[] examples = new List<Example>[3]; // of the last dump, by origin
             Example?[] followed = new Example?[3];           // the item of each origin that lasted longest
             HeapReachable[] sizes = new HeapReachable[3];
-            ForEachPhase(delegate(int p) { if (c.At[p] != null) sizes[p] = _phases[p].View.MeasureReachable(RootsOf(c.At[p]), _options.MaxReachableObjects); });
+            PreparedItems[] prepared = new PreparedItems[3];
+            bool secretField = HeapContentInspector.IsSecretName(FieldName(t.Member, t.Path));
+            ForEachPhase(delegate(int p)
+            {
+                Found f = c.At[p];
+                if (f == null) return;
+                sizes[p] = _phases[p].View.MeasureReachable(RootsOf(f), _options.MaxReachableObjects);
+                if (f.IsCollection) prepared[p] = PrepareItems(_phases[p], f, t.ItemsMatched, secretField);
+            });
             for (int p = 0; p < 3; p++)
             {
                 if (c.At[p] == null) continue;
@@ -886,7 +922,11 @@ namespace JavaHeapDumpTool
                 s.Bytes = sizes[p].Bytes;
                 s.SizeTruncated = sizes[p].Truncated;
                 types[p] = sizes[p].Types;
-                if (f.IsCollection) items[p] = ReadItems(t, h, f, p, items, patterns, patternExamples, itemTypes, examples, followed);
+                if (f.IsCollection)
+                {
+                    items[p] = MergeItems(t, f, p, prepared[p], items, patterns, patternExamples, itemTypes, examples, followed);
+                    prepared[p] = null;
+                }
                 else if (Array.Exists(c.At, delegate(Found other) { return other != null && other.IsCollection; }))
                 {
                     items[p] = Items.None();
@@ -962,17 +1002,65 @@ namespace JavaHeapDumpTool
             if (best.Count > limit) best.RemoveAt(limit);
         }
 
-        private Items ReadItems(SuspectTarget t, PhaseHeap h, Found f, int phase, Items[] items, Dictionary<string, long[]> patterns,
-            Dictionary<string, string> patternExamples, Dictionary<string, long> itemTypes, List<Example>[] lastExamples, Example?[] followed)
+        // Per-phase item reading and labeling, safe to run in parallel across phases.
+        private PreparedItems PrepareItems(PhaseHeap h, Found f, bool itemsMatched, bool secretField)
         {
             Items current = new Items { IsMap = f.Entries != null || f.Container.IsMap };
             // A collection that is too large to be matched still shows what kind of data it holds.
-            current.Entries = f.Entries ?? h.View.ReadEntries(f.Container, t.ItemsMatched ? _options.MaxEntries : 100000);
-            if (t.ItemsMatched) f.Count = t.States[phase].Count = current.Entries.Count;
-            current.View = HeapContentInspector.IsSecretName(FieldName(t.Member, t.Path)) ? h.Hidden : h.View;
+            current.Entries = f.Entries ?? h.View.ReadEntries(f.Container, itemsMatched ? _options.MaxEntries : 100000);
+            current.View = secretField ? h.Hidden : h.View;
             if (f.Container != null) current.KeyName = h.View.SecretKeyName(f.Container, current.Entries);
-            current.Hashes = new ulong[current.Entries.Count];
-            current.Counts = new Dictionary<ulong, int>(t.ItemsMatched ? current.Entries.Count : 0);
+            int n = current.Entries.Count;
+            current.Hashes = new ulong[n];
+            current.Counts = new Dictionary<ulong, int>(itemsMatched ? n : 0);
+
+            string[] entryPatterns = new string[n];
+            string[] entryTexts = new string[n];
+            Dictionary<string, long> phaseItemTypes = new Dictionary<string, long>(StringComparer.Ordinal);
+            Dictionary<string, string> patternIntern = new Dictionary<string, string>(StringComparer.Ordinal);
+
+            for (int i = 0; i < n; i++)
+            {
+                HeapEntry entry = current.Entries[i];
+                HeapLabel label = current.View.Label(entry.Key, current.KeyName);
+                current.Hashes[i] = label.Hash;
+                string pat;
+                if (!patternIntern.TryGetValue(label.Pattern, out pat))
+                {
+                    pat = label.Pattern;
+                    if (patternIntern.Count < 8192) patternIntern.Add(pat, pat);
+                }
+                entryPatterns[i] = pat;
+                entryTexts[i] = label.Text;
+                if (!current.IsMap) Count(phaseItemTypes, h.Heap.ClassNameOf(entry.Key));
+            }
+            if (current.IsMap)
+            {
+                // Separate sweep over map values keeps HeapObjectReader's sequential cursor hot.
+                for (int i = 0; i < n; i++)
+                    Count(phaseItemTypes, h.Heap.ClassNameOf(current.Entries[i].Value));
+            }
+
+            return new PreparedItems
+            {
+                Items = current,
+                Patterns = entryPatterns,
+                Texts = entryTexts,
+                ItemTypes = phaseItemTypes
+            };
+        }
+
+        private Items MergeItems(SuspectTarget t, Found f, int phase, PreparedItems prep, Items[] items, Dictionary<string, long[]> patterns,
+            Dictionary<string, string> patternExamples, Dictionary<string, long> itemTypes, List<Example>[] lastExamples, Example?[] followed)
+        {
+            Items current = prep.Items;
+            if (t.ItemsMatched) f.Count = t.States[phase].Count = current.Entries.Count;
+            foreach (KeyValuePair<string, long> kv in prep.ItemTypes)
+            {
+                long existing;
+                itemTypes.TryGetValue(kv.Key, out existing);
+                itemTypes[kv.Key] = existing + kv.Value;
+            }
 
             int previous = phase - 1;
             while (previous >= 0 && items[previous] == null) previous--;
@@ -980,35 +1068,37 @@ namespace JavaHeapDumpTool
             long matched = 0;
             Dictionary<string, long>[] originPatterns = new Dictionary<string, long>[3];
             List<Example>[] originExamples = new List<Example>[3];
-            for (int i = 0; i < current.Entries.Count; i++)
+            string[] entryPatterns = prep.Patterns;
+            string[] entryTexts = prep.Texts;
+            int n = current.Entries.Count;
+
+            for (int i = 0; i < n; i++)
             {
-                HeapEntry entry = current.Entries[i];
-                HeapLabel label = current.View.Label(entry.Key, current.KeyName);
-                current.Hashes[i] = label.Hash;
-                HeapObject value = h.Heap.Get(current.ContentOf(i));
-                Count(itemTypes, value == null ? "null" : value.ClassName);
+                ulong hash = current.Hashes[i];
+                string pat = entryPatterns[i];
+                string text = entryTexts[i];
 
                 long[] row;
-                if (!patterns.TryGetValue(label.Pattern, out row))
+                if (!patterns.TryGetValue(pat, out row))
                 {
-                    if (patterns.Count >= 5000) label.Pattern = "その他の形式";
-                    if (!patterns.TryGetValue(label.Pattern, out row)) patterns.Add(label.Pattern, row = new long[3]);
+                    if (patterns.Count >= 5000) pat = "その他の形式";
+                    if (!patterns.TryGetValue(pat, out row)) patterns.Add(pat, row = new long[3]);
                 }
                 row[phase]++;
                 string shown;
-                if (!patternExamples.TryGetValue(label.Pattern, out shown) || CompareNatural(label.Text, shown) < 0) patternExamples[label.Pattern] = label.Text;
+                if (!patternExamples.TryGetValue(pat, out shown) || CompareNatural(text, shown) < 0) patternExamples[pat] = text;
                 if (!t.ItemsMatched) continue;
 
                 // The same item can be listed more than once. The k-th copy counts as old when an
                 // earlier dump also had at least k copies.
                 int k, old;
-                current.Counts.TryGetValue(label.Hash, out k);
-                current.Counts[label.Hash] = ++k;
+                current.Counts.TryGetValue(hash, out k);
+                current.Counts[hash] = ++k;
                 int origin = phase;
                 bool repeated = false;
                 for (int p = phase - 1; p >= 0; p--)
                 {
-                    if (items[p] == null || !items[p].Counts.TryGetValue(label.Hash, out old)) continue;
+                    if (items[p] == null || !items[p].Counts.TryGetValue(hash, out old)) continue;
                     if (old < k) { repeated = true; continue; }
                     origin = p;
                     if (p == previous) matched++;
@@ -1019,8 +1109,8 @@ namespace JavaHeapDumpTool
                     originPatterns[origin] = new Dictionary<string, long>(StringComparer.Ordinal);
                     originExamples[origin] = new List<Example>();
                 }
-                Count(originPatterns[origin], label.Pattern);
-                KeepSmallest(originExamples[origin], new Example { Text = label.Text, Hash = label.Hash, Index = i, Repeated = repeated && origin == phase },
+                Count(originPatterns[origin], pat);
+                KeepSmallest(originExamples[origin], new Example { Text = text, Hash = hash, Index = i, Repeated = repeated && origin == phase },
                     _first == _last ? 2 * MaxSamplesPerGroup : MaxSamplesPerGroup);
             }
             if (!t.ItemsMatched) return current;
@@ -1028,7 +1118,7 @@ namespace JavaHeapDumpTool
             SuspectSnapshot s = t.States[phase];
             if (previous >= 0)
             {
-                s.Added = current.Entries.Count - matched;
+                s.Added = n - matched;
                 s.Removed = items[previous].Entries.Count - matched;
             }
             for (int origin = 0; origin <= phase; origin++)
@@ -1433,10 +1523,10 @@ namespace JavaHeapDumpTool
             {
                 if (c.At[p] == null) continue;
                 if (c.At[p].Copies > 1 && c.Kind == "static")
-                    t.Notes.Add(string.Format(CultureInfo.InvariantCulture, "{0} では、同じ名前のクラスが {1} 個ロードされています（ClassLoader が重複している可能性があります）。件数の多いほうを表示しています。",
+                    t.Notes.Add(string.Format(CultureInfo.InvariantCulture, "{0} では、同じ名前のクラスが {1} 個ロードされています（ClassLoader が重複している可能性があります）。要素数が最も多いものを表示しています。",
                         PhaseName(p), c.At[p].Copies));
                 else if (c.At[p].Copies > 1 && c.Kind == "instance")
-                    t.Notes.Add(string.Format(CultureInfo.InvariantCulture, "{0} では、同じクラスのインスタンスが {1} 個あります。同じ文字列の設定を持つもの、なければ件数の多いものを表示しています。",
+                    t.Notes.Add(string.Format(CultureInfo.InvariantCulture, "{0} では、同じクラスのインスタンスが {1} 個あります。同じ文字列フィールドを持つインスタンスを優先し、該当しない場合は要素数が最も多いものを表示しています。",
                         PhaseName(p), SuspectDeepDiveResult.Number(c.At[p].Copies)));
                 if (t.States[p].SizeTruncated)
                     t.Notes.Add(PhaseName(p) + " の容量は、到達できるオブジェクトが " + SuspectDeepDiveResult.Number(_options.MaxReachableObjects) + " 個を超えるため、途中までの値です。");

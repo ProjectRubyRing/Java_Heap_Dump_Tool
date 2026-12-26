@@ -934,7 +934,7 @@ namespace JavaHeapDumpTool
             add("変化", XlsxCellStyle.ChangedLabel, "前の時点になかったもの、または値が変わったものです。");
             add("N/A", XlsxCellStyle.DataCenter, "計測していない、または算出できない項目です。0 ではありません。");
             add("-", XlsxCellStyle.DataCenter, "該当するものがない項目です。");
-            add("数値の背景の棒", XlsxCellStyle.DataTextWrap, "同じ列の中での大きさの比較です。左向きの棒は減少を示します。");
+            add("数値の背景の棒", XlsxCellStyle.DataTextWrap, "同じ列の中での値の相対的な大きさを示します。左向きの棒はマイナス（減少）を表します。");
         }
 
         // =====================================================================

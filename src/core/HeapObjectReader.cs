@@ -31,6 +31,8 @@ namespace JavaHeapDumpTool
         public string Name;
         public HeapField[] Declared;
         public HeapField[] Fields; // own fields first, then the superclasses (resolved on demand)
+        public Dictionary<string, HeapField> RefFieldMap;
+        public Dictionary<string, HeapField> PrimFieldMap;
         public HeapStatic[] Statics;
         public int ContainerKind = -1; // cached by HeapContentInspector; -1 = not examined
         public HeapField[] KeyFields;  // cached by HeapContentInspector; null = not examined
@@ -142,7 +144,20 @@ namespace JavaHeapDumpTool
         private readonly byte[][] _pages = new byte[PageSlots][];
         private readonly byte[] _header = new byte[MaxHeader];
         private byte[] _references;
+        private readonly byte[] _strScratch = new byte[4096];
+        private char[] _charScratch = new char[256];
         private readonly Dictionary<long, HeapObject> _objects = new Dictionary<long, HeapObject>();
+
+        // Cached java.lang.String class & field offsets for zero-allocation string decoding.
+        private HeapClass _stringClass;
+        private int _strOffValue = -1;
+        private int _strOffCoder = -1;
+        private int _strOffOffset = -1;
+        private int _strOffCount = -1;
+        private byte _strTypeCoder;
+        private byte _strTypeOffset;
+        private byte _strTypeCount;
+        private bool _stringLayoutResolved;
 
         // Position after the previous lookup. Batches are read in ascending ID order, so the next
         // object is usually a few records further on.
@@ -260,6 +275,27 @@ namespace JavaHeapDumpTool
                 if (!_classesByName.TryGetValue(c.Name, out same)) _classesByName.Add(c.Name, same = new List<HeapClass>());
                 same.Add(c);
             }
+            List<HeapClass> strClasses;
+            if (_classesByName.TryGetValue("java.lang.String", out strClasses) && strClasses.Count == 1)
+                ResolveStringLayout(strClasses[0]);
+        }
+
+        private void ResolveStringLayout(HeapClass c)
+        {
+            if (c == null) return;
+            _stringClass = c;
+            _strOffValue = _strOffCoder = _strOffOffset = _strOffCount = -1;
+            foreach (HeapField f in FieldsOf(c))
+            {
+                if (f.Type == TypeObject && f.Name == "value" && _strOffValue < 0) _strOffValue = f.Offset;
+                else if (f.Type != TypeObject)
+                {
+                    if (f.Name == "coder" && _strOffCoder < 0) { _strOffCoder = f.Offset; _strTypeCoder = f.Type; }
+                    else if (f.Name == "offset" && _strOffOffset < 0) { _strOffOffset = f.Offset; _strTypeOffset = f.Type; }
+                    else if (f.Name == "count" && _strOffCount < 0) { _strOffCount = f.Offset; _strTypeCount = f.Type; }
+                }
+            }
+            _stringLayoutResolved = true;
         }
 
         private void IndexSegment(HprofBinaryReader reader, long end, Dictionary<long, string> strings,
@@ -549,6 +585,57 @@ namespace JavaHeapDumpTool
             return false;
         }
 
+        public string ClassNameOf(long id)
+        {
+            if (id == 0) return "null";
+            HeapObject cached;
+            if (_objects.TryGetValue(id, out cached)) return cached.ClassName;
+            HeapClass c;
+            if (_classes.TryGetValue(id, out c)) return c.Name;
+            Record record = new Record();
+            if (!Locate(id, ref record)) return "null";
+            if (record.Tag == 0x23) return PrimitiveName(record.ElementType) + "[]";
+            return _classes.TryGetValue(record.ClassId, out c) ? c.Name : "<unknown>";
+        }
+
+        // Fast string read by object ID without allocating a HeapObject or evicting _objects cache.
+        // Returns true if id is a java.lang.String whose backing array was decoded; sets isString
+        // whenever id is a java.lang.String instance.
+        public bool TryReadStringById(long id, int maxChars, out string text, out int length, out bool isString)
+        {
+            text = null;
+            length = 0;
+            isString = false;
+            if (id == 0 || !_stringLayoutResolved || _stringClass == null) return false;
+            HeapObject cached;
+            if (_objects.TryGetValue(id, out cached))
+            {
+                if (cached.Kind == HeapObjectKind.Instance && cached.Class == _stringClass)
+                {
+                    isString = true;
+                    return ReadString(cached, maxChars, out text, out length);
+                }
+                return false;
+            }
+            if (_classes.ContainsKey(id)) return false;
+            Record record = new Record();
+            if (!Locate(id, ref record)) return false;
+            if (record.Tag != 0x21 || record.ClassId != _stringClass.Id) return false;
+            isString = true;
+            int bodyLen = (int)record.BodyLength;
+            if (_strOffValue < 0 || _strOffValue + _idSize > bodyLen || bodyLen > _strScratch.Length)
+                return ReadString(Get(id), maxChars, out text, out length);
+            int start;
+            byte[] data = Peek(record.BodyOffset, bodyLen, _strScratch, out start);
+            long arrId = IdAt(data, start + _strOffValue);
+            long coder = 0, offset = 0, count = 0;
+            bool hasCount = false;
+            if (_strOffCoder >= 0) TryReadBits(data, start + _strOffCoder, _strTypeCoder, out coder);
+            if (_strOffOffset >= 0) TryReadBits(data, start + _strOffOffset, _strTypeOffset, out offset);
+            if (_strOffCount >= 0) hasCount = TryReadBits(data, start + _strOffCount, _strTypeCount, out count);
+            return ReadStringArrayById(arrId, coder, offset, hasCount, count, maxChars, out text, out length);
+        }
+
         public HeapObject Get(long id)
         {
             if (id == 0) return null;
@@ -695,19 +782,48 @@ namespace JavaHeapDumpTool
             return c.Fields = all.ToArray();
         }
 
+        internal HeapField FindField(HeapClass c, string name, bool reference)
+        {
+            if (c == null) return null;
+            HeapField[] fields = FieldsOf(c);
+            if (fields.Length > 8)
+            {
+                if (c.RefFieldMap == null)
+                {
+                    Dictionary<string, HeapField> rm = new Dictionary<string, HeapField>(fields.Length, StringComparer.Ordinal);
+                    Dictionary<string, HeapField> pm = new Dictionary<string, HeapField>(fields.Length, StringComparer.Ordinal);
+                    for (int i = 0; i < fields.Length; i++)
+                    {
+                        HeapField fd = fields[i];
+                        if (fd.Type == TypeObject) { if (!rm.ContainsKey(fd.Name)) rm.Add(fd.Name, fd); }
+                        else { if (!pm.ContainsKey(fd.Name)) pm.Add(fd.Name, fd); }
+                    }
+                    c.RefFieldMap = rm;
+                    c.PrimFieldMap = pm;
+                }
+                HeapField found;
+                return (reference ? c.RefFieldMap : c.PrimFieldMap).TryGetValue(name, out found) ? found : null;
+            }
+            for (int i = 0; i < fields.Length; i++)
+            {
+                HeapField f = fields[i];
+                if (f.Name == name && (f.Type == TypeObject) == reference) return f;
+            }
+            return null;
+        }
+
         private HeapField FindField(HeapObject o, string name, bool reference)
         {
             if (o == null || o.Kind != HeapObjectKind.Instance || o.Class == null) return null;
-            foreach (HeapField f in FieldsOf(o.Class))
-                if (f.Name == name && (f.Type == TypeObject) == reference) return f;
-            return null;
+            return FindField(o.Class, name, reference);
         }
 
         // The object ID held by a field: 0 when it is null or the class has no such field.
         public long Ref(HeapObject o, string name)
         {
             HeapField f = FindField(o, name, true);
-            return f == null ? 0 : IdAt(o.Body, f.Offset);
+            if (f == null || o.Body == null || f.Offset < 0 || f.Offset + _idSize > o.Body.Length) return 0;
+            return IdAt(o.Body, f.Offset);
         }
 
         public bool HasRef(HeapObject o, string name)
@@ -717,31 +833,65 @@ namespace JavaHeapDumpTool
 
         public long RefAt(HeapObject o, HeapField f)
         {
+            if (o == null || f == null || o.Body == null || f.Offset < 0 || f.Offset + _idSize > o.Body.Length) return 0;
             return IdAt(o.Body, f.Offset);
         }
 
         public bool Number(HeapObject o, string name, out long value)
         {
             HeapField f = FindField(o, name, false);
-            value = f == null ? 0 : ReadBits(o.Body, f.Offset, f.Type);
-            return f != null;
+            if (f == null || o.Body == null || !TryReadBits(o.Body, f.Offset, f.Type, out value))
+            {
+                value = 0;
+                return false;
+            }
+            return true;
+        }
+
+        // Bounds-safe variant of ReadBits for potentially truncated or malformed records.
+        public static bool TryReadBits(byte[] data, int offset, byte type, out long value)
+        {
+            value = 0;
+            if (data == null || offset < 0) return false;
+            switch (type)
+            {
+                case TypeBoolean:
+                    if (offset + 1 > data.Length) return false;
+                    value = data[offset];
+                    return true;
+                case TypeByte:
+                    if (offset + 1 > data.Length) return false;
+                    value = (sbyte)data[offset];
+                    return true;
+                case TypeChar:
+                    if (offset + 2 > data.Length) return false;
+                    value = (data[offset] << 8) | data[offset + 1];
+                    return true;
+                case TypeShort:
+                    if (offset + 2 > data.Length) return false;
+                    value = (short)((data[offset] << 8) | data[offset + 1]);
+                    return true;
+                case TypeInt:
+                case TypeFloat:
+                    if (offset + 4 > data.Length) return false;
+                    value = ReadInt(data, offset);
+                    return true;
+                case TypeLong:
+                case TypeDouble:
+                    if (offset + 8 > data.Length) return false;
+                    value = ((long)ReadInt(data, offset) << 32) | (ReadInt(data, offset + 4) & 0xFFFFFFFFL);
+                    return true;
+                default:
+                    throw new InvalidDataException("Unsupported HPROF basic type: " + type);
+            }
         }
 
         // Integers are sign-extended (char and boolean are unsigned); floating point keeps its raw bits.
         public static long ReadBits(byte[] data, int offset, byte type)
         {
-            switch (type)
-            {
-                case TypeBoolean: return data[offset];
-                case TypeByte: return (sbyte)data[offset];
-                case TypeChar: return (data[offset] << 8) | data[offset + 1];
-                case TypeShort: return (short)((data[offset] << 8) | data[offset + 1]);
-                case TypeInt:
-                case TypeFloat: return ReadInt(data, offset);
-                case TypeLong:
-                case TypeDouble: return ((long)ReadInt(data, offset) << 32) | (ReadInt(data, offset + 4) & 0xFFFFFFFFL);
-                default: throw new InvalidDataException("Unsupported HPROF basic type: " + type);
-            }
+            long value;
+            if (!TryReadBits(data, offset, type, out value)) return 0;
+            return value;
         }
 
         public int SizeOf(byte type)
@@ -799,6 +949,7 @@ namespace JavaHeapDumpTool
 
         public long[] Refs(HeapObject array, int from, int count)
         {
+            if (array == null || from < 0 || count <= 0 || from >= array.Length) return new long[0];
             count = Math.Max(0, Math.Min(count, array.Length - from));
             long[] ids = new long[count];
             byte[] buffer = new byte[Math.Min(count, ReferenceBatch) * _idSize];
@@ -814,10 +965,76 @@ namespace JavaHeapDumpTool
 
         public byte[] Bytes(HeapObject array, long from, int count)
         {
+            if (array == null || from < 0 || count <= 0) return new byte[0];
             long total = (long)array.Length * SizeOf(array.ElementType);
+            if (from >= total) return new byte[0];
             byte[] data = new byte[(int)Math.Max(0, Math.Min(count, total - from))];
             ReadAt(array.BodyOffset + from, data, 0, data.Length);
             return data;
+        }
+
+        private bool ReadStringArrayById(long arrId, long coder, long start, bool hasCount, long count, int maxChars, out string text, out int length)
+        {
+            text = null;
+            length = 0;
+            if (arrId == 0) return false;
+            Record arrRec = new Record();
+            if (!Locate(arrId, ref arrRec) || arrRec.Tag != 0x23) return false;
+            if (arrRec.ElementType != TypeChar && arrRec.ElementType != TypeByte) return false;
+            return DecodeStringData(arrRec.ElementType, arrRec.Length, arrRec.BodyOffset, coder, start, hasCount, count, maxChars, out text, out length);
+        }
+
+        private bool DecodeStringData(byte elemType, int arrayLength, long bodyOffset, long coder, long start, bool hasCount, long count, int maxChars, out string text, out int length)
+        {
+            text = null;
+            length = 0;
+            if (arrayLength < 0) return false;
+            bool wide = elemType == TypeChar || coder == 1;
+            int rawLength = elemType == TypeByte && wide ? arrayLength / 2 : arrayLength;
+            if (start < 0 || start > rawLength) return false;
+            if (hasCount)
+            {
+                if (count < 0 || start + count > rawLength) return false;
+                length = (int)count;
+            }
+            else
+            {
+                length = rawLength - (int)start;
+            }
+            int take = Math.Min(length, Math.Max(0, maxChars));
+            if (take == 0)
+            {
+                text = "";
+                return true;
+            }
+            int stride = wide ? 2 : 1;
+            int byteCount = take * stride;
+            long readOffset = bodyOffset + start * stride;
+            int at;
+            byte[] data;
+            if (byteCount <= _strScratch.Length)
+            {
+                data = Peek(readOffset, byteCount, _strScratch, out at);
+                if (readOffset + byteCount > _fileLength)
+                    byteCount = (int)Math.Max(0, _fileLength - readOffset);
+            }
+            else
+            {
+                long avail = Math.Max(0, Math.Min(byteCount, _fileLength - readOffset));
+                data = new byte[(int)avail];
+                ReadAt(readOffset, data, 0, data.Length);
+                at = 0;
+                byteCount = data.Length;
+            }
+            if (elemType == TypeChar) text = Encoding.BigEndianUnicode.GetString(data, at, byteCount);
+            else if (wide) text = Encoding.Unicode.GetString(data, at, byteCount);
+            else
+            {
+                if (_charScratch.Length < byteCount) _charScratch = new char[Math.Max(byteCount, _charScratch.Length * 2)];
+                for (int i = 0; i < byteCount; i++) _charScratch[i] = (char)data[at + i];
+                text = new string(_charScratch, 0, byteCount);
+            }
+            return true;
         }
 
         // Handles the char[] of JDK 8 and the byte[] + coder (0 = Latin-1, 1 = UTF-16) of JDK 9 and later.
@@ -826,31 +1043,29 @@ namespace JavaHeapDumpTool
             text = null;
             length = 0;
             if (o == null) return false;
-            HeapObject value = o;
-            long coder = 0, start = 0, count;
             if (o.Kind == HeapObjectKind.Instance)
             {
                 if (o.Class == null || o.Class.Name != "java.lang.String") return false;
-                value = Get(Ref(o, "value"));
-                Number(o, "coder", out coder);
-                Number(o, "offset", out start);
+                if (o.Class == _stringClass && _stringLayoutResolved)
+                {
+                    if (_strOffValue < 0 || o.Body == null || _strOffValue + _idSize > o.Body.Length) return false;
+                    long arrId = IdAt(o.Body, _strOffValue);
+                    long coder = 0, start = 0, count = 0;
+                    bool hasCount = false;
+                    if (_strOffCoder >= 0) TryReadBits(o.Body, _strOffCoder, _strTypeCoder, out coder);
+                    if (_strOffOffset >= 0) TryReadBits(o.Body, _strOffOffset, _strTypeOffset, out start);
+                    if (_strOffCount >= 0) hasCount = TryReadBits(o.Body, _strOffCount, _strTypeCount, out count);
+                    return ReadStringArrayById(arrId, coder, start, hasCount, count, maxChars, out text, out length);
+                }
+                long valId = Ref(o, "value");
+                long coder2 = 0, start2 = 0, count2 = 0;
+                Number(o, "coder", out coder2);
+                Number(o, "offset", out start2);
+                bool hasCount2 = Number(o, "count", out count2);
+                return ReadStringArrayById(valId, coder2, start2, hasCount2, count2, maxChars, out text, out length);
             }
-            if (value == null || value.Kind != HeapObjectKind.PrimitiveArray ||
-                (value.ElementType != TypeChar && (value == o || value.ElementType != TypeByte))) return false;
-            bool wide = value.ElementType == TypeChar || coder == 1;
-            length = value.ElementType == TypeByte && wide ? value.Length / 2 : value.Length;
-            if (value != o && Number(o, "count", out count)) length = (int)count; // JDK 6 substring
-            int take = Math.Min(length, maxChars);
-            byte[] data = Bytes(value, start * (wide ? 2 : 1), take * (wide ? 2 : 1));
-            if (value.ElementType == TypeChar) text = Encoding.BigEndianUnicode.GetString(data);
-            else if (wide) text = Encoding.Unicode.GetString(data);
-            else
-            {
-                char[] chars = new char[data.Length];
-                for (int i = 0; i < data.Length; i++) chars[i] = (char)data[i];
-                text = new string(chars);
-            }
-            return true;
+            if (o.Kind != HeapObjectKind.PrimitiveArray || o.ElementType != TypeChar) return false;
+            return DecodeStringData(o.ElementType, o.Length, o.BodyOffset, 0, 0, false, 0, maxChars, out text, out length);
         }
 
         public string ThreadName(long threadId)

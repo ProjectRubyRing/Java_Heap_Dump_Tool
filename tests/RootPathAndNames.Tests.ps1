@@ -334,6 +334,77 @@ public static class RootPathFixture
             }));
         }
     }
+
+    // Worker thread ("default task-1") holding a byte[] ONLY via inheritableThreadLocals,
+    // plus DirectByteBufferR (subclass of DirectByteBuffer) with 1 root (40 MB) + 1 sliced view (att != 0).
+    // When outOfOrder=false, mimics HotSpot layout (ROOT_THREAD_OBJ at end -> fused Pass 1+2A).
+    // When outOfOrder=true, places a CLASS_DUMP after an instance to force Pass 2A fallback.
+    public static void WriteInheritableAndDirectBufferFixture(string path, bool outOfOrder)
+    {
+        using (BinaryWriter w = new BinaryWriter(new BufferedStream(File.Create(path), 1 << 20)))
+        {
+            Header(w);
+            string[] classes = {
+                "java/lang/Object", "java/lang/String", "java/lang/Thread", "java/lang/InheritableThreadLocal",
+                "java/lang/ThreadLocal$ThreadLocalMap", "java/lang/ThreadLocal$ThreadLocalMap$Entry",
+                "[Ljava/lang/ThreadLocal$ThreadLocalMap$Entry;",
+                "java/nio/DirectByteBuffer", "java/nio/DirectByteBufferR", "com/acme/LateHolder" };
+            string[] names = { "value", "coder", "name", "threadLocals", "inheritableThreadLocals",
+                "table", "referent", "att", "capacity" };
+            List<string> strings = new List<string>(classes);
+            strings.AddRange(names);
+            Strings(w, strings.ToArray());
+            for (int i = 0; i < classes.Length; i++) LoadClass(w, i + 1, 100 + i, i + 1);
+            // Field name string IDs: value=11, coder=12, name=13, threadLocals=14, inheritableThreadLocals=15, table=16, referent=17, att=18, capacity=19
+            Finish(w, Body(b =>
+            {
+                long[][] fields = {
+                    new long[0],
+                    new long[] { 11, 2, 12, 8 },           // String: value(obj), coder(byte)
+                    new long[] { 13, 2, 14, 2, 15, 2 },    // Thread: name, threadLocals, inheritableThreadLocals
+                    new long[0],                            // InheritableThreadLocal
+                    new long[] { 16, 2 },                   // ThreadLocalMap: table
+                    new long[] { 17, 2, 11, 2 },            // Entry: referent, value
+                    new long[0],                            // Entry[]
+                    new long[] { 18, 2, 19, 10 },           // DirectByteBuffer: att(obj), capacity(int)
+                    new long[0],                            // DirectByteBufferR (subclass of DirectByteBuffer)
+                    new long[0]                             // LateHolder
+                };
+                int[] sizes = { 0, 9, 24, 0, 8, 16, 0, 12, 12, 0 };
+                int firstLoop = outOfOrder ? classes.Length - 1 : classes.Length;
+                for (int i = 0; i < firstLoop; i++)
+                {
+                    long superId = i == 0 ? 0 : (i == 8 ? 107 : 100);
+                    U1(b, 0x05); Id(b, 100 + i);
+                    ClassDump(b, 100 + i, superId, 0, sizes[i], new long[0], fields[i]);
+                }
+                // Thread name String "default task-1" (Latin-1)
+                ByteArray(b, 4001, "default task-1");
+                U1(b, 0x21); Id(b, 4000); U4(b, 0); Id(b, 101); U4(b, 9); Id(b, 4001); U1(b, 0);
+                // Thread instance: name=4000, threadLocals=0, inheritableThreadLocals=2001
+                Instance(b, 2000, 102, 4000, 0, 2001);
+                Instance(b, 2001, 104, 2002);
+                U1(b, 0x22); Id(b, 2002); U4(b, 0); U4(b, 4); Id(b, 106); Id(b, 0); Id(b, 2003); Id(b, 0); Id(b, 0);
+                Instance(b, 2003, 105, 2004, 2005);
+                Instance(b, 2004, 103);
+                ByteArray(b, 2005, new string('z', 1200000));
+                // DirectByteBufferR root (att=0, capacity=40MB) and sliced view (att=3000, capacity=40MB)
+                int cap40M = 40 * 1024 * 1024;
+                U1(b, 0x21); Id(b, 3000); U4(b, 0); Id(b, 108); U4(b, 12); Id(b, 0); U4(b, cap40M);
+                U1(b, 0x21); Id(b, 3001); U4(b, 0); Id(b, 108); U4(b, 12); Id(b, 3000); U4(b, cap40M);
+                U1(b, 0x01); Id(b, 3000); Id(b, 1);
+                U1(b, 0x01); Id(b, 3001); Id(b, 1);
+                if (outOfOrder)
+                {
+                    // Emit LateHolder CLASS_DUMP after objects to force Pass 2A fallback
+                    U1(b, 0x05); Id(b, 109);
+                    ClassDump(b, 109, 100, 0, 0, new long[0], new long[0]);
+                }
+                // HotSpot-style trailing ROOT_THREAD_OBJ after objects
+                U1(b, 0x08); Id(b, 2000); U4(b, 1); U4(b, 0);
+            }));
+        }
+    }
 }
 '@
 
@@ -432,6 +503,31 @@ public static class RootPathFixture
     # An object without fields has 16 bytes.
     Assert-Case ($r.HttpSessionCount -eq 120000 -and $r.HttpSessionTotalRetainedBytes -eq 120000 * 16) `
         "the retained size of all 120,000 sessions is added up ($($r.HttpSessionTotalRetainedBytes) bytes)"
+
+    # Regression: InheritableThreadLocal detection + DirectByteBufferR subclass OFFHEAP_NATIVE aggregation
+    # + exact equivalence between fused Pass 1+2A (HotSpot layout) and out-of-order Pass 2A fallback.
+    $fusedDump = Join-Path $work 'itl-dbb-fused.hprof'
+    $fallbackDump = Join-Path $work 'itl-dbb-fallback.hprof'
+    [RootPathFixture]::WriteInheritableAndDirectBufferFixture($fusedDump, $false)
+    [RootPathFixture]::WriteInheritableAndDirectBufferFixture($fallbackDump, $true)
+    foreach ($mode in 'Full', 'Pruned', 'Streaming') {
+        $rf = Invoke-Analysis $fusedDump $mode
+        $rb = Invoke-Analysis $fallbackDump $mode
+        Assert-Case ($rf.ThreadLocals.Count -eq 1 -and $rf.ThreadLocals[0].ThreadName -eq 'default task-1' -and $rf.ThreadLocals[0].IsUndertowOrWorkerThread) `
+            "$mode detects InheritableThreadLocal on worker thread default task-1"
+        if ($mode -ne 'Streaming') {
+            Assert-Case ($rf.ThreadLocals[0].ThreadLocalKeyClass -eq 'java.lang.InheritableThreadLocal' -and $rf.ThreadLocals[0].ValueRetainedBytes -eq 1200016 -and $rf.ThreadLocals[0].RiskLevel -eq 'CRITICAL') `
+                "$mode classifies worker InheritableThreadLocal byte[] (1.2 MB) as CRITICAL"
+        }
+        $off = @($rf.JBossDiagnostics | Where-Object { $_.Category -eq 'OFFHEAP_NATIVE' -and $_.ClassName -eq 'java.nio.DirectByteBuffer' })
+        Assert-Case ($off.Count -eq 1 -and $off[0].InstanceCount -eq 2 -and $off[0].ExtraMetricBytes -eq (40 * 1024 * 1024)) `
+            "$mode aggregates DirectByteBufferR subclass into OFFHEAP_NATIVE without double-counting sliced views"
+        Assert-Case ($rf.TotalObjects -eq $rb.TotalObjects -and $rf.TotalShallowBytes -eq $rb.TotalShallowBytes -and
+            $rf.ReachableObjects -eq $rb.ReachableObjects -and $rf.DirectBufferTotalCapacityBytes -eq $rb.DirectBufferTotalCapacityBytes -and
+            $rf.ThreadLocals.Count -eq $rb.ThreadLocals.Count -and $rf.JBossDiagnostics.Count -eq $rb.JBossDiagnostics.Count) `
+            "$mode fused Pass 1+2A matches out-of-order Pass 2A fallback identically"
+    }
+
     Write-Host 'GC root path, holder, frame and name resolution regressions passed' -ForegroundColor Green
 }
 finally {

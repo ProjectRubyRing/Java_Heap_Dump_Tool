@@ -588,7 +588,7 @@ if ($inputs[0].IsDatedTriple -or $datedPair) {
         if ($point.HasAcquisitionTimestamp) {
             if ($null -ne $lastAcquired -and $lastAcquired -ge $point.AcquisitionTimestampUtc) {
                 $source = if ($point.SourceType -eq 'HPROF') { 'HPROF ヘッダー' } else { 'マニフェスト' }
-                $conflicts.Add(("{0} の採取時刻（{1:o} → {2:o}）と順序が一致しないため、ファイル名の日時を優先しました。" -f $source, $lastAcquired, $point.AcquisitionTimestampUtc))
+                $conflicts.Add(("{0} の採取時刻（{1:yyyy-MM-ddTHH:mm:ss}Z → {2:yyyy-MM-ddTHH:mm:ss}Z）と順序が一致しないため、ファイル名の日時を優先しました。" -f $source, $lastAcquired, $point.AcquisitionTimestampUtc))
             }
             $lastAcquired = $point.AcquisitionTimestampUtc
         }

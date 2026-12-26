@@ -28,6 +28,7 @@ namespace JavaHeapDumpTool
         private long _freeMemory;
         private int _next;
         private int _running;
+        private bool _disposed;
 
         public HprofBatch(AnalysisOptions options)
         {
@@ -122,9 +123,13 @@ namespace JavaHeapDumpTool
         // until the files are closed.
         public void Dispose()
         {
+            if (_disposed) return;
+            _disposed = true;
             _stop.Cancel();
+            lock (_gate) Monitor.PulseAll(_gate);
             foreach (Job job in _jobs)
                 if (job.Thread != null) job.Thread.Join();
+            _stop.Dispose();
         }
 
         [StructLayout(LayoutKind.Sequential)]

@@ -719,16 +719,15 @@ namespace JavaHeapDumpTool
             item.Description = Shorten(text, 420);
 
             Match occupied = OccupiedRegex.Match(text);
-            Match percent = PercentRegex.Match(text);
             double share;
-            if (double.TryParse(occupied.Success ? occupied.Groups[2].Value : percent.Groups[1].Value, NumberStyles.Float, CultureInfo.InvariantCulture, out share))
+            string pctText = occupied.Success ? occupied.Groups[2].Value : PercentRegex.Match(text).Groups[1].Value;
+            if (double.TryParse(pctText, NumberStyles.Float, CultureInfo.InvariantCulture, out share))
             {
                 item.OccupiedPercent = share;
                 item.HasOccupiedPercent = true;
             }
             long size;
-            Match unit = ByteWithUnitRegex.Match(text);
-            if (occupied.Success ? TryParseLongCount(occupied.Groups[1].Value, out size) : TryParseByteSize(unit.Value, out size))
+            if (occupied.Success ? TryParseLongCount(occupied.Groups[1].Value, out size) : TryParseByteSize(ByteWithUnitRegex.Match(text).Value, out size))
             {
                 item.OccupiedBytes = size;
                 item.HasOccupiedBytes = true;
@@ -808,8 +807,11 @@ namespace JavaHeapDumpTool
             for (int i = 0; i < trs.Count; i++)
             {
                 string trHtml = trs[i].Groups[1].Value;
-                List<string> cells = ExtractCells(trHtml);
-                if (cells.Count < 2) continue;
+                MatchCollection rawCells = TdThRegex.Matches(trHtml);
+                if (rawCells.Count < 2) continue;
+                List<string> cells = new List<string>(rawCells.Count);
+                for (int c = 0; c < rawCells.Count; c++)
+                    cells.Add(StripHtml(rawCells[c].Groups[2].Value));
 
                 // Detect table header row
                 bool isHeader = trHtml.IndexOf("<th", StringComparison.OrdinalIgnoreCase) >= 0;
@@ -840,7 +842,7 @@ namespace JavaHeapDumpTool
                 int sizeCol = (retainedCol >= 0) ? retainedCol : shallowCol;
                 if (nameCol >= cells.Count || sizeCol >= cells.Count) continue;
 
-                MatNameCell cell = MatNameCell.Parse(TdThRegex.Matches(trHtml)[nameCol].Groups[2].Value);
+                MatNameCell cell = MatNameCell.Parse(rawCells[nameCol].Groups[2].Value);
                 string name = CleanMatObjectName(cell.Text);
                 if (string.IsNullOrEmpty(name)) continue;
                 if (kind == "パッケージ")

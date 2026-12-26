@@ -235,7 +235,7 @@ namespace JavaHeapDumpTool
 
     public static class HistogramParser
     {
-        private static readonly Regex AnsiRegex = new Regex(@"\x1B\[[0-9;]*[A-Za-z]", RegexOptions.Compiled);
+        private static readonly Regex AnsiRegex = new Regex(@"\x1B\[[0-9;?]*[A-Za-z]", RegexOptions.Compiled);
         private static readonly Regex HeaderRegex = new Regex(@"^\s*num\s+#instances\s+#bytes\b", RegexOptions.Compiled | RegexOptions.IgnoreCase);
         private static readonly Regex PidLineRegex = new Regex(@"^\s*\d+:\s*$", RegexOptions.Compiled);
         private static readonly Regex TotalPrefixRegex = new Regex(@"^\s*Total(?:\s+(?=[0-9,+-])|\s*$)", RegexOptions.Compiled | RegexOptions.IgnoreCase);
@@ -1463,7 +1463,7 @@ namespace JavaHeapDumpTool
                                     ? "保持量は最大のもので " + ReportText.SizeThen(cld.RetainedBytes, "です。")
                                     : "保持量は計測していません。"),
                             RootCausePath = string.IsNullOrEmpty(cld.GcRootPath) ? cld.Warning : cld.GcRootPath,
-                            RecommendedAction = "再デプロイ時に解除されていない ThreadLocal・JDBC ドライバの登録・Timer スレッド・MBean を特定し、停止時に解除してください。"
+                            RecommendedAction = "再デプロイ時に未解除の ThreadLocal・JDBC ドライバ・MBean や未停止の Timer スレッドを特定し、アプリ停止時に解放してください。"
                         });
                     }
                 }

@@ -377,6 +377,10 @@ function Test-LauncherParameters {
         if (Test-Path -LiteralPath $outputPath -PathType Container) {
             return [PSCustomObject]@{ IsValid = $false; ErrorMessage = ('出力 Excel パスにはフォルダではなくファイルパスを指定してください: {0}' -f $outputPath); InfoMessage = '' }
         }
+        $outExt = [System.IO.Path]::GetExtension($outputPath)
+        if (-not [string]::Equals($outExt, '.xlsx', [System.StringComparison]::OrdinalIgnoreCase)) {
+            return [PSCustomObject]@{ IsValid = $false; ErrorMessage = ('出力 Excel パスの拡張子は .xlsx を指定してください: {0}' -f $outputPath); InfoMessage = '' }
+        }
     }
 
     $maxObj = [int](Get-LauncherOptionValue -Options $Parameters -Name 'MaxGraphObjects' -Default 0)

@@ -149,6 +149,44 @@ public sealed class ShopHeap
         h.Save(path, epochMs);
     }
 
+    // Malformed / edge-case structures: empty/out-of-range ArrayDeque ring, cyclic CHM & SkipList,
+    // BigInteger with non-int mag array, and String with negative offset.
+    public static void WriteMalformedEdgeCases(string path, long epochMs)
+    {
+        ShopHeap h = new ShopHeap();
+        long root = h.Class("java.lang.Object", 0, "", "");
+        h.Class("java.lang.String", root, "value:L coder:B offset:I count:I", "");
+        h.Class("byte[]", root, "", "");
+        h.Class("java.lang.Object[]", root, "", "");
+        h.Class("java.util.ArrayDeque", root, "elements:L head:I tail:I", "");
+        h.Class("java.util.concurrent.ConcurrentHashMap", root, "table:L baseCount:I", "");
+        h.Class("java.util.concurrent.ConcurrentHashMap$Node", root, "key:L val:L next:L", "");
+        h.Class("java.util.concurrent.ConcurrentHashMap$Node[]", root, "", "");
+        h.Class("java.util.concurrent.ConcurrentSkipListMap", root, "head:L", "");
+        h.Class("java.util.concurrent.ConcurrentSkipListMap$Index", root, "node:L down:L", "");
+        h.Class("java.util.concurrent.ConcurrentSkipListMap$Node", root, "key:L val:L next:L", "");
+        h.Class("java.math.BigInteger", root, "signum:I mag:L", "");
+
+        long badStr = h.Object("java.lang.String", "LBII", h.Bytes(Encoding.ASCII.GetBytes("abc")), 0, -5, 3);
+        long badBig = h.Object("java.math.BigInteger", "IL", 1, h.Bytes(new byte[] { 1, 2 }));
+        long ring = h.Object("java.util.ArrayDeque", "LII", h.Array("java.lang.Object[]", new long[0]), -1, 5);
+
+        // Self-looping CHM node (next points to itself)
+        long chmNodeId = h._next + 16;
+        long chmNode = h.Object("java.util.concurrent.ConcurrentHashMap$Node", "LLL", badStr, badBig, chmNodeId);
+        long chm = h.Object("java.util.concurrent.ConcurrentHashMap", "LI", h.Array("java.util.concurrent.ConcurrentHashMap$Node[]", new long[] { chmNode }), 10);
+
+        // Self-looping SkipList index (down = self) and node (next = self)
+        long slNodeId = h._next + 16;
+        long slNode = h.Object("java.util.concurrent.ConcurrentSkipListMap$Node", "LLL", badStr, badBig, slNodeId);
+        long slIdxId = h._next + 16;
+        long slIdx = h.Object("java.util.concurrent.ConcurrentSkipListMap$Index", "LL", slNode, slIdxId);
+        long slMap = h.Object("java.util.concurrent.ConcurrentSkipListMap", "L", slIdx);
+
+        h.Class("com.example.shop.EdgeCases", root, "", "RING:L CHM:L SKIP:L", ring, chm, slMap);
+        h.Save(path, epochMs);
+    }
+
     private static string Internal(string name)
     {
         if (name == "byte[]") return "[B";
@@ -500,6 +538,40 @@ try {
     $wrong = @($links | Where-Object { $_ -notmatch "^'14_容疑対象_前後比較図'!(A\d+)$" -or $targets[$Matches[1]] -notlike '容疑*' })
     Check ($links.Count -eq $deep.Targets.Count + 1 -and $wrong.Count -eq 0) 'the links lead to the start of a suspect'
 
+    # Regression: FigureReportBuilder.LinkSuspects must also link MAT "instance" suspects
+    # whose HolderMember is moved into SuspectTarget.Path (leaving SuspectTarget.Member empty).
+    $instRep = New-Report $pair $null
+    $instMat = New-Object JavaHeapDumpTool.EclipseMatComparisonResult
+    $instMat.HasData = $true; $instMat.Status = 'Success'; $instMat.MatInstallPath = 'C:\mat'
+    $instMat.BeforeHprofFile = 'before.hprof'; $instMat.AfterHprofFile = 'after.hprof'
+    $instMat.BeforeOverview = $report.EclipseMatResult.BeforeOverview; $instMat.AfterOverview = $report.EclipseMatResult.AfterOverview
+    $instDetail = New-Object JavaHeapDumpTool.EclipseMatSuspectDetail
+    $instDetail.Phase = 'After'; $instDetail.SuspectIndex = 1; $instDetail.OccupiedPercent = 42.0; $instDetail.OccupiedBytes = 10MB
+    $instDetail.Subject = 'OrderService'; $instDetail.HolderKind = 'instance'; $instDetail.HolderClass = 'com.acme.OrderService'; $instDetail.HolderMember = 'cache'
+    $instNode = New-Object JavaHeapDumpTool.EclipseMatPathNode
+    $instNode.ClassName = 'com.acme.OrderService'; $instNode.DisplayName = 'com.acme.OrderService'; $instNode.FieldName = 'cache'; $instNode.Label = ''; $instNode.GcRoot = ''; $instNode.RetainedBytes = 10MB
+    $instDetail.Path.Add($instNode)
+    $instMat.SuspectDetails.Add($instDetail)
+    $instRep.EclipseMatResult = $instMat
+    $instDeep = New-Object JavaHeapDumpTool.SuspectDeepDiveResult
+    $instDeep.Files[0] = 'before.hprof'; $instDeep.Files[2] = 'after.hprof'
+    $instTarget = New-Object JavaHeapDumpTool.SuspectTarget
+    $instTarget.Rank = 1; $instTarget.Kind = 'instance'; $instTarget.HolderClass = 'com.acme.OrderService'; $instTarget.Member = ''; $instTarget.Path = '.cache'
+    $instTarget.Layer = 'APP'; $instTarget.ItemType = 'Order'; $instTarget.Headline = 'instance suspect'; $instTarget.Detail = ''; $instTarget.Outcome = '増えたまま残存'; $instTarget.Unit = ' 件'
+    $instTarget.FieldOwner = 'com.acme.OrderService'
+    $instSnapB = New-Object JavaHeapDumpTool.SuspectSnapshot; $instSnapB.HolderExists = $true; $instSnapB.IsCollection = $true; $instSnapB.ValueText = 'HashMap'; $instSnapB.Count = 10; $instSnapB.Bytes = 1024
+    $instSnapA = New-Object JavaHeapDumpTool.SuspectSnapshot; $instSnapA.HolderExists = $true; $instSnapA.IsCollection = $true; $instSnapA.ValueText = 'HashMap'; $instSnapA.Count = 200; $instSnapA.Bytes = 10MB
+    $instTarget.States = [JavaHeapDumpTool.SuspectSnapshot[]]@($instSnapB, $null, $instSnapA)
+    $instDeep.Targets.Add($instTarget)
+    $instRep.SuspectDeepDive = $instDeep
+    $instXlsx = Join-Path $dir 'inst-link.xlsx'
+    [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($instRep, $instXlsx, 'Meiryo UI', $true)
+    $instParts = Read-Parts $instXlsx
+    $instSheetNames = Get-SheetNames $instParts
+    $matSheetIdx = [Array]::IndexOf($instSheetNames, '12_Eclipse_MAT図解') + 1
+    $instLinks = @(([xml]$instParts["xl/worksheets/sheet$matSheetIdx.xml"]).SelectNodes("//*[local-name()='hyperlink']") | ForEach-Object { $_.location })
+    Check ($instLinks.Count -eq 1 -and $instLinks[0] -match "^'14_容疑対象_前後比較図'!A\d+$") 'MAT instance suspect links to sheet 14 when HolderMember is in SuspectTarget.Path'
+
     $plain = Join-Path $dir 'plain.xlsx'
     [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($report, $plain, 'Meiryo UI', $false)
     Check ((Get-SheetNames (Read-Parts $plain)).Count -eq 11) 'no figure sheets without charts'
@@ -590,6 +662,24 @@ try {
     Check ($null -eq $nothing -and $broken.AnalysisNotes.Count -eq $notes + 1 -and $broken.AnalysisNotes[$notes] -match '比較できませんでした') 'a damaged dump is reported and does not stop the report'
     [JavaHeapDumpTool.OpenXmlReportBuilder]::Generate($broken, $one, 'Meiryo UI', $true)
     Check ((Get-SheetNames (Read-Parts $one))[-1] -eq '12_Eclipse_MAT図解') 'the other figures are still there'
+
+    # Regression: malformed ArrayDeque ring, cyclic CHM/SkipList chains, invalid BigInteger mag, and negative String offset
+    # must not throw DivideByZeroException / IndexOutOfRangeException or enter an infinite loop.
+    $edgePath = Join-Path $dir 'edge-cases.hprof'
+    [ShopHeap]::WriteMalformedEdgeCases($edgePath, $start + 2400000)
+    $edgeMat = New-Object JavaHeapDumpTool.EclipseMatComparisonResult
+    $edgeMat.HasData = $true
+    $idxEdge = 1
+    foreach ($fld in 'RING', 'CHM', 'SKIP') {
+        $ed = New-Object JavaHeapDumpTool.EclipseMatSuspectDetail
+        $ed.Phase = 'After'; $ed.SuspectIndex = $idxEdge++; $ed.OccupiedPercent = 10.0; $ed.OccupiedBytes = 1024
+        $ed.Subject = 'EdgeCases'; $ed.HolderKind = 'static'; $ed.HolderClass = 'com.example.shop.EdgeCases'; $ed.HolderMember = $fld
+        $edgeMat.SuspectDetails.Add($ed)
+    }
+    $edgeRep = New-Report ([ordered]@{ After = $edgePath }) $null
+    $edgeRep.EclipseMatResult = $edgeMat
+    $edgeRes = Invoke-SuspectDeepDive -Report $edgeRep -MaxTargets 10
+    Check ($null -ne $edgeRes -and $edgeRes.Targets.Count -eq 3) 'malformed ring, cyclic CHM/SkipList, bad BigInteger and negative String offset finish safely'
 
     # ----- Every kind of collection, as a real JVM stores it -----
     if ($JavaHome) {

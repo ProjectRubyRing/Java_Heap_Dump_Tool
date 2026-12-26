@@ -314,15 +314,28 @@ namespace JavaHeapDumpTool
         // References
         // =====================================================================
 
-        private static readonly string[] ColumnLetters = new string[257];
+        private static readonly string[] ColumnLetters = CreateColumnLetters();
+        private static readonly Regex RangeFormulaRegex = new Regex(@"^'?(.+?)'?!\$([A-Z]+)\$(\d+):\$\2\$(\d+)$", RegexOptions.Compiled);
+        private static readonly Regex RgbHexRegex = new Regex("^#?([0-9A-Fa-f]{2})?[0-9A-Fa-f]{6}$", RegexOptions.Compiled);
+
+        private static string[] CreateColumnLetters()
+        {
+            string[] arr = new string[257];
+            for (int col = 1; col < arr.Length; col++)
+            {
+                string letters = "";
+                for (int c = col; c > 0; c = (c - 1) / 26) letters = (char)('A' + (c - 1) % 26) + letters;
+                arr[col] = letters;
+            }
+            return arr;
+        }
 
         public static string ToColLetter(int col)
         {
-            string letters = col < ColumnLetters.Length ? ColumnLetters[col] : null;
-            if (letters != null) return letters;
-            letters = "";
+            if (col <= 0) throw new ArgumentOutOfRangeException("col");
+            if (col < ColumnLetters.Length) return ColumnLetters[col];
+            string letters = "";
             for (int c = col; c > 0; c = (c - 1) / 26) letters = (char)('A' + (c - 1) % 26) + letters;
-            if (col < ColumnLetters.Length) ColumnLetters[col] = letters;
             return letters;
         }
 
@@ -334,7 +347,7 @@ namespace JavaHeapDumpTool
         // The cells of a chart range such as 'Sheet'!$A$5:$A$9, so that the chart can store their values.
         internal object[] ReadRange(string formula)
         {
-            Match m = Regex.Match(formula ?? "", @"^'?(.+?)'?!\$([A-Z]+)\$(\d+):\$\2\$(\d+)$");
+            Match m = RangeFormulaRegex.Match(formula ?? "");
             XlsxSheet sheet = m.Success ? FindSheet(m.Groups[1].Value.Replace("''", "'")) : null;
             if (sheet == null) return new object[0];
             int col = 0, first = int.Parse(m.Groups[3].Value, CultureInfo.InvariantCulture), last = int.Parse(m.Groups[4].Value, CultureInfo.InvariantCulture);
@@ -722,7 +735,7 @@ namespace JavaHeapDumpTool
 
         internal static bool IsRgbHex(string hex)
         {
-            return hex != null && Regex.IsMatch(hex, "^#?([0-9A-Fa-f]{2})?[0-9A-Fa-f]{6}$");
+            return hex != null && RgbHexRegex.IsMatch(hex);
         }
 
         // RRGGBB, without the # or the leading transparency of AARRGGBB.

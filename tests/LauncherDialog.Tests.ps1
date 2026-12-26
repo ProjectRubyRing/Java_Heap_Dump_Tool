@@ -267,6 +267,15 @@ Test-Case 'Test-LauncherParameters: OutputPath に既存フォルダを指定し
     $vOutDir.IsValid -eq $false -and $vOutDir.ErrorMessage -match 'フォルダではなくファイルパス'
 }
 
+$vOutExt = Test-LauncherParameters -Parameters @{
+    InputMode  = 'InputDir'
+    InputDir   = $fixtureDir
+    OutputPath = (Join-Path $tmpRoot 'report.csv')
+}
+Test-Case 'Test-LauncherParameters: OutputPath の拡張子が .xlsx 以外はエラー' {
+    $vOutExt.IsValid -eq $false -and $vOutExt.ErrorMessage -match '\.xlsx'
+}
+
 $vBadCfg = Test-LauncherParameters -Parameters @{
     InputMode  = 'InputDir'
     InputDir   = $fixtureDir

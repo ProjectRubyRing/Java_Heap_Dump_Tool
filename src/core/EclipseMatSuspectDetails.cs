@@ -238,7 +238,13 @@ namespace JavaHeapDumpTool
                 {
                     if (rows[i].Name.Depth != row.Name.Depth + 1) continue;
                     Match total = TotalRegex.Match(rows[i].Name.Text);
-                    if (total.Success) { count = Math.Max(count, int.Parse(total.Groups[1].Value.Replace(",", ""), CultureInfo.InvariantCulture)); continue; }
+                    if (total.Success)
+                    {
+                        long totalCount;
+                        if (long.TryParse(total.Groups[1].Value.Replace(",", ""), NumberStyles.Integer, CultureInfo.InvariantCulture, out totalCount))
+                            count = Math.Max(count, (int)Math.Min(totalCount, (long)int.MaxValue));
+                        continue;
+                    }
                     count++;
                     int rank = i + 1 < rows.Count && rows[i + 1].Name.Depth > rows[i].Name.Depth ? 3
                         : rows[i].Name.GcRoot == "System Class" ? 2 : rows[i].Name.GcRoot.Length > 0 ? 1 : 0;

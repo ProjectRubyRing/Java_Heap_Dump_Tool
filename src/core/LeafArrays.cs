@@ -60,6 +60,11 @@ namespace JavaHeapDumpTool
         public ClassMeta ClassOf(int array) { return _classes[TypeOf(array)]; }
         private int TypeOf(int array) { return (_sizes[array] & 7) + FirstType; }
 
+        public void NoteUntraced(long count)
+        {
+            if (count > 0) Untraced += count;
+        }
+
         public void Add(PagedObjectIdMap map, long id, int bytes, byte type)
         {
             if (Count == Capacity)
