@@ -20,6 +20,9 @@ function Write-Histogram([string]$path, [int]$size) {
 }
 $root = Join-Path ([IO.Path]::GetTempPath()) ('heap-boundaries-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
+# Paths of Eclipse MAT and Java 8 that are saved on this PC must not take part in the tests.
+$previousToolPaths = $env:HEAP_TOOL_PATHS_FILE
+$env:HEAP_TOOL_PATHS_FILE = Join-Path $root 'no-tool-paths.json'
 try {
     $before = Join-Path $root 'before.txt'
     $during = Join-Path $root 'during.txt'
@@ -112,4 +115,7 @@ try {
         } finally { $locked.Dispose() }
         Check ((Get-FileHash -LiteralPath $out).Hash -eq $hash) 'failed publication preserves prior XLSX'
     }
-} finally { Remove-Item -LiteralPath $root -Recurse -Force }
+} finally {
+    $env:HEAP_TOOL_PATHS_FILE = $previousToolPaths
+    Remove-Item -LiteralPath $root -Recurse -Force
+}

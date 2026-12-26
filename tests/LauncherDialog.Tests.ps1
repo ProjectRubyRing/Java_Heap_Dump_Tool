@@ -21,6 +21,9 @@ $batScript  = Join-Path $repoRoot 'Analyze-HeapDumps.bat'
 
 if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+# この PC に保存した初期設定 (Eclipse MAT / Java 8 のパス) が、テスト結果に影響しないようにする
+$previousToolPaths = $env:HEAP_TOOL_PATHS_FILE
+$env:HEAP_TOOL_PATHS_FILE = Join-Path $tmpRoot 'no-tool-paths.json'
 
 Add-Type -AssemblyName System.IO.Compression
 Add-Type -AssemblyName System.IO.Compression.FileSystem
@@ -340,6 +343,20 @@ try {
     $st.InputTabControl.SelectedIndex = 0
     [System.Windows.Forms.Application]::DoEvents()
     Test-Case ('レイアウト: 全タブの入力欄・ボタンがタブ領域内に収まる' + $tabLayoutMsg) { $tabLayoutOk }
+
+    # 文字の大きさに合わせて拡大された後の高さが画面を超えると、下端の解析実行ボタンに届かない
+    $screenHeight = ([System.Windows.Forms.Screen]::AllScreens | ForEach-Object { $_.WorkingArea.Height } | Measure-Object -Maximum).Maximum
+    Test-Case ('レイアウト: フォームの高さ {0} が作業領域 {1} に収まる' -f $form.Height, $screenHeight) { $form.Height -le $screenHeight }
+
+    $defaultWidth = $form.Width
+    $form.Width = $form.MinimumSize.Width
+    [System.Windows.Forms.Application]::DoEvents()
+    $analysisGroup = $st.GroupBoxes[1]
+    $analysisTable = $analysisGroup.Controls[0]
+    $cutOff = @($analysisTable.Controls | Where-Object { $analysisTable.Top + $_.Bottom -gt $analysisGroup.DisplayRectangle.Bottom } | ForEach-Object { $_.Text })
+    Test-Case ('レイアウト: 狭い幅で折り返しても、解析オプションの下端が切れない ' + ($cutOff -join ', ')) { $cutOff.Count -eq 0 }
+    $form.Width = $defaultWidth
+    [System.Windows.Forms.Application]::DoEvents()
 
     # ZIP パス入力 (二重引用符付き) + NoDialog チェック
     $st.ZipPathTextBox.Text = ('"{0}"' -f $zipFixture)
@@ -695,6 +712,7 @@ Test-Case 'Analyze-HeapDumps.bat: BOM なし・純粋 ASCII・CRLF' {
 $psFiles = @(
     $mainScript,
     (Join-Path $psModDir 'LauncherDialog.psm1'),
+    (Join-Path $psModDir 'ToolPathSettings.psm1'),
     (Join-Path $repoRoot 'tests\LauncherDialog.Tests.ps1')
 )
 $allPsValid = $true
@@ -708,6 +726,7 @@ Test-Case 'PowerShell スクリプト/モジュール: Windows PowerShell 5.1 �
     $allPsValid
 }
 
+$env:HEAP_TOOL_PATHS_FILE = $previousToolPaths
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" ランチャー・BAT テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })

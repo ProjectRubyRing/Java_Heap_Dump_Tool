@@ -28,6 +28,9 @@ function Read-XlsxXml($file, $part) {
 
 $root = Join-Path ([IO.Path]::GetTempPath()) ('jhat test ' + [guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($root)
+# Paths of Eclipse MAT and Java 8 that are saved on this PC must not take part in the tests.
+$previousToolPaths = $env:HEAP_TOOL_PATHS_FILE
+$env:HEAP_TOOL_PATHS_FILE = Join-Path $root 'no-tool-paths.json'
 try {
     $ext = if ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) { '.exe' } else { '' }
     $bin = Join-Path $root 'java 8/bin'
@@ -196,6 +199,12 @@ try {
         & $cli @common -Java8Path $jdk.Java -BeforeFiles (Join-Path $dumps '01_before_histogram.txt') | Out-Null
         $noHeap = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
         Check (-not $noHeap.java8Jhat.hasData -and $noHeap.java8Jhat.warningMessage -match 'HPROF') 'histogram-only input falls back'
+        [IO.File]::WriteAllText($env:HEAP_TOOL_PATHS_FILE, (@{ java8Path=$jdk.Java } | ConvertTo-Json))
+        Set-TestOutput 'saved-path'
+        & $cli @common @pair | Out-Null
+        [IO.File]::Delete($env:HEAP_TOOL_PATHS_FILE)
+        $result = Get-Content -Raw -Encoding UTF8 -LiteralPath $json | ConvertFrom-Json
+        Check ($result.java8Jhat.hasData -and (Read-XlsxXml $out 'xl/workbook.xml').workbook.sheets.sheet[9].name -ceq '11_Java8_jhat分析結果') 'the path saved on this PC is enough to run jhat'
 
         $common.NoCharts = $false
         Set-TestOutput 'figures'
@@ -213,5 +222,6 @@ try {
         Check ($names.Count -eq 11 -and $names[10] -ceq '13_Java8_jhat図解') 'topSuspectDetails 0 leaves out the comparison of the contents'
     }
 } finally {
+    $env:HEAP_TOOL_PATHS_FILE = $previousToolPaths
     Remove-Item -LiteralPath $root -Recurse -Force
 }

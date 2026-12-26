@@ -33,6 +33,7 @@ jobs:
             '.\tests\Chronology.Tests.ps1',
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1',
+            '.\tests\ToolPathSettings.Tests.ps1',
             '.\tests\EclipseMat.Tests.ps1',
             '.\tests\ReportBoundaries.Tests.ps1',
             '.\tests\SuspectFigures.Tests.ps1'
@@ -86,6 +87,7 @@ jobs:
             '.\tests\Chronology.Tests.ps1',
             '.\tests\ZipInputDiscovery.Tests.ps1',
             '.\tests\LauncherDialog.Tests.ps1',
+            '.\tests\ToolPathSettings.Tests.ps1',
             '.\tests\EclipseMat.Tests.ps1',
             '.\tests\ReportBoundaries.Tests.ps1',
             '.\tests\SuspectFigures.Tests.ps1'
@@ -109,6 +111,7 @@ jobs:
           pwsh -NoProfile -File tests/EclipseMat.Tests.ps1
           pwsh -NoProfile -File tests/ZipInputDiscovery.Tests.ps1
           pwsh -NoProfile -File tests/ReportBoundaries.Tests.ps1
+          pwsh -NoProfile -File tests/ToolPathSettings.Tests.ps1
       - uses: actions/setup-java@v4
         with:
           distribution: temurin

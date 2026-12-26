@@ -46,6 +46,7 @@ AWS ECS コンテナ上の **OpenJDK 21 + JBoss EAP 8.1.9** にデプロイさ�
 
 5. **Eclipse MAT・jhat の図解と、容疑対象の前後比較図**
    - MAT または jhat を指定すると、それぞれの結果を図で示すシートと、**容疑対象に何が入っているかを試験前後で並べた図**を追加します（[図の読み方](#mat--jhat-の図解と容疑対象の前後比較)）。
+   - MAT と Java 8 のパスは、一度保存すれば次回から指定不要です（[初期設定](#eclipse-mat-と-java-8-のパスを初期設定に保存する)）。
 
 ---
 
@@ -56,7 +57,8 @@ Java_Heap_Dump_Tool/
 ├── Analyze-HeapDumps.bat                # ダブルクリック起動用ランチャー (64bit PS 5.1 / GUI 実行設定ダイアログ起動)
 ├── Analyze-HeapDumps.ps1                # メイン CLI エントリポイント (Windows 11 / PowerShell 5.1)
 ├── config/
-│   └── analysis-config.sample.json      # 対象パッケージ・フェーズ正規表現・閾値・出力設定
+│   ├── analysis-config.sample.json      # 対象パッケージ・フェーズ正規表現・閾値・出力設定
+│   └── tool-paths.json                  # この PC の Eclipse MAT・Java 8 のパス (ダイアログで保存すると作成。Git 管理外)
 ├── src/
 │   ├── core/
 │   │   ├── HeapDumpEngine.cs            # C# 5.0 HPROF バイナリ解析・Dominator Tree・GC Root BFS・JBoss/WAR 診断
@@ -87,6 +89,7 @@ Java_Heap_Dump_Tool/
 │       ├── ZipInputDiscovery.psm1       # ZIP 内ダンプ自動認識・Windows Forms 選択ダイアログ・一時展開
 │       ├── LauncherDialog.psm1          # 全 CLI 機能を選択・起動できる Windows Forms 実行設定ランチャーダイアログ
 │       ├── DialogStyle.ps1              # 2 つのダイアログに共通の配色と状態表示
+│       ├── ToolPathSettings.psm1        # Eclipse MAT・Java 8 のパス (初期設定) の保存と読み込み
 │       ├── HprofComparison.ps1          # 補助解析用の HPROF 選択・gzip 展開
 │       ├── Java8JhatRunner.psm1         # JDK 8 の検出、jhat の実行、一時ファイルの削除
 │       ├── EclipseMatRunner.psm1        # Eclipse MAT の実行とレポート収集
@@ -120,6 +123,7 @@ Java_Heap_Dump_Tool/
     ├── SuspectFigures.Tests.ps1         # 図解、前後比較、伏せ字、全シートの名前・配色・印刷範囲、Excel で保存した結果との一致 (JDK・MAT・Excel 不要)
     ├── java/HeldCollections.java        # 実 JVM の各種コレクションを照合するためのダンプ生成 (-JavaHome 指定時)
     ├── CaptureCommand.Tests.ps1         # ECS 取得コマンドの構築・失敗処理の検証
+    ├── ToolPathSettings.Tests.ps1       # Eclipse MAT・Java 8 のパスの保存、ダイアログへの反映、引数を省略した実行の検証 (MAT・JDK・Excel 不要)
     └── LauncherDialog.Tests.ps1         # .bat 起動・GUI 実行設定ランチャーダイアログ検証テスト (JDK・Excel 不要)
 ```
 
@@ -146,6 +150,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\HeapDumpTool.Tests.ps1
 powershell -ExecutionPolicy Bypass -File .\tests\TwoFileComparison.Tests.ps1   # 2ファイル (Before / After) 比較モード
 powershell -ExecutionPolicy Bypass -File .\tests\ZipInputDiscovery.Tests.ps1   # ZIP 自動認識・選択ダイアログ
 powershell -ExecutionPolicy Bypass -File .\tests\LauncherDialog.Tests.ps1      # .bat 起動・GUI 実行設定ダイアログ
+powershell -ExecutionPolicy Bypass -File .\tests\ToolPathSettings.Tests.ps1    # Eclipse MAT・Java 8 のパスの初期設定
 powershell -ExecutionPolicy Bypass -File .\tests\LeakEvidence.Tests.ps1        # フェーズが異なるHPROF・不完全な入力を誤判定しない
 powershell -ExecutionPolicy Bypass -File .\tests\GraphRetention.Tests.ps1      # 強参照と共有配列の保持量を確認
 powershell -ExecutionPolicy Bypass -File .\tests\CollectionDiagnostics.Tests.ps1 # 肥大化コレクションの要素数・容量・N/A 表示を確認
@@ -164,7 +169,7 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
   - **フォルダ自動認識 (`-InputDir` / `-Recurse`)**: ダンプ格納フォルダを指定して自動探索
   - **フェーズ別ファイル指定 (`-BeforeFiles` / `-DuringFiles` / `-AfterFiles`)**: 各フェーズのファイルを複数指定（Before/After の2ファイル比較にも対応）
   - **マニフェスト JSON (`-ManifestPath`)**: JSON マニフェストを指定
-- **解析オプション**: `-AppPackagePrefixes`、`-ConfigPath`、`-AnalysisMode`、`-MaxGraphObjects`、`-Java8Path`、`-EclipseMatPath`、`-ForceRecompile`
+- **解析オプション**: `-AppPackagePrefixes`、`-ConfigPath`、`-AnalysisMode`、`-MaxGraphObjects`、`-Java8Path`、`-EclipseMatPath`、`-ForceRecompile`。MAT と Java 8 のパスは「保存」を押すと、次回から自動で入力されます（[初期設定](#eclipse-mat-と-java-8-のパスを初期設定に保存する)）
 - **レポート出力オプション**: `-OutputPath`、`-ExcelEngine`、`-OpenReport`、`-ExportJsonSummary`、`-NoCharts`
 - **実行コマンドプレビュー**: 選択内容に対応する PowerShell コマンドラインをリアルタイム表示＆クリップボードへコピー可能
 - **「解析実行」ボタン (処理開始)**: ダイアログ下部に常時表示される黒いボタンです。クリックすると入力内容を検証し、問題がなければそのまま解析を開始します。入力が不足している場合は、ステータス欄に `⚠` と不足内容を表示し、ダイアログは開いたままにします。ZIP 内対象選択ダイアログの「解析開始」ボタンも同じ動作で、未選択のままクリックしても閉じずに注意を表示します。
@@ -488,8 +493,8 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
 | `-AppPackagePrefixes` | 設定 JSON 準拠 | 対象 WAR アプリのパッケージプレフィックス配列 |
 | `-AnalysisMode` | `Auto` | `Auto` / `Full` / `Pruned` / `Streaming` |
 | `-MaxGraphObjects` | `22000000` | Dominator Tree フル構築の上限オブジェクト数 (RAM 32GB 機なら `35000000` 等へ拡張可) |
-| `-Java8Path` | 空欄 | ローカルの JDK 8 の `bin\java.exe`。設定 JSON では `analysis.java8Path` |
-| `-EclipseMatPath` | 空欄 | Eclipse MAT の展開先。設定 JSON では `analysis.eclipseMatPath` |
+| `-Java8Path` | [初期設定](#eclipse-mat-と-java-8-のパスを初期設定に保存する)のパス | ローカルの JDK 8 の `bin\java.exe`。初期設定がなければ設定 JSON の `analysis.java8Path`。`''` を指定すると初期設定を使いません |
+| `-EclipseMatPath` | [初期設定](#eclipse-mat-と-java-8-のパスを初期設定に保存する)のパス | Eclipse MAT の展開先。初期設定がなければ設定 JSON の `analysis.eclipseMatPath`。`''` を指定すると初期設定を使いません |
 | `-ExcelEngine` | `Com` | 保存方法。`Com` (Microsoft Excel で保存) / `Auto` (Excel で保存できなければ OpenXml に切り替え) / `OpenXml` (Excel 不要)。レポートの内容は同じ |
 | `-OutputPath` | `.\output\HeapLeakReport_<日時>.xlsx` | 出力 Excel パス |
 | `-ExportJsonSummary` | `false` | CI/自動連携向けに `.summary.json` も出力 |
@@ -512,6 +517,48 @@ powershell -ExecutionPolicy Bypass -File .\tests\SuspectFigures.Tests.ps1      #
   - `GC.heap_dump` はヒープ使用量と同程度のディスク空き容量を一時消費し、数秒〜数十秒の STW が発生します。本番トラフィックのない性能試験環境・またはターゲットグループから切り離したタスクで実行し、`ephemeralStorage` の余裕を確保してください。
 - **`.hprof.gz` の読み込みで "heap dump end record (0x2C) is missing" 等の EOF エラーになる場合:**
   - `jcmd GC.heap_dump -gz` の出力は複数の gzip メンバーを連結した形式（マルチメンバー）になることがあり、Windows PowerShell 5.1（.NET Framework）の `GZipStream` は先頭メンバーしか展開できません。末尾メンバーの CRC / サイズ検証で弾かれるか、途中で EOF になります。採取は `-gz` なし（非圧縮）にするか、外部で展開してから `.hprof` を渡してください。
+
+## Eclipse MAT と Java 8 のパスを初期設定に保存する
+
+Eclipse MAT と Java 8 (jhat) のパスは、一度保存すれば、次回から指定しなくても使えます。
+
+1. `Analyze-HeapDumps.bat` をダブルクリックして、実行設定ダイアログを開きます。
+2. 「2. 解析オプション」の「Eclipse MAT パス」と「Java 8 パス」に、インストール先を指定します。片方だけでもかまいません。
+3. その下の「パスの初期設定」で「保存」を押します。MAT や JDK 8 が見つからないパスは保存しません。
+
+次回からは、保存したパスがダイアログの入力欄に入ります。CLI でも、`-EclipseMatPath` と `-Java8Path` を省略すると、保存したパスを使います。
+
+| したいこと | 操作 |
+|---|---|
+| 今回だけ使わない | 入力欄を空にして実行する。CLI では `-EclipseMatPath ''` や `-Java8Path ''` を指定する（コマンドプロンプトから `.bat` を使う場合は `""`） |
+| 今回だけ別のパスを使う | 入力欄を書き換えて、保存せずに実行する。CLI では引数で指定する |
+| 保存したパスを変える | 入力欄を書き換えて「保存」を押す |
+| 初期設定から外す | 入力欄を空にして「保存」を押す |
+
+**使うパスの決まり方**
+
+1. ダイアログの入力欄、または CLI の引数
+2. 初期設定（入力欄や引数を空にした場合は使いません）
+3. 設定 JSON の `analysis.eclipseMatPath` / `analysis.java8Path`
+
+**保存先**
+
+`config\tool-paths.json` に保存します。インストール先は PC ごとに異なるため、Git の管理対象にはしていません。次の形式で直接書くこともできます。パスの `\` は `\\` と書いてください。
+
+```json
+{
+  "eclipseMatPath": "C:\\tools\\mat",
+  "java8Path": "C:\\pleiades\\java\\8\\bin\\java.exe"
+}
+```
+
+ツールを新しいフォルダに入れ替えるときは、このファイルをコピーすると設定を引き継げます。ツールを共有フォルダに置く場合など、保存先を変えたいときは、環境変数 `HEAP_TOOL_PATHS_FILE` にファイルのフルパスを指定します。
+
+**使えない場合の動作**
+
+- ヒストグラムだけの入力では、初期設定の MAT と jhat を使わずに通常の分析だけを行います。解析できる HPROF がないためで、警告は表示しません。
+- 保存後に MAT や JDK 8 を移動・削除した場合は、警告を表示して通常の分析だけを行います。新しいパスを保存し直してください。
+- `tool-paths.json` を読み込めない場合、ダイアログでは「パスの初期設定」の欄に表示します。CLI では、解析を始める前にエラーで停止します。
 
 ## MAT / jhat の図解と、容疑対象の前後比較
 
@@ -546,7 +593,7 @@ Eclipse MAT（`-EclipseMatPath`）または Java 8 jhat（`-Java8Path`）の結�
 ## Java 8 jhat による試験前後比較
 
 1. `Analyze-HeapDumps.bat` を開き、同じ試験の Before と After の HPROF を選択します。フォルダ、ZIP、マニフェストからも読み込めます。
-2. 「解析オプション」の「Java 8 パス (任意)」で「参照...」を押し、Eclipse に同梱された **JDK 8** の `java.exe` を指定します。配置例は `C:\pleiades\java\8\bin\java.exe` です。
+2. 「解析オプション」の「Java 8 パス (任意)」で「参照...」を押し、Eclipse に同梱された **JDK 8** の `java.exe` を指定します。配置例は `C:\pleiades\java\8\bin\java.exe` です。[初期設定に保存](#eclipse-mat-と-java-8-のパスを初期設定に保存する)しておけば、次回からこの手順は不要です。
 3. 「解析実行」を押します。成功すると、通常シートの後に **`11_Java8_jhat分析結果`** が追加されます。Eclipse MAT も指定した場合は両方の結果を別シートに出力します。
 
 ```powershell
@@ -557,7 +604,7 @@ Eclipse MAT（`-EclipseMatPath`）または Java 8 jhat（`-Java8Path`）の結�
 
 **パスの扱い**
 
-JDK のルート、`bin`、`bin\javaw.exe`、`bin\jhat.exe`、JDK 内の `jre\bin\java.exe` も指定できます。GUI または CLI の指定を優先し、空欄なら設定 JSON の `analysis.java8Path` を参照します。どちらも空なら Java は起動しません。指定先の実行ファイルを起動するため、信頼できる JDK と設定ファイルを使用してください。`PATH` や `JAVA_HOME` の変更は不要です。
+JDK のルート、`bin`、`bin\javaw.exe`、`bin\jhat.exe`、JDK 内の `jre\bin\java.exe` も指定できます。GUI または CLI の指定を優先し、CLI で省略した場合は[初期設定](#eclipse-mat-と-java-8-のパスを初期設定に保存する)、それもなければ設定 JSON の `analysis.java8Path` を参照します。どれも空なら Java は起動しません。指定先の実行ファイルを起動するため、信頼できる JDK と設定ファイルを使用してください。`PATH` や `JAVA_HOME` の変更は不要です。
 
 **結果の読み方**
 - 全体のオブジェクト数、合計サイズ、インスタンスのあるクラス名数、クラス定義数、GC Root 数を比較します。同名クラスは ClassLoader をまたいで合算します。サイズは jhat の `getSize()` による推定値で、通常分析や `GC.class_histogram` とは算出方法が異なります。
@@ -577,7 +624,7 @@ JDK のルート、`bin`、`bin\javaw.exe`、`bin\jhat.exe`、JDK 内の `jre\bi
 Windows 11 環境に展開した **Eclipse MAT (Memory Analyzer Tool 1.17.0)** のフルパスを GUI ダイアログの「Eclipse MAT パス (任意)」または CLI オプション `-EclipseMatPath`（あるいは設定 JSON の `analysis.eclipseMatPath`）で指定すると、通常の 9 シート解析に加えて Eclipse MAT による詳細解析を実行し、試験前後の詳細比較をまとめた **`10_Eclipse_MAT分析結果`** シートを追加出力します。
 
 - **ダウンロードリンク**: https://www.eclipse.org/downloads/download.php?file=/mat/1.17.0/rcp/MemoryAnalyzer-1.17.0.20260601-win32.win32.x86_64.zip
-- **指定方法**: 展開先フォルダ（例: `C:\tools\mat`）または `ParseHeapDump.bat` / `MemoryAnalyzer.exe` のフルパスを指定してください。
+- **指定方法**: 展開先フォルダ（例: `C:\tools\mat`）または `ParseHeapDump.bat` / `MemoryAnalyzer.exe` のフルパスを指定してください。[初期設定に保存](#eclipse-mat-と-java-8-のパスを初期設定に保存する)しておけば、次回から指定は不要です。
 - **実行内容**: 各 HPROF で `overview`・`suspects`・`top_components` を実行します。`suspects2` は2点では Before → After の1回、3点では Before → During と During → After の2回実行します。概要と上位コンポーネントは3点の値と両区間の差分を並べ、リーク候補は各時点・各区間を区別します。区間ごとの取得状況はシート 01、MAT シートと JSON に記録します。
 - **差分の扱い**: MAT の一覧に片側しか出ていない項目は、ゼロ・新規・解消とはせず、差分を N/A と表示します。MAT の前後差分と標準分析は別の根拠であり、同じ JVM・同じ採取条件だったことを確認してください。
 - **入力の確認**: 明示指定したファイルが解析できない場合、別フェーズのファイルで代用しません。マニフェストは省略できますが、記載した採取時刻が不正、または HPROF ヘッダーと矛盾する場合は確認を求めます。

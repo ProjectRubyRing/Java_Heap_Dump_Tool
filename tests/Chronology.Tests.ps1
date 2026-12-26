@@ -36,6 +36,9 @@ function Invoke-Case([string]$name, [object[]]$entries, [bool]$shouldFail = $fal
     Check (Test-Path -LiteralPath $out) "$name produced XLSX"
     return (Get-Content -LiteralPath ([IO.Path]::ChangeExtension($out, '.summary.json')) -Raw | ConvertFrom-Json)
 }
+# Paths of Eclipse MAT and Java 8 that are saved on this PC must not take part in the tests.
+$previousToolPaths = $env:HEAP_TOOL_PATHS_FILE
+$env:HEAP_TOOL_PATHS_FILE = Join-Path $root 'no-tool-paths.json'
 try {
     Import-Module (Join-Path $repo 'src/powershell/InputDiscovery.psm1') -Force
     $rules = (Get-Content -Raw -Encoding UTF8 (Join-Path $repo 'config/analysis-config.sample.json') | ConvertFrom-Json).phaseDetection
@@ -217,4 +220,7 @@ try {
     Check ($noteAll -like '*2026-12-14T12:00:00*2026-12-14T11:00:00*' -and
         $noteAll -like '*2026-12-14T11:00:00*2026-12-14T10:00:00*') '3-point triple discloses both timestamp conflicts instead of overwriting the first'
 }
-finally { Remove-Item -LiteralPath $root -Recurse -Force }
+finally {
+    $env:HEAP_TOOL_PATHS_FILE = $previousToolPaths
+    Remove-Item -LiteralPath $root -Recurse -Force
+}

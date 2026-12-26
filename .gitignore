@@ -13,3 +13,6 @@ sample-data/
 bin/
 obj/
 *.class
+
+# Install paths of Eclipse MAT and Java 8 on this PC, saved in the launcher dialog
+config/tool-paths.json

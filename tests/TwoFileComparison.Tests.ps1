@@ -29,6 +29,9 @@ $mainScript = Join-Path $repoRoot 'Analyze-HeapDumps.ps1'
 
 if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+# この PC に保存した初期設定 (Eclipse MAT / Java 8 のパス) が、テスト結果に影響しないようにする
+$previousToolPaths = $env:HEAP_TOOL_PATHS_FILE
+$env:HEAP_TOOL_PATHS_FILE = Join-Path $tmpRoot 'no-tool-paths.json'
 
 $script:Passed = 0
 $script:Failed = 0
@@ -822,6 +825,7 @@ if (Test-Path -LiteralPath $x3) {
     }
 }
 
+$env:HEAP_TOOL_PATHS_FILE = $previousToolPaths
 Write-Host ''
 Write-Host '=========================================' -ForegroundColor Cyan
 Write-Host (" 2ファイル比較テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })

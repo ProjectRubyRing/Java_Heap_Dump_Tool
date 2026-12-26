@@ -4,6 +4,7 @@ Set-StrictMode -Version Latest
 . (Join-Path $PSScriptRoot 'DialogStyle.ps1')
 Import-Module (Join-Path $PSScriptRoot 'Java8JhatRunner.psm1') -Scope Local
 Import-Module (Join-Path $PSScriptRoot 'EclipseMatRunner.psm1') -Scope Local
+Import-Module (Join-Path $PSScriptRoot 'ToolPathSettings.psm1') -Scope Local
 
 function Get-LauncherSafeCount {
     param($Value)
@@ -186,16 +187,13 @@ function Format-AnalyzerCommandPreview {
         $tokens.Add([string]$maxGraphObjects)
     }
 
-    $eclipseMatPath = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $Parameters -Name 'EclipseMatPath' -Default ''))
-    if (-not [string]::IsNullOrEmpty($eclipseMatPath)) {
-        $tokens.Add('-EclipseMatPath')
-        $tokens.Add((Format-PowerShellSingleQuoted $eclipseMatPath))
-    }
-
-    $java8Path = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $Parameters -Name 'Java8Path' -Default ''))
-    if (-not [string]::IsNullOrEmpty($java8Path)) {
-        $tokens.Add('-Java8Path')
-        $tokens.Add((Format-PowerShellSingleQuoted $java8Path))
+    $clearedPaths = @(Get-LauncherOptionValue -Options $Parameters -Name 'ClearedToolPaths' -Default @())
+    foreach ($name in 'EclipseMatPath', 'Java8Path') {
+        $toolPath = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $Parameters -Name $name -Default ''))
+        if (-not [string]::IsNullOrEmpty($toolPath) -or $name -in $clearedPaths) {
+            $tokens.Add("-$name")
+            $tokens.Add((Format-PowerShellSingleQuoted $toolPath))
+        }
     }
 
     $outputPath = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $Parameters -Name 'OutputPath' -Default ''))
@@ -496,6 +494,17 @@ function Test-LauncherEclipseMatPath {
     return [PSCustomObject]@{ State = 'Available'; Message = ('Eclipse MAT を検出しました ({0})。「10_Eclipse_MAT分析結果」シートを追加します。' -f (Split-Path -Leaf $mat.LauncherPath)) }
 }
 
+function Get-LauncherToolCheck {
+    # What the two path fields point to, and the names of the tools that are not there.
+    param([Parameter(Mandatory = $true)]$Parameters)
+    $mat = Test-LauncherEclipseMatPath -PathValue $Parameters.EclipseMatPath
+    $java8 = Resolve-Java8JhatInstallation -Path $Parameters.Java8Path
+    $missing = @()
+    if ($mat.State -eq 'Missing') { $missing += 'Eclipse MAT' }
+    if ($java8.State -eq 'Missing') { $missing += 'Java 8 jhat' }
+    return [PSCustomObject]@{ Mat = $mat; Java8 = $java8; Missing = $missing }
+}
+
 function New-AnalyzerLauncherForm {
     <#
     .SYNOPSIS
@@ -532,20 +541,12 @@ function New-AnalyzerLauncherForm {
         }
     }
 
-    # 画面高さ: 全セクションが無理なく収まる高さを既定とし、小さい画面では作業領域に収める
-    # (収まらない場合は本体パネルの縦スクロールで全項目に到達できる)
-    $desiredHeight = 820
-    try {
-        $wa = [System.Windows.Forms.Screen]::PrimaryScreen.WorkingArea
-        if ($wa.Height -gt 0 -and ($desiredHeight -gt ($wa.Height - 40))) {
-            $desiredHeight = [Math]::Max(560, $wa.Height - 40)
-        }
-    }
-    catch {}
+    $savedTools = Read-ToolPathSettings
 
     $form = New-Object System.Windows.Forms.Form
     $form.Text = 'Java Heap Dump & Leak Analyzer - 実行設定'
-    $form.Size = New-Object System.Drawing.Size(860, $desiredHeight)
+    # 全セクションが無理なく収まる高さ。小さい画面では、この関数の最後で作業領域に収める
+    $form.Size = New-Object System.Drawing.Size(860, 820)
     $form.MinimumSize = New-Object System.Drawing.Size(780, 560)
     $form.StartPosition = [System.Windows.Forms.FormStartPosition]::CenterScreen
     $form.AutoScaleMode = [System.Windows.Forms.AutoScaleMode]::Font
@@ -906,13 +907,26 @@ function New-AnalyzerLauncherForm {
     $lblJava8Hint.AutoSize = $true
     $lblJava8Hint.Anchor = $anchorLeft
 
+    $lblToolPaths = New-Object System.Windows.Forms.Label
+    $lblToolPaths.Text = 'パスの初期設定:'
+    $lblToolPaths.AutoSize = $true
+    $lblToolPaths.Anchor = $anchorLeft
+    $lblToolPathsHint = New-Object System.Windows.Forms.Label
+    $lblToolPathsHint.AutoSize = $true
+    $lblToolPathsHint.Anchor = $anchorLeft
+    $btnSaveToolPaths = New-Object System.Windows.Forms.Button
+    $btnSaveToolPaths.Text = '保存'
+    $btnSaveToolPaths.Size = New-Object System.Drawing.Size(92, 26)
+    $btnSaveToolPaths.Anchor = $anchorLeft
+    $toolTip.SetToolTip($btnSaveToolPaths, ('Eclipse MAT と Java 8 のパスを、この PC の初期設定として保存します。次回からは指定しなくても使えます。空欄にして保存すると、初期設定から外れます。保存先: {0}' -f $savedTools.File))
+
     $chkForceRecompile = New-Object System.Windows.Forms.CheckBox
     $chkForceRecompile.Text = 'C# の解析エンジンをコンパイルし直す (-ForceRecompile)'
     $chkForceRecompile.AutoSize = $true
     $chkForceRecompile.Anchor = $anchorLeft
     $toolTip.SetToolTip($chkForceRecompile, '保存済みの DLL を使わず、src\core\*.cs をコンパイルし直します (-ForceRecompile)。')
 
-    $tlpAnalysis = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A')
+    $tlpAnalysis = New-LauncherTable -Columns @('A', '100%', 'A') -Rows @('A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A', 'A')
     $tlpAnalysis.Dock = [System.Windows.Forms.DockStyle]::Top
     $tlpAnalysis.AutoSize = $true
     $tlpAnalysis.AutoSizeMode = [System.Windows.Forms.AutoSizeMode]::GrowAndShrink
@@ -937,7 +951,10 @@ function New-AnalyzerLauncherForm {
     $tlpAnalysis.Controls.Add($btnBrowseJava8, 2, 6)
     $tlpAnalysis.Controls.Add($lblJava8Hint, 1, 7)
     $tlpAnalysis.SetColumnSpan($lblJava8Hint, 2)
-    $tlpAnalysis.Controls.Add($chkForceRecompile, 1, 8)
+    $tlpAnalysis.Controls.Add($lblToolPaths, 0, 8)
+    $tlpAnalysis.Controls.Add($lblToolPathsHint, 1, 8)
+    $tlpAnalysis.Controls.Add($btnSaveToolPaths, 2, 8)
+    $tlpAnalysis.Controls.Add($chkForceRecompile, 1, 9)
     $tlpAnalysis.SetColumnSpan($chkForceRecompile, 2)
     $grpAnalysis.Controls.Add($tlpAnalysis)
 
@@ -1162,6 +1179,9 @@ function New-AnalyzerLauncherForm {
         Java8PathTextBox        = $txtJava8Path
         BrowseJava8Button       = $btnBrowseJava8
         Java8HintLabel          = $lblJava8Hint
+        ToolPathsHintLabel      = $lblToolPathsHint
+        SaveToolPathsButton     = $btnSaveToolPaths
+        SavedToolPaths          = $savedTools
         ForceRecompileCheckBox  = $chkForceRecompile
         OutputPathTextBox       = $txtOutputPath
         BrowseOutputButton      = $btnBrowseOutput
@@ -1214,19 +1234,32 @@ function New-AnalyzerLauncherForm {
         $params = Get-AnalyzerLauncherParameters -Form $st.Form
         $st.PreviewTextBox.Text = Format-AnalyzerCommandPreview -Parameters $params
         $validation = Test-LauncherParameters -Parameters $params
-        $matCheck = Test-LauncherEclipseMatPath -PathValue $params.EclipseMatPath
-        $javaCheck = Resolve-Java8JhatInstallation -Path $params.Java8Path
-        foreach ($pair in @(@($matCheck, $st.EclipseMatHintLabel), @($javaCheck, $st.Java8HintLabel))) {
+        $tools = Get-LauncherToolCheck -Parameters $params
+        foreach ($pair in @(@($tools.Mat, $st.EclipseMatHintLabel), @($tools.Java8, $st.Java8HintLabel))) {
             $check, $label = $pair
             $state = switch ($check.State) { 'Available' { 'Ok' } 'Missing' { 'Problem' } default { 'Info' } }
             Set-DialogStatus -Label $label -Text $check.Message -State $state -ToolTip $st.ToolTip
         }
+        $saved = $st.SavedToolPaths
+        $text, $state = if ($saved.Problem) {
+            '初期設定を読み込めません。パスを指定して、保存し直してください。', 'Problem'
+        }
+        elseif (-not $saved.EclipseMatPath -and -not $saved.Java8Path) {
+            '上の 2 つのパスを保存すると、次回から自動で入力します。', 'Info'
+        }
+        elseif ($params.EclipseMatPath -eq $saved.EclipseMatPath -and $params.Java8Path -eq $saved.Java8Path) {
+            '保存済みです。次回も自動で入力します。', 'Ok'
+        }
+        else {
+            '保存した内容と異なります。保存しなければ、変更は今回だけです。', 'Info'
+        }
+        Set-DialogStatus -Label $st.ToolPathsHintLabel -Text $text -State $state -ToolTip $st.ToolTip
+        if ($saved.Problem) { $st.ToolTip.SetToolTip($st.ToolPathsHintLabel, $saved.Problem) }
+        # 長い説明は、狭い幅では折り返す
+        if ($st.Form.Visible) { & $st.ResizeGroups $st }
         if ($validation.IsValid) {
-            $missing = @()
-            if ($matCheck.State -eq 'Missing') { $missing += 'Eclipse MAT' }
-            if ($javaCheck.State -eq 'Missing') { $missing += 'Java 8 jhat' }
-            if ($missing.Count -gt 0) {
-                & $st.SetStatus $st (($missing -join ' / ') + ' が見つかりません。通常の分析だけを行います。 ' + $validation.InfoMessage) 'Problem'
+            if ($tools.Missing.Count -gt 0) {
+                & $st.SetStatus $st (($tools.Missing -join ' / ') + ' が見つかりません。通常の分析だけを行います。 ' + $validation.InfoMessage) 'Problem'
             }
             else {
                 & $st.SetStatus $st $validation.InfoMessage 'Ok'
@@ -1241,12 +1274,15 @@ function New-AnalyzerLauncherForm {
 
     $resizeGroups = {
         param($st)
-        # 各セクションの幅は TableLayoutPanel が本体パネルに合わせる。高さは、GroupBox が中の表を
-        # 幅なしで測るため、折り返す行が 2 行分に数えられて余白が残る。実際の幅で測った高さを上限にする
-        $group = $st.GroupBoxes[2]
-        $table = $group.Controls[0]
-        $needed = $table.GetPreferredSize((New-Object System.Drawing.Size($table.Width, 0))).Height
-        $group.MaximumSize = New-Object System.Drawing.Size(0, ($needed + $group.Height - $group.DisplayRectangle.Height))
+        # 各セクションの幅は TableLayoutPanel が本体パネルに合わせる。高さは、GroupBox が中の表を幅なしで
+        # 測るため、折り返す行があると合わない (余白が残るか、下端が切れる)。実際の幅で測った高さに固定する
+        foreach ($group in $st.GroupBoxes[1, 2]) {
+            $table = $group.Controls[0]
+            $needed = $table.GetPreferredSize((New-Object System.Drawing.Size($table.Width, 0))).Height
+            $height = New-Object System.Drawing.Size(0, ($needed + $group.Height - $group.DisplayRectangle.Height))
+            $group.MinimumSize = $height
+            $group.MaximumSize = $height
+        }
     }
 
     $resetAll = {
@@ -1268,8 +1304,8 @@ function New-AnalyzerLauncherForm {
             $st.MaxGraphObjectsCheckBox.Checked = $false
             $st.MaxGraphObjectsNumeric.Value = [decimal]22000000
             $st.MaxGraphObjectsNumeric.Enabled = $false
-            $st.EclipseMatPathTextBox.Text = ''
-            $st.Java8PathTextBox.Text = ''
+            $st.EclipseMatPathTextBox.Text = $st.SavedToolPaths.EclipseMatPath
+            $st.Java8PathTextBox.Text = $st.SavedToolPaths.Java8Path
             $st.ForceRecompileCheckBox.Checked = $false
             $st.OutputPathTextBox.Text = ''
             $st.ExcelEngineCombo.SelectedIndex = 0
@@ -1323,6 +1359,7 @@ function New-AnalyzerLauncherForm {
     $txtJava8Path.Tag = $state
     $btnBrowseEclipseMat.Tag = $state
     $btnBrowseJava8.Tag = $state
+    $btnSaveToolPaths.Tag = $state
     $chkForceRecompile.Tag = $state
     $txtOutputPath.Tag = $state
     $btnBrowseOutput.Tag = $state
@@ -1429,6 +1466,29 @@ function New-AnalyzerLauncherForm {
             }
         }
         finally { $dlg.Dispose() }
+    })
+
+    $btnSaveToolPaths.Add_Click({
+        param($sender, $e)
+        $st = $sender.Tag
+        $params = Get-AnalyzerLauncherParameters -Form $st.Form
+        # A saved path takes part in every later run, so a wrong one is not accepted.
+        $missing = (Get-LauncherToolCheck -Parameters $params).Missing
+        if ($missing.Count -gt 0) {
+            & $st.SetStatus $st (($missing -join ' / ') + ' が見つからないため、初期設定を保存していません。パスを確認してください。') 'Problem'
+            return
+        }
+        try {
+            $st.SavedToolPaths = Save-ToolPathSettings -EclipseMatPath $params.EclipseMatPath -Java8Path $params.Java8Path
+        }
+        catch {
+            & $st.SetStatus $st ('初期設定を保存できませんでした: {0}' -f $_.Exception.Message) 'Problem'
+            return
+        }
+        $st.EclipseMatPathTextBox.Text = $st.SavedToolPaths.EclipseMatPath
+        $st.Java8PathTextBox.Text = $st.SavedToolPaths.Java8Path
+        & $st.RefreshUi $st
+        & $st.SetStatus $st ('初期設定を保存しました: {0}' -f $st.SavedToolPaths.File) 'Ok'
     })
 
     $btnBrowseInputDir.Add_Click({
@@ -1641,6 +1701,9 @@ function New-AnalyzerLauncherForm {
     try {
         $cmbAnalysisMode.SelectedIndex = 0
         $cmbExcelEngine.SelectedIndex = 0
+        # 引数で渡されたパス (空文字を含む) がなければ、初期設定のパスを入力しておく
+        $txtEclipseMatPath.Text = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $InitialOptions -Name 'EclipseMatPath' -Default $savedTools.EclipseMatPath))
+        $txtJava8Path.Text = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $InitialOptions -Name 'Java8Path' -Default $savedTools.Java8Path))
 
         if ($null -ne $InitialOptions) {
             $initZip      = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $InitialOptions -Name 'ZipPath' -Default ''))
@@ -1660,8 +1723,6 @@ function New-AnalyzerLauncherForm {
             $initNoCharts = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'NoCharts' -Default $false)
             $initJson     = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'ExportJsonSummary' -Default $false)
             $initOpen     = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'OpenReport' -Default $false)
-            $initMatPath  = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $InitialOptions -Name 'EclipseMatPath' -Default ''))
-            $initJava8Path = ConvertTo-TrimmedPath ([string](Get-LauncherOptionValue -Options $InitialOptions -Name 'Java8Path' -Default ''))
             $initRecomp   = [bool](Get-LauncherOptionValue -Options $InitialOptions -Name 'ForceRecompile' -Default $false)
 
             $txtZipPath.Text = $initZip
@@ -1689,8 +1750,6 @@ function New-AnalyzerLauncherForm {
                 $clamped = [Math]::Min([decimal]$nudMaxGraphObjects.Maximum, [Math]::Max([decimal]$nudMaxGraphObjects.Minimum, [decimal]$initMaxObj))
                 $nudMaxGraphObjects.Value = $clamped
             }
-            $txtEclipseMatPath.Text = $initMatPath
-            $txtJava8Path.Text = $initJava8Path
             $chkForceRecompile.Checked = $initRecomp
 
             for ($i = 0; $i -lt $excelEngineKeys.Length; $i++) {
@@ -1723,6 +1782,11 @@ function New-AnalyzerLauncherForm {
     }
 
     & $refreshUi $state
+
+    # 文字の大きさに合わせてフォームが拡大された後の高さで、表示先の作業領域に収める。はみ出すと、
+    # 下端の「解析実行」が画面の外になる。隠れた項目には本体パネルの縦スクロールで到達できる
+    $workArea = [System.Windows.Forms.Screen]::FromPoint([System.Windows.Forms.Control]::MousePosition).WorkingArea
+    if ($form.Height -gt $workArea.Height) { $form.Height = $workArea.Height }
     return $form
 }
 
@@ -1778,6 +1842,13 @@ function Get-AnalyzerLauncherParameters {
 
     $maxGraphObjects = if ($st.MaxGraphObjectsCheckBox.Checked) { [int]$st.MaxGraphObjectsNumeric.Value } else { 0 }
 
+    $matPath = ConvertTo-TrimmedPath $st.EclipseMatPathTextBox.Text
+    $java8Path = ConvertTo-TrimmedPath $st.Java8PathTextBox.Text
+    # 初期設定があるのに空欄にした項目。コマンドでは '' を明示しないと、初期設定のパスが使われる
+    $clearedPaths = @()
+    if (-not $matPath -and $st.SavedToolPaths.EclipseMatPath) { $clearedPaths += 'EclipseMatPath' }
+    if (-not $java8Path -and $st.SavedToolPaths.Java8Path) { $clearedPaths += 'Java8Path' }
+
     return [PSCustomObject]@{
         InputMode          = $inputMode
         ZipPath            = $zipPath
@@ -1792,8 +1863,9 @@ function Get-AnalyzerLauncherParameters {
         AppPackagePrefixes = [string[]]@(ConvertFrom-PackagePrefixText -Text $st.AppPackagesTextBox.Text)
         AnalysisMode       = $analysisMode
         MaxGraphObjects    = $maxGraphObjects
-        EclipseMatPath     = (ConvertTo-TrimmedPath $st.EclipseMatPathTextBox.Text)
-        Java8Path          = (ConvertTo-TrimmedPath $st.Java8PathTextBox.Text)
+        EclipseMatPath     = $matPath
+        Java8Path          = $java8Path
+        ClearedToolPaths   = $clearedPaths
         ForceRecompile     = [bool]$st.ForceRecompileCheckBox.Checked
         OutputPath         = (ConvertTo-TrimmedPath $st.OutputPathTextBox.Text)
         ExcelEngine        = $excelEngine

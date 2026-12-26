@@ -25,6 +25,9 @@ $tmpRoot  = Join-Path $repoRoot 'test-output\ps_tests'
 
 if (Test-Path -LiteralPath $tmpRoot) { Remove-Item -LiteralPath $tmpRoot -Recurse -Force }
 New-Item -ItemType Directory -Path $tmpRoot -Force | Out-Null
+# この PC に保存した初期設定 (Eclipse MAT / Java 8 のパス) が、テスト結果に影響しないようにする
+$previousToolPaths = $env:HEAP_TOOL_PATHS_FILE
+$env:HEAP_TOOL_PATHS_FILE = Join-Path $tmpRoot 'no-tool-paths.json'
 
 $script:Passed = 0
 $script:Failed = 0
@@ -136,6 +139,7 @@ if (Test-Path -LiteralPath $jsonSummary) {
     Assert-True ($transSuspect.Count -eq 0) '一過性負荷 TemporaryOrderBatch が高リスクに誤検知されていない'
 }
 
+$env:HEAP_TOOL_PATHS_FILE = $previousToolPaths
 Write-Host "`n=========================================" -ForegroundColor Cyan
 Write-Host (" テスト結果: PASS={0}, FAIL={1}" -f $script:Passed, $script:Failed) -ForegroundColor $(if ($script:Failed -eq 0) { 'Green' } else { 'Red' })
 Write-Host "=========================================" -ForegroundColor Cyan

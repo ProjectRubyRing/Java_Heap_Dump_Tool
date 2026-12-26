@@ -311,6 +311,9 @@ try {
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ('heap-evidence-test-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($work)
+# Paths of Eclipse MAT and Java 8 that are saved on this PC must not take part in the tests.
+$previousToolPaths = $env:HEAP_TOOL_PATHS_FILE
+$env:HEAP_TOOL_PATHS_FILE = Join-Path $work 'no-tool-paths.json'
 try {
     $valid = Join-Path $work 'after.txt'
     $invalid = Join-Path $work 'before.txt'
@@ -383,5 +386,6 @@ try {
         Assert-Case ($null -ne $retainedCell -and $retainedCell.InnerText -eq 'N/A') 'Ranked XLSX retained-size cell shows N/A'
     } finally { $zip.Dispose() }
 } finally {
+    $env:HEAP_TOOL_PATHS_FILE = $previousToolPaths
     Remove-Item -LiteralPath $work -Recurse -Force
 }

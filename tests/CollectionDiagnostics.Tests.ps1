@@ -253,6 +253,9 @@ function Get-ById($Result, [long]$Id) { return ,@($Result.OversizedCollections |
 
 $work = Join-Path ([IO.Path]::GetTempPath()) ('heap-collections-' + [Guid]::NewGuid().ToString('N'))
 [void][IO.Directory]::CreateDirectory($work)
+# Paths of Eclipse MAT and Java 8 that are saved on this PC must not take part in the tests.
+$previousToolPaths = $env:HEAP_TOOL_PATHS_FILE
+$env:HEAP_TOOL_PATHS_FILE = Join-Path $work 'no-tool-paths.json'
 try {
     $sizes = Join-Path $work 'sizes.hprof'
     [CollectionHprofFixture]::WriteSizes($sizes)
@@ -364,6 +367,7 @@ try {
     Check ($stream500.OversizedCollections.Count -eq 0) 'Streaming mode filters collections below MinCollectionElements'
 }
 finally {
+    $env:HEAP_TOOL_PATHS_FILE = $previousToolPaths
     Remove-Item -LiteralPath $work -Recurse -Force
 }
 Write-Host 'Collection diagnostics regressions: PASS' -ForegroundColor Green

@@ -74,11 +74,14 @@
     Eclipse MAT による詳細解析を実行し、「10_Eclipse_MAT分析結果」シートを追加します。
     結果の図「12_Eclipse_MAT図解」と、容疑対象に何が入っているかを前後で並べた図「14_容疑対象_前後比較図」も追加します。
     指定したパスに Eclipse MAT がない場合は警告を表示し、通常の分析だけを行います。
+    省略すると、実行設定ダイアログで保存した初期設定 (config\tool-paths.json) のパスを使います。
+    初期設定もなければ、設定 JSON の analysis.eclipseMatPath を使います。'' を指定すると、初期設定を使いません。
 
 .PARAMETER Java8Path
     Eclipse 同梱の JDK 8 の bin\java.exe のフルパス (任意)。JDK ルート、bin、jhat.exe も指定可。
     jhat の集計結果を「11_Java8_jhat分析結果」シートに追加します。利用できない場合は警告を表示し、通常の分析を続けます。
     結果の図「13_Java8_jhat図解」と、容疑対象に何が入っているかを前後で並べた図「14_容疑対象_前後比較図」も追加します。
+    省略時の扱いは -EclipseMatPath と同じです (設定 JSON のキーは analysis.java8Path)。
 
 .PARAMETER ExcelEngine
     レポートの保存方法: Com (既定。Microsoft Excel で保存), Auto (Excel で保存できなければ OpenXml に切り替え),
@@ -191,7 +194,8 @@ $cacheDir   = Join-Path $scriptRoot '.cache'
 Import-Module (Join-Path $psModDir 'EngineLoader.psm1')      -Force
 Import-Module (Join-Path $psModDir 'InputDiscovery.psm1')    -Force
 Import-Module (Join-Path $psModDir 'ZipInputDiscovery.psm1') -Force
-# The dialog uses the two runners, so they are loaded before it.
+# The dialog uses the next three, so they are loaded before it.
+Import-Module (Join-Path $psModDir 'ToolPathSettings.psm1')  -Force
 Import-Module (Join-Path $psModDir 'Java8JhatRunner.psm1')   -Force
 Import-Module (Join-Path $psModDir 'EclipseMatRunner.psm1')  -Force
 Import-Module (Join-Path $psModDir 'LauncherDialog.psm1')    -Force
@@ -226,6 +230,14 @@ $effectiveExportJsonSummary  = [bool]$ExportJsonSummary.IsPresent
 $effectiveOpenReport         = [bool]$OpenReport.IsPresent
 $effectiveForceRecompile     = [bool]$ForceRecompile.IsPresent
 $zipTempRoot = ''
+
+# The saved paths are the defaults of -EclipseMatPath and -Java8Path. An empty argument is not
+# filled in: it says that the tool is not wanted this time.
+$savedTools = Read-ToolPathSettings
+$usesSavedMat = -not $PSBoundParameters.ContainsKey('EclipseMatPath')
+$usesSavedJava8 = -not $PSBoundParameters.ContainsKey('Java8Path')
+if ($usesSavedMat) { $effectiveEclipseMatPath = $savedTools.EclipseMatPath }
+if ($usesSavedJava8) { $effectiveJava8Path = $savedTools.Java8Path }
 
 $isWindowsDesktop = ([Environment]::OSVersion.Platform -eq [PlatformID]::Win32NT) -and [Environment]::UserInteractive
 $waitOnExit = ($env:HEAP_TOOL_WAIT_ON_EXIT -eq '1') -and $isWindowsDesktop
@@ -297,12 +309,21 @@ try {
             $effectiveExportJsonSummary  = [bool]$launcherParams.ExportJsonSummary
             $effectiveOpenReport         = [bool]$launcherParams.OpenReport
             $effectiveForceRecompile     = [bool]$launcherParams.ForceRecompile
+            # The dialog may have changed or saved the paths.
+            $savedTools = Read-ToolPathSettings
+            $usesSavedMat = $effectiveEclipseMatPath -eq $savedTools.EclipseMatPath
+            $usesSavedJava8 = $effectiveJava8Path -eq $savedTools.Java8Path
 
             Write-Host ("実行オプション: {0}" -f (Format-AnalyzerCommandPreview -Parameters $launcherParams)) -ForegroundColor Gray
         }
         elseif ($Interactive) {
             throw '非対話環境のため実行設定ダイアログを表示できません。-ZipPath と -NoDialog、または -InputDir / -BeforeFiles / -AfterFiles / -ManifestPath を指定してください。'
         }
+    }
+    elseif ($savedTools.Problem -and ($usesSavedMat -or $usesSavedJava8)) {
+        # The dialog shows what is wrong with the file. Without it, stop here and not after a long
+        # analysis that lacks the sheets of MAT and jhat.
+        throw $savedTools.Problem
     }
 
     # 設定ファイル読み込み (ダイアログでの変更を反映させるためダイアログ後に読み込み)
@@ -439,6 +460,13 @@ for ($i = 0; $i -lt $inputCount; $i++) {
         $it.Phase
     }
     Write-Host ("  [{0}] ({1,-6}) [{2,-9}] {3}" -f ($i + 1), $role, $it.SourceType, $it.FileName)
+}
+
+# 初期設定のパスは毎回使われるため、HPROF がない入力では使わない。MAT や jhat を呼ぶと、ヒストグラムだけの
+# レポートにも毎回「利用できません」という注記が付く。今回だけ指定されたパスなら、従来どおり理由を示す。
+if (@($inputs | Where-Object { $_.SourceType -eq 'HPROF' }).Count -eq 0) {
+    if ($usesSavedMat) { $effectiveEclipseMatPath = '' }
+    if ($usesSavedJava8) { $effectiveJava8Path = '' }
 }
 
 # Resolve destinations before opening a workbook or starting MAT. A report must not replace an input.
@@ -700,7 +728,7 @@ if ((Get-SafeCount $report.Snapshots) -ge 2) {
     }
 }
 
-# Eclipse MAT オプション詳細解析 (指定時のみ実行・未配置時は警告のうえ通常分析へフォールバック)
+# Eclipse MAT オプション詳細解析 (パスがあるときだけ実行・未配置時は警告のうえ通常分析へフォールバック)
 if ([string]::IsNullOrWhiteSpace($effectiveEclipseMatPath)) {
     $vMat = Get-OptionalProp -Object $cfgAnalysis -Name 'eclipseMatPath'
     if (-not [string]::IsNullOrWhiteSpace([string]$vMat)) {
@@ -736,7 +764,7 @@ if ([string]::IsNullOrWhiteSpace($effectiveJava8Path)) {
     $effectiveJava8Path = [string](Get-OptionalProp -Object $cfgAnalysis -Name 'java8Path')
 }
 if (-not [string]::IsNullOrWhiteSpace($effectiveJava8Path)) {
-    Write-Host 'Java 8 の jhat で集計しています...' -ForegroundColor Yellow
+    Write-Host ("Java 8 の jhat で集計しています: {0}" -f $effectiveJava8Path) -ForegroundColor Yellow
     $jhat = Invoke-Java8JhatAnalysis -Java8Path $effectiveJava8Path -Report $report -TopClasses $sOpts.TopHistogramClasses
     $report.JhatResult = $jhat
     if ($jhat.HasData) {
